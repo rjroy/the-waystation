@@ -23,7 +23,6 @@ stage must not exist before the stage command. IDs vary by run.
 ```sh
 env -i PATH="$PATH" CHECKOUT="$(pwd -P)" bash <<'REHEARSAL_SCRIPT'
 set -eu
-bd version
 REHEARSAL="$(mktemp -d /tmp/opencode/beads-rehearsal.XXXXXX)"
 printf 'Fixture: %s\n' "$REHEARSAL"
 mkdir -p "$REHEARSAL/home" "$REHEARSAL/source" "$REHEARSAL/repository"
@@ -35,6 +34,7 @@ export USER=Rehearsal BEADS_ACTOR=Rehearsal
 export PROJMAN_STORE="$REHEARSAL/live"
 git init -q "$REHEARSAL/repository"
 cd "$REHEARSAL/source"
+bd version
 bd init --prefix demo --skip-agents --skip-hooks --non-interactive
 bd where --json > "$REHEARSAL/where.json"
 node - "$REHEARSAL" <<'NODE'
