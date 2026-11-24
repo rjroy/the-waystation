@@ -1,14 +1,18 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { commitIssueReservation, issueIdPattern, parseIssuedIds, withStoreLock } from "./store-init.mjs";
+import { debuglog } from "node:util";
+import { assertAllocatorContinuity } from "./backup.mjs";
+import { commitIssueReservation, commitIssueTransfer, issueIdPattern, parseIssuedIds, readStoreEpoch, withStoreLock } from "./store-init.mjs";
 import { projectRecords, readIssues } from "./work-query.mjs";
 import { assertRestoreReservations, assertRestoreWritable } from "./restore-control.mjs";
 
+const log = debuglog("projman");
 const legacySeparator = "\n<!-- projman:notes -->\n";
 const dividerPattern = /^\n<!-- projman:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const invalid = (message) => { throw new Error(`Invalid ${message}`); };
+const mutations = new Set(["create", "patch", "claim-if-ready", "release", "takeover", "transfer-confirm"]);
 
 export class IssueNotFoundError extends Error {
   constructor(id) {
@@ -36,27 +40,31 @@ function storePath() {
   return join(realpathSync(dirname(path)), basename(path));
 }
 
-function encodeIssue(issue, records) {
+// Updates the divider owner index and issue.body_divider. Offline image builders
+// must still validate the complete image.
+export function encodeIssueWithDividers(issue, dividers) {
   const { description, notes, revision, ready, body_divider, ...fields } = issue;
   const descriptionBytes = Buffer.from(description, "utf8");
   const notesBytes = Buffer.from(notes, "utf8");
-  const used = new Set([...records.values()].filter((item) => item.id !== issue.id).map((item) => item.body_divider));
+  const available = (divider) => !dividers.has(divider) || dividers.get(divider) === issue.id;
   const safeDivider = (candidate) => {
     const body = description + candidate + notes;
     return body.indexOf(candidate) === description.length && body.indexOf(candidate, description.length + 1) === -1;
   };
   let divider = body_divider;
-  if (!divider || !safeDivider(divider) || used.has(divider)) {
+  if (!divider || !safeDivider(divider) || !available(divider)) {
     divider = null;
     for (let attempt = 0; attempt < 100; attempt++) {
       const candidate = `\n<!-- projman:notes:${randomUUID()} -->\n`;
-      if (safeDivider(candidate) && !used.has(candidate)) {
+      if (safeDivider(candidate) && available(candidate)) {
         divider = candidate;
         break;
       }
     }
     if (!divider) invalid("issue divider collision; retry the write");
   }
+  if (divider !== body_divider && dividers.get(body_divider) === issue.id) dividers.delete(body_divider);
+  dividers.set(divider, issue.id);
   issue.body_divider = divider;
   const metadata = {
     ...fields, description_bytes: descriptionBytes.length, notes_bytes: notesBytes.length,
@@ -89,11 +97,11 @@ export function decodeIssueBody(bytes, item) {
 function readState(store, reservedWithoutRecords) {
   const projects = projectRecords(store);
   const records = readIssues(store, projects);
-  const dividers = new Set();
+  const dividers = new Map();
   for (const item of records.values()) {
     if (item.body_divider === undefined) continue;
     if (dividers.has(item.body_divider)) invalid("duplicate issue divider metadata");
-    dividers.add(item.body_divider);
+    dividers.set(item.body_divider, item.id);
   }
   const ledgerText = readFileSync(join(store, "issued-ids.md"), "utf8");
   const ids = parseIssuedIds(ledgerText);
@@ -137,13 +145,13 @@ function readState(store, reservedWithoutRecords) {
     const issue = { ...fields, ...body, revision: hash(bytes) };
     validateFields(issue, projects);
     if (!Number.isSafeInteger(issue.claim_generation) || issue.claim_generation < 0 ||
-        !(issue.claim === null || (issue.status === "in-progress" &&
+        !(issue.claim === null || (issue.status === "in-progress" && issue.claim_generation > 0 &&
           typeof issue.claim === "object" && typeof issue.claim.session === "string" && issue.claim.session.trim() &&
           issue.claim.generation === issue.claim_generation && typeof issue.claim.epoch === "string"))) invalid(`claim for ${id}`);
     records.set(id, issue);
   }
   validateGraph(records);
-  return { projects, records, ids, ledgerText };
+  return { projects, records, ids, issued, ledgerText, dividers };
 }
 
 // Offline candidate validation only. Normal operations never accept this list.
@@ -202,10 +210,20 @@ function output(issue, records) {
   return { ...fields, ready: issue.status === "open" && issue.blocked_by.every((id) => records.get(id).status === "closed") };
 }
 
+function findIssues(state, { project, query = "" }) {
+  if (!state.projects.some(({ slug }) => slug === project)) invalid("search project");
+  if (typeof query !== "string") invalid("issue search query");
+  const needle = query.trim().toLowerCase();
+  const matches = [...state.records.values()].filter(({ id, name, project: owner }) =>
+    owner === project && (id.includes(needle) || name.toLowerCase().includes(needle)));
+  matches.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { project, issues: matches.map((issue) => output(issue, state.records)) };
+}
+
 function getIssue(state, id) {
   if (typeof id !== "string" || !issueIdPattern.test(id)) invalid(`issue ${id}`);
   if (!state.records.has(id)) {
-    if (state.ids.includes(id)) throw new IssueUnavailableAfterRestoreError(id);
+    if (state.issued.has(id)) throw new IssueUnavailableAfterRestoreError(id);
     throw new IssueNotFoundError(id);
   }
   return state.records.get(id);
@@ -219,15 +237,17 @@ function issueDirectory(store) {
   if (!stat.isDirectory() || stat.isSymbolicLink()) invalid("issues directory");
 }
 
-function replaceIssue(store, issue, records) {
-  const bytes = encodeIssue(issue, records);
+function saveIssue(store, state, issue) {
+  const bytes = encodeIssueWithDividers(issue, state.dividers);
   const target = join(store, "issues", `${issue.id}.md`);
   const temp = join(dirname(store), `.${basename(store)}.issue-${randomUUID()}.tmp`);
   const fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
   try { renameSync(temp, target); syncDir(dirname(target)); }
   finally { try { unlinkSync(temp); } catch (error) { if (error.code !== "ENOENT") throw error; } }
-  return hash(bytes);
+  issue.revision = hash(bytes);
+  state.records.set(issue.id, issue);
+  return output(issue, state.records);
 }
 
 function nextId(state, project, parent) {
@@ -247,17 +267,17 @@ function nextId(state, project, parent) {
     if (!Number.isSafeInteger(max + 1)) invalid("child ID exhaustion");
     return `${prefix}${max + 1}`;
   }
-  const issued = new Set(state.ids);
   const count = 36 ** 3;
   const start = randomInt(count);
   for (let i = 0; i < count; i++) {
     const id = `${project}-${((start + i) % count).toString(36).padStart(3, "0")}`;
-    if (!issued.has(id)) return id;
+    if (!state.issued.has(id)) return id;
   }
   invalid(`root ID exhaustion for ${project}`);
 }
 
 function create(store, state, request) {
+  assertAllocatorContinuity(store, state.issued);
   const issue = {
     id: nextId(state, request.project, request.parent ?? null),
     project: request.project, type: request.type, name: request.name,
@@ -269,7 +289,7 @@ function create(store, state, request) {
   state.records.set(issue.id, issue);
   validateGraph(state.records);
   issueDirectory(store);
-  const bytes = encodeIssue(issue, state.records);
+  const bytes = encodeIssueWithDividers(issue, state.dividers);
   const ledger = Buffer.from(`${state.ledgerText}- ${issue.id}\n`);
   commitIssueReservation(store, `issues/${issue.id}.md`, bytes, ledger);
   issue.revision = hash(bytes);
@@ -287,32 +307,118 @@ function patch(store, state, request) {
   validateFields(issue, state.projects);
   state.records.set(issue.id, issue);
   validateGraph(state.records);
-  issue.revision = replaceIssue(store, issue, state.records);
-  return output(issue, state.records);
+  return saveIssue(store, state, issue);
 }
 
-function claim(store, state, request) {
-  const current = getIssue(state, request.id);
-  if (typeof request.session !== "string" || !request.session.trim()) invalid("claim session");
-  if (current.claim || !output(current, state.records).ready) throw new Error(`Claim conflict: ${JSON.stringify(current.claim)}; issue is not unclaimed and ready`);
+function acquireClaim(store, state, current, session, epoch) {
   const generation = current.claim_generation + 1;
   if (!Number.isSafeInteger(generation)) invalid("claim generation");
-  const epoch = readFileSync(join(store, "epoch"), "utf8").trim().split("\n").at(-1);
-  const issue = { ...current, status: "in-progress", claim_generation: generation, claim: { session: request.session, generation, epoch } };
-  issue.revision = replaceIssue(store, issue, state.records);
-  state.records.set(issue.id, issue);
-  return output(issue, state.records);
+  return saveIssue(store, state, { ...current, status: "in-progress", claim_generation: generation, claim: { session, generation, epoch } });
 }
 
-export function runIssueOperationLocked(store, operation, request, options = {}) {
+function changeClaim(store, state, operation, request) {
+  const current = getIssue(state, request.id);
+  const { session } = request; // Trusted CLI or host adapter, never a model-supplied actor.
+  if (typeof session !== "string" || !session.trim()) invalid("claim session");
+  const epoch = readStoreEpoch(store);
+  log("attempting %s issue=%s session=%j generation=%d epoch=%s", operation, current.id, session, current.claim_generation, epoch);
+  if (operation === "claim-if-ready") {
+    if (current.claim || !output(current, state.records).ready) {
+      throw new Error(`Claim conflict: ${JSON.stringify(current.claim)}; issue is not unclaimed and ready`);
+    }
+  } else {
+    const expectedSession = operation === "takeover" ? request.previousSession : session;
+    if (!current.claim || current.claim.session !== expectedSession || current.claim.generation !== request.generation ||
+        current.claim.epoch !== request.epoch || request.epoch !== epoch) {
+      throw new Error("Claim conflict: the expected session, generation, or epoch no longer matches; reread the issue");
+    }
+  }
+  const issue = operation === "release"
+    ? saveIssue(store, state, { ...current, status: "open", claim: null })
+    : acquireClaim(store, state, current, session, epoch);
+  log("completed %s issue=%s session=%j generation=%d epoch=%s", operation, current.id, session, issue.claim_generation, epoch);
+  return issue;
+}
+
+function subtreeIds(records, root) {
+  const children = new Map();
+  for (const { id, parent } of records.values()) {
+    if (parent === null) continue;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(id);
+  }
+  const ids = [root];
+  for (let index = 0; index < ids.length; index++) {
+    for (const id of children.get(ids[index]) ?? []) ids.push(id);
+  }
+  return ids.sort();
+}
+
+function transferPlan(store, state, request) {
+  const root = getIssue(state, request.id);
+  const source = root.project;
+  const { destination } = request;
+  if (!state.projects.some(({ slug }) => slug === destination)) invalid("transfer destination registration");
+  if (destination === source) invalid("transfer destination; issue already belongs to this project");
+  const epoch = readStoreEpoch(store);
+  const ids = subtreeIds(state.records, root.id);
+  const detachedParent = root.parent;
+  const registration = (slug) => hash(readFileSync(join(store, "projects", `${slug}.md`)));
+  // Separate fingerprints let a rejected confirmation name the changed
+  // precondition without returning the whole snapshot in the token.
+  const fingerprints = [
+    ["root, source registration, or store epoch", [root.id, source, registration(source), epoch]],
+    ["destination registration", [destination, registration(destination)]],
+    ["root parent", detachedParent],
+    ["subtree membership", ids],
+    ["subtree revisions", ids.map((id) => state.records.get(id).revision)],
+  ].map(([label, value]) => [label, hash(JSON.stringify(value))]);
+  return { epoch, fingerprints, preview: { source, destination, ids, detachedParent } };
+}
+
+function transfer(store, state, operation, request) {
+  const { epoch, fingerprints, preview } = transferPlan(store, state, request);
+  const version = "transfer-v1";
+  if (operation === "transfer-preview") {
+    return { ...preview, token: [version, ...fingerprints.map(([, value]) => value)].join(".") };
+  }
+  const supplied = typeof request.token === "string" ? request.token.split(".", fingerprints.length + 2) : [];
+  if (supplied.length !== fingerprints.length + 1 || supplied[0] !== version ||
+      supplied.slice(1).some((value) => !/^[0-9a-f]{64}$/.test(value))) invalid("transfer preview token");
+  for (const [index, [label, value]] of fingerprints.entries()) {
+    if (supplied[index + 1] !== value) throw new Error(`Transfer preview conflict: ${label} changed; request a fresh preview`);
+  }
+  const changes = preview.ids.map((id) => {
+    const current = state.records.get(id);
+    const issue = { ...current, project: preview.destination, parent: id === request.id ? null : current.parent };
+    state.records.set(id, issue);
+    return issue;
+  });
+  validateGraph(state.records);
+  const entries = changes.map((issue) => ({ id: issue.id, revision: issue.revision, bytes: encodeIssueWithDividers(issue, state.dividers) }));
+  log("committing issue transfer root=%s source=%s destination=%s files=%d", request.id, preview.source, preview.destination, entries.length);
+  commitIssueTransfer(store, epoch, entries);
+  log("committed issue transfer root=%s source=%s destination=%s files=%d", request.id, preview.source, preview.destination, entries.length);
+  return { ...preview, revisions: Object.fromEntries(entries.map(({ id, bytes }) => [id, hash(bytes)])) };
+}
+
+// Internal service entry point. The caller must hold the canonical store lock.
+export function runIssueOperationLocked(store, operation, request) {
   if (!request || typeof request !== "object" || Array.isArray(request)) invalid("request");
-  if (operation === "create" || operation === "patch" || operation === "claim-if-ready") assertRestoreWritable(store);
+  if (mutations.has(operation)) assertRestoreWritable(store);
   const state = readState(store);
-  if (operation === "create") return create(store, state, request);
-  if (operation === "get") return output(getIssue(state, request.id), state.records);
-  if (operation === "patch") return patch(store, state, request);
-  if (operation === "claim-if-ready") return claim(store, state, request);
-  invalid("issue operation");
+  switch (operation) {
+    case "create": return create(store, state, request);
+    case "get": return output(getIssue(state, request.id), state.records);
+    case "find": return findIssues(state, request);
+    case "patch": return patch(store, state, request);
+    case "claim-if-ready":
+    case "release":
+    case "takeover": return changeClaim(store, state, operation, request);
+    case "transfer-preview":
+    case "transfer-confirm": return transfer(store, state, operation, request);
+    default: invalid("issue operation");
+  }
 }
 
 export function runIssueOperation(operation, request) {

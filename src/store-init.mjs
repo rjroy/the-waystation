@@ -5,6 +5,7 @@ import {
   readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { debuglog } from "node:util";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
 import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
 import { assertRestoreIdle, assertRestoreWritable } from "./restore-control.mjs";
@@ -12,6 +13,7 @@ import { assertRestoreIdle, assertRestoreWritable } from "./restore-control.mjs"
 const epochHeader = "# Store epoch\n\n";
 const issuedHeader = "# Issued IDs\n";
 const workersHeader = "# Workers\n";
+const log = debuglog("projman");
 
 function fail(message) {
   throw new Error(message);
@@ -71,14 +73,19 @@ export function parseIssuedIds(text) {
   return ids;
 }
 
+export function readStoreEpoch(store) {
+  const path = join(store, "epoch");
+  regularFile(path);
+  const match = /^# Store epoch\n\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\n$/.exec(readFileSync(path, "utf8"));
+  if (!match) fail("Invalid store epoch metadata");
+  return match[1];
+}
+
 export function validateControlRecords(store) {
   try {
     directory(store);
-    for (const name of ["epoch", "issued-ids.md", "workers.md"]) regularFile(join(store, name));
-    const epoch = readFileSync(join(store, "epoch"), "utf8");
-    if (!/^# Store epoch\n\n[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\n$/.test(epoch)) {
-      fail("Invalid store epoch metadata");
-    }
+    for (const name of ["issued-ids.md", "workers.md"]) regularFile(join(store, name));
+    readStoreEpoch(store);
     parseIssuedIds(readFileSync(join(store, "issued-ids.md"), "utf8"));
     parseWorkerRoster(readFileSync(join(store, "workers.md")));
     directory(join(store, "projects"));
@@ -89,6 +96,7 @@ export function validateControlRecords(store) {
 }
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const isDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const journalPath = (store) => join(dirname(store), `.${basename(store)}.projman-journal`);
 
 function currentBytes(path) {
@@ -97,31 +105,43 @@ function currentBytes(path) {
 }
 
 function journalEntries(store, journal) {
-  if (!journal || journal.version !== 1 || !Array.isArray(journal.entries) || journal.entries.length !== 2) fail("Invalid transaction journal");
+  const transfer = journal?.version === 2 && journal.kind === "issue-transfer";
+  const reservation = journal?.version === 1 && journal.kind === undefined;
+  if (!(transfer || reservation) || !Array.isArray(journal.entries) ||
+      (reservation ? journal.entries.length !== 2 : journal.entries.length === 0)) fail("Invalid transaction journal");
+  directory(store);
+  directory(join(store, "issues"));
+  if (transfer && journal.epoch !== readStoreEpoch(store)) fail("Transfer transaction epoch conflict; operator recovery required");
   const paths = new Set();
-  return journal.entries.map((entry) => {
-    if (!entry || typeof entry.path !== "string" || paths.has(entry.path) ||
-        !(entry.path === "issued-ids.md" || /^issues\/[a-z0-9]+-[a-z0-9]{3}(?:\.[1-9][0-9]*)*\.md$/.test(entry.path)) ||
-        !(entry.before === null || /^[0-9a-f]{64}$/.test(entry.before)) ||
-        typeof entry.data !== "string") fail("Invalid transaction journal entry");
+  const entries = journal.entries.map((entry) => {
+    if (!entry || typeof entry.path !== "string" || paths.has(entry.path) || typeof entry.data !== "string") {
+      fail("Invalid transaction journal entry");
+    }
+    const ledger = entry.path === "issued-ids.md";
+    const issue = entry.path.startsWith("issues/") && entry.path.endsWith(".md") &&
+      issueIdPattern.test(entry.path.slice("issues/".length, -".md".length));
+    if ((transfer && !issue) || (!ledger && !issue) ||
+        ((transfer || ledger) ? !isDigest(entry.before) : entry.before !== null) ||
+        entry.before === entry.after) fail("Invalid transaction journal entry");
     paths.add(entry.path);
     const bytes = Buffer.from(entry.data, "base64");
     if (bytes.toString("base64") !== entry.data || digest(bytes) !== entry.after) fail("Invalid transaction journal hash or encoding");
     return { ...entry, bytes, full: join(store, entry.path) };
-  }).map((entry, index, entries) => {
-    if (!entries.some((e) => e.path === "issued-ids.md") || !entries.some((e) => e.path.startsWith("issues/"))) fail("Invalid transaction journal paths");
-    return entry;
   });
+  if (reservation && !paths.has("issued-ids.md")) fail("Invalid transaction journal paths");
+  return entries;
 }
 
-function applyJournal(store, journal, pause = false) {
-  const entries = journalEntries(store, journal);
-  directory(store);
-  directory(join(store, "issues"));
+function targetHash(entry) {
+  const current = currentBytes(entry.full);
+  const hash = current === null ? null : digest(current);
+  if (hash !== entry.before && hash !== entry.after) fail(`Transaction conflict at ${entry.path}; operator recovery required`);
+  return hash;
+}
+
+function applyJournal(store, entries, pauseAt) {
   for (const entry of entries) {
-    const current = currentBytes(entry.full);
-    const hash = current === null ? null : digest(current);
-    if (hash !== entry.before && hash !== entry.after) fail(`Transaction conflict at ${entry.path}; operator recovery required`);
+    targetHash(entry);
   }
   // A writer may have died in writeNew before syncing the complete stage.
   // Only a regular single-link prefix of this journal's image is recoverable.
@@ -133,11 +153,13 @@ function applyJournal(store, journal, pause = false) {
       fail(`Invalid transaction staging file: ${temp}`);
     }
   }
+  // A killed writer may have linked the journal but not yet synced its parent.
+  syncDirectory(dirname(store));
   for (const [index, entry] of entries.entries()) {
-    const current = currentBytes(entry.full);
+    const hash = targetHash(entry);
     const temp = join(dirname(entry.full), `.projman-txn-${entry.after}.tmp`);
     const staged = currentBytes(temp);
-    if (current === null || digest(current) !== entry.after) {
+    if (hash !== entry.after) {
       if (staged !== null && staged.length !== entry.bytes.length) unlinkSync(temp);
       if (staged === null || staged.length !== entry.bytes.length) writeNew(temp, entry.bytes);
       else {
@@ -150,8 +172,8 @@ function applyJournal(store, journal, pause = false) {
       unlinkSync(temp);
       syncDirectory(dirname(entry.full));
     }
-    if (pause && index === 0 && process.env.PROJMAN_TEST_PAUSE_AT === "issue-ledger-after-first-write") {
-      process.stderr.write("PROJMAN_TEST_PAUSED issue-ledger-after-first-write\n");
+    if (pauseAt && index === 0 && process.env.PROJMAN_TEST_PAUSE_AT === pauseAt) {
+      process.stderr.write(`PROJMAN_TEST_PAUSED ${pauseAt}\n`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     }
   }
@@ -165,22 +187,19 @@ export function recoverStoreJournal(store) {
   const path = journalPath(store);
   const bytes = currentBytes(path);
   if (bytes !== null) {
+    assertRestoreWritable(store);
     let journal;
     try { journal = JSON.parse(bytes.toString("utf8")); } catch { fail("Invalid transaction journal"); }
-    applyJournal(store, journal);
+    const entries = journalEntries(store, journal);
+    log("recovering issue transaction store=%s files=%d", store, entries.length);
+    applyJournal(store, entries);
+    log("recovered issue transaction store=%s files=%d", store, entries.length);
   }
   recoverRegistrationTemps(store);
 }
 
-export function commitIssueReservation(store, issuePath, issueBytes, ledgerBytes) {
-  const oldLedger = currentBytes(join(store, "issued-ids.md"));
-  if (oldLedger === null || currentBytes(join(store, issuePath)) !== null) fail("Transaction conflict on issue reservation");
-  const entries = [
-    { path: issuePath, before: null, after: digest(issueBytes), data: issueBytes.toString("base64") },
-    { path: "issued-ids.md", before: digest(oldLedger), after: digest(ledgerBytes), data: ledgerBytes.toString("base64") },
-  ];
-  const journal = { version: 1, entries };
-  journalEntries(store, journal);
+function commitStoreJournal(store, journal, pauseAt) {
+  const entries = journalEntries(store, journal);
   // Persist an existing issues/ directory too: its creator may have crashed
   // before syncing the store directory entry.
   syncDirectory(store);
@@ -191,7 +210,27 @@ export function commitIssueReservation(store, issuePath, issueBytes, ledgerBytes
   syncDirectory(dirname(store));
   unlinkSync(temp);
   syncDirectory(dirname(store));
-  applyJournal(store, journal, true);
+  applyJournal(store, entries, pauseAt);
+}
+
+function journalEntry(path, before, bytes) {
+  return { path, before, after: digest(bytes), data: bytes.toString("base64") };
+}
+
+export function commitIssueReservation(store, issuePath, issueBytes, ledgerBytes) {
+  const oldLedger = currentBytes(join(store, "issued-ids.md"));
+  if (oldLedger === null || currentBytes(join(store, issuePath)) !== null) fail("Transaction conflict on issue reservation");
+  const entries = [
+    journalEntry(issuePath, null, issueBytes),
+    journalEntry("issued-ids.md", digest(oldLedger), ledgerBytes),
+  ];
+  commitStoreJournal(store, { version: 1, entries }, "issue-ledger-after-first-write");
+}
+
+// The caller holds the canonical store lock and validated the complete graph.
+export function commitIssueTransfer(store, epoch, changes) {
+  const entries = changes.map(({ id, revision, bytes }) => journalEntry(`issues/${id}.md`, revision, bytes));
+  commitStoreJournal(store, { version: 2, kind: "issue-transfer", epoch, entries }, "transfer-after-first-write");
 }
 
 function normalizeSlug(value) {

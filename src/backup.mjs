@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { validateControlRecords, withStoreLock } from "./store-init.mjs";
+import { issueIdPattern, parseIssuedIds, validateControlRecords, withStoreLock } from "./store-init.mjs";
 
 const ref = "refs/projman/backup";
 const marker = "Projman managed backup v1";
@@ -27,7 +27,7 @@ function command(program, args, options = {}) {
   const result = spawnSync(program, args, { encoding: "utf8", ...options });
   if (result.error) fail(`Cannot run ${program}: ${result.error.message}`);
   if (result.status !== 0) fail(`${program} failed: ${(result.stderr || "").trim() || `exit ${result.status}`}`);
-  return (result.stdout || "").trimEnd();
+  return (result.stdout || "").replace(/\n$/, "");
 }
 
 // Git repository selectors, replacement settings and command-line config from
@@ -125,9 +125,9 @@ function snapshot(store) {
   return entries;
 }
 
-function verifiedTreeFiles(treeId, oidPattern) {
-  if (git(["rev-parse", "--verify", `${treeId}^{tree}`]) !== treeId) fail("Ambiguous backup tree");
-  const entries = git(["ls-tree", "-rz", "--full-tree", treeId]).split("\0").filter(Boolean);
+function verifiedTreeFiles(treeId, oidPattern, cwd) {
+  if (git(["rev-parse", "--verify", `${treeId}^{tree}`], { cwd }) !== treeId) fail("Ambiguous backup tree");
+  const entries = git(["ls-tree", "-rz", "--full-tree", treeId], { cwd }).split("\0").filter(Boolean);
   const files = new Map();
   for (const entry of entries) {
     const match = /^100644 blob ([0-9a-f]+)\t(data\/[A-Za-z0-9._/-]+)$/.exec(entry);
@@ -141,22 +141,22 @@ function verifiedTreeFiles(treeId, oidPattern) {
   return files;
 }
 
-function readVerifiedBlob(blob, path) {
+function readVerifiedBlob(blob, path, cwd) {
   const result = spawnSync("git", ["cat-file", "blob", blob], {
-    env: gitEnv, maxBuffer: 16 * 1024 * 1024,
+    cwd, env: gitEnv, maxBuffer: 16 * 1024 * 1024,
   });
   if (result.error || result.status !== 0) fail(`Cannot read complete checkpoint file: ${path}`);
-  if (git(["hash-object", "-t", "blob", "--stdin"], { input: result.stdout }) !== blob) {
+  if (git(["hash-object", "-t", "blob", "--stdin"], { cwd, input: result.stdout }) !== blob) {
     fail(`Ambiguous or invalid checkpoint file: ${path}`);
   }
   return result.stdout;
 }
 
-function verifyBackupHistory(requested) {
-  if (git(["rev-parse", "--is-shallow-repository"]) !== "false") fail("Cannot verify shallow backup history");
+function verifyRepositoryHistory(cwd) {
+  if (git(["rev-parse", "--is-shallow-repository"], { cwd }) !== "false") fail("Cannot verify shallow backup history");
   // Grafts can change the history Git sends even when validation reads the raw
   // commit objects. Refuse them rather than publishing a different history.
-  const graftPath = git(["rev-parse", "--git-path", "info/grafts"]);
+  const graftPath = resolve(cwd, git(["rev-parse", "--git-path", "info/grafts"], { cwd }));
   try {
     const stat = lstatSync(graftPath);
     if (!stat.isFile() || stat.isSymbolicLink()) fail("Invalid Git graft file");
@@ -167,15 +167,21 @@ function verifyBackupHistory(requested) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const symbolic = spawnSync("git", ["symbolic-ref", "-q", ref], { encoding: "utf8", env: gitEnv });
+}
+
+function verifyBackupHistory(cwd, requested) {
+  const symbolic = spawnSync("git", ["symbolic-ref", "-q", ref], { cwd, encoding: "utf8", env: gitEnv });
   if (symbolic.error) fail(`Cannot run git: ${symbolic.error.message}`);
   if (symbolic.status === 0) fail("Backup ref must not be symbolic");
   if (symbolic.status !== 1) fail(`Cannot inspect backup ref: ${symbolic.stderr.trim()}`);
-  const result = spawnSync("git", ["show-ref", "--verify", "--quiet", ref], { encoding: "utf8", env: gitEnv });
+  // Existence must not depend on resolving the ref: a corrupt ref is not an
+  // absent checkpoint and must not permit allocations.
+  const result = spawnSync("git", ["show-ref", "--exists", ref], { cwd, encoding: "utf8", env: gitEnv });
   if (result.error) fail(`Cannot run git: ${result.error.message}`);
-  if (result.status === 1) return null;
+  if (result.status === 2) return null;
   if (result.status !== 0) fail(`Cannot inspect backup ref: ${result.stderr.trim()}`);
-  const tip = git(["rev-parse", "--verify", `${ref}^{commit}`]);
+  verifyRepositoryHistory(cwd);
+  const tip = git(["rev-parse", "--verify", `${ref}^{commit}`], { cwd });
   const oidPattern = tip.length === 40 ? /^[0-9a-f]{40}$/ : /^[0-9a-f]{64}$/;
   if (!oidPattern.test(tip)) fail("Invalid backup object ID");
   if (requested !== undefined && requested !== ref && !oidPattern.test(requested)) fail("Invalid checkpoint reference");
@@ -183,6 +189,8 @@ function verifyBackupHistory(requested) {
   let selected = null;
   const seen = new Set();
   const trees = new Map();
+  const ledgers = new Map();
+  const issueIds = new Set();
   let id = tip;
   while (id) {
     if (!oidPattern.test(id) || seen.has(id) || seen.size >= 100000) fail("Invalid or excessively long backup ancestry");
@@ -190,10 +198,10 @@ function verifyBackupHistory(requested) {
     // Do not use revision walking here: grafts and shallow boundaries can hide
     // raw parent headers even when replacement objects are disabled.
     const raw = spawnSync("git", ["cat-file", "commit", id], {
-      env: gitEnv, maxBuffer: 1024 * 1024,
+      cwd, env: gitEnv, maxBuffer: 1024 * 1024,
     });
     if (raw.error || raw.status !== 0) fail("Cannot read complete backup commit");
-    const actual = git(["hash-object", "-t", "commit", "--stdin"], { input: raw.stdout });
+    const actual = git(["hash-object", "-t", "commit", "--stdin"], { cwd, input: raw.stdout });
     if (actual !== id) fail("Ambiguous or invalid backup commit");
     const text = raw.stdout.toString("utf8");
     const separator = text.indexOf("\n\n");
@@ -212,16 +220,22 @@ function verifyBackupHistory(requested) {
         !/^author .+ \d+ [+-]\d{4}$/.test(lines[0]) ||
         !/^committer .+ \d+ [+-]\d{4}$/.test(lines[1])) fail("Foreign backup ancestry");
     const treeId = treeMatch[1];
-    const files = verifiedTreeFiles(treeId, oidPattern);
+    const files = verifiedTreeFiles(treeId, oidPattern, cwd);
     trees.set(id, treeId);
+    ledgers.set(id, files.get("issued-ids.md"));
+    for (const path of files.keys()) {
+      if (!path.startsWith("issues/")) continue;
+      const issueId = path.slice("issues/".length, -".md".length);
+      if (issueIdPattern.test(issueId)) issueIds.add(issueId);
+    }
     if (id === wanted) selected = files;
     id = parents[0] || null;
   }
-  return { tip, selected, oids: [...seen], trees };
+  return { tip, selected, oids: [...seen], trees, ledgers, issueIds };
 }
 
-function backupTip() {
-  return verifyBackupHistory()?.tip ?? null;
+function backupTip(cwd) {
+  return verifyBackupHistory(cwd)?.tip ?? null;
 }
 
 // The caller holds the store lock when a consistent live snapshot is needed.
@@ -241,25 +255,26 @@ export function readManagedImage(absolutePath) {
 // Verify the complete managed ancestry once and return full OIDs from tip to
 // root. An absent backup ref has no history.
 export function readVerifiedHistory(store) {
-  verifyCheckout(store);
-  return verifyBackupHistory()?.oids ?? [];
+  const cwd = verifyCheckout(store);
+  return verifyBackupHistory(cwd)?.oids ?? [];
 }
 
 // Retains only verified commit/tree IDs. Each scoped file read rechecks its
 // tree, but never traverses the commit graph or loads other file contents.
 export function openVerifiedHistory(store) {
-  verifyCheckout(store);
-  const history = verifyBackupHistory();
+  const cwd = verifyCheckout(store);
+  const history = verifyBackupHistory(cwd);
   const trees = history?.trees ?? new Map();
   const oidPattern = history?.tip.length === 64 ? /^[0-9a-f]{64}$/ : /^[0-9a-f]{40}$/;
   return {
     oids: Object.freeze(history?.oids ?? []),
+    issueIds: Object.freeze([...(history?.issueIds ?? [])]),
     readFile(oid, path) {
       if (!trees.has(oid)) fail("Checkpoint is not in verified backup ancestry");
       if (typeof path !== "string" || !managedPath(`data/${path}`)) fail("Invalid managed checkpoint path");
       verifyCheckout(store);
-      const blob = verifiedTreeFiles(trees.get(oid), oidPattern).get(path);
-      return blob === undefined ? null : readVerifiedBlob(blob, path);
+      const blob = verifiedTreeFiles(trees.get(oid), oidPattern, cwd).get(path);
+      return blob === undefined ? null : readVerifiedBlob(blob, path, cwd);
     },
   };
 }
@@ -268,16 +283,16 @@ export function openVerifiedHistory(store) {
 // checkout. Only the current backup ref or one of its full ancestor OIDs is
 // accepted. All ancestry is verified before any snapshot is returned.
 export function readVerifiedCheckpoint(store, requestedRef) {
-  verifyCheckout(store);
+  const cwd = verifyCheckout(store);
   if (typeof requestedRef !== "string") fail("Invalid checkpoint reference");
-  const history = verifyBackupHistory(requestedRef);
+  const history = verifyBackupHistory(cwd, requestedRef);
   if (!history) fail("No backup checkpoint exists");
   if (!history.selected) fail("Checkpoint is not in verified backup ancestry");
   const oid = requestedRef === ref ? history.tip : requestedRef;
   const files = new Map();
   let total = 0;
   for (const [path, blob] of history.selected) {
-    const bytes = readVerifiedBlob(blob, path);
+    const bytes = readVerifiedBlob(blob, path, cwd);
     total += bytes.length;
     if (total > 64 * 1024 * 1024) fail("Checkpoint snapshot is too large");
     files.set(path, bytes);
@@ -286,32 +301,77 @@ export function readVerifiedCheckpoint(store, requestedRef) {
 }
 
 function verifyCheckout(store) {
-  const top = realpathSync(git(["rev-parse", "--show-toplevel"]));
+  if (typeof store !== "string" || !isAbsolute(store)) fail("Store path must be absolute");
+  const cwd = realpathSync(dirname(store));
+  const top = realpathSync(git(["rev-parse", "--show-toplevel"], { cwd }));
   const rel = relative(top, store);
   if (rel !== "data" || rel.includes(sep)) fail("PROJMAN_STORE must be the checkout's data directory");
+  return cwd;
+}
+
+function assertHistoryContinuity(history, issued, cwd) {
+  if (!history) return;
+  for (const id of history.issueIds) {
+    if (!issued.has(id)) fail(`Allocator ledger rollback: missing issued ID ${id}`);
+  }
+  const checked = new Set();
+  for (const blob of history.ledgers.values()) {
+    if (checked.has(blob)) continue;
+    checked.add(blob);
+    const ids = parseIssuedIds(readVerifiedBlob(blob, "issued-ids.md", cwd).toString("utf8"));
+    for (const id of ids) {
+      if (!issued.has(id)) fail(`Allocator ledger rollback: missing issued ID ${id}`);
+    }
+  }
+}
+
+// The caller holds the canonical store lock and has parsed the live ledger.
+export function assertAllocatorContinuity(store, issued) {
+  if (typeof store !== "string" || !isAbsolute(store)) fail("Store path must be absolute");
+  if (basename(store) !== "data") return;
+  // Only a checkout's top-level data directory can own a managed backup.
+  // Inspect the marker without following it so a broken worktree link still
+  // reaches checkout verification and fails closed.
+  try {
+    lstatSync(join(dirname(store), ".git"));
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  const cwd = verifyCheckout(store);
+  assertHistoryContinuity(verifyBackupHistory(cwd), issued, cwd);
 }
 
 function checkpoint(store) {
-  verifyCheckout(store);
+  const cwd = verifyCheckout(store);
   const entries = snapshot(store);
-  const old = backupTip();
+  const history = verifyBackupHistory(cwd);
+  if (!history) verifyRepositoryHistory(cwd);
+  const issued = new Set(parseIssuedIds(entries.find(([path]) => path === "issued-ids.md")[1].toString("utf8")));
+  assertHistoryContinuity(history, issued, cwd);
+  for (const [path] of entries) {
+    if (!path.startsWith("issues/")) continue;
+    const id = path.slice("issues/".length, -".md".length);
+    if (!issueIdPattern.test(id) || !issued.has(id)) fail(`Issue file lacks issued ID reservation: ${path}`);
+  }
+  const old = history?.tip ?? null;
   const temporary = mkdtempSync(join(tmpdir(), "projman-index-"));
   const env = { GIT_INDEX_FILE: join(temporary, "index") };
   try {
-    git(["read-tree", "--empty"], { env });
+    git(["read-tree", "--empty"], { cwd, env });
     for (const [path, bytes] of entries) {
-      const oid = git(["hash-object", "-w", "--stdin"], { input: bytes, env });
-      git(["update-index", "--add", "--cacheinfo", `100644,${oid},data/${path}`], { env });
+      const oid = git(["hash-object", "-w", "--stdin"], { cwd, input: bytes, env });
+      git(["update-index", "--add", "--cacheinfo", `100644,${oid},data/${path}`], { cwd, env });
     }
-    const tree = git(["write-tree"], { env });
+    const tree = git(["write-tree"], { cwd, env });
     const args = ["commit-tree", tree];
     if (old) {
-      if (git(["rev-parse", "--verify", `${old}^{commit}`]) !== old) fail("Ambiguous backup parent");
+      if (git(["rev-parse", "--verify", `${old}^{commit}`], { cwd }) !== old) fail("Ambiguous backup parent");
       args.push("-p", old);
     }
-    const commit = git(args, { env, input: `${marker}\n` });
+    const commit = git(args, { cwd, env, input: `${marker}\n` });
     const zero = "0".repeat(commit.length);
-    git(["update-ref", "--no-deref", ref, commit, old || zero], { env });
+    git(["update-ref", "--no-deref", ref, commit, old || zero], { cwd, env });
     console.log(`Checkpoint ${commit}`);
   } finally {
     rmSync(temporary, { recursive: true, force: true });
@@ -327,23 +387,23 @@ export function run(args) {
   if (args.length === 5 && args[0] === "push" && args[1] === "--remote" && args[3] === "--branch") {
     const [, , remote, , branch] = args;
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(remote) || !branch || branch.startsWith("-")) fail("Invalid remote or branch");
-    verifyCheckout(storePath());
-    git(["check-ref-format", `refs/heads/${branch}`]);
-    const destinations = git(["remote", "get-url", "--push", "--all", "--", remote]).split("\n");
+    const cwd = verifyCheckout(storePath());
+    git(["check-ref-format", `refs/heads/${branch}`], { cwd });
+    const destinations = git(["remote", "get-url", "--push", "--all", "--", remote], { cwd }).split("\n");
     if (destinations.length !== 1 || !destinations[0]) fail("Remote must have exactly one push destination");
-    const tip = backupTip();
+    const tip = backupTip(cwd);
     if (!tip) fail("No backup checkpoint exists");
     // A full object ID can also be the name of a local branch. A uniquely
     // named, fully qualified temporary ref makes the push source unambiguous.
     const source = `refs/projman/push-${randomUUID()}`;
-    git(["update-ref", "--no-deref", source, tip, "0".repeat(tip.length)]);
-    const pinned = git(["show-ref", "--verify", "--hash", source]);
+    git(["update-ref", "--no-deref", source, tip, "0".repeat(tip.length)], { cwd });
+    const pinned = git(["show-ref", "--verify", "--hash", source], { cwd });
     try {
       if (pinned !== tip) fail("Could not pin the verified backup commit");
       git(["-c", `remote.${remote}.mirror=false`, "push", "--no-follow-tags", "--no-signed",
-        "--recurse-submodules=no", "--", remote, `${source}:refs/heads/${branch}`], { stdio: ["inherit", "inherit", "pipe"] });
+        "--recurse-submodules=no", "--", remote, `${source}:refs/heads/${branch}`], { cwd, stdio: ["inherit", "inherit", "pipe"] });
     } finally {
-      git(["update-ref", "--no-deref", "-d", source, pinned]);
+      git(["update-ref", "--no-deref", "-d", source, pinned], { cwd });
     }
     console.log(`Pushed backup to ${remote}/${branch}`);
     return;

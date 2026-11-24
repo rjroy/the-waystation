@@ -80,11 +80,22 @@ function files(path) {
   }));
 }
 
+function createIssue(f) {
+  ok(f.cli("projman.mjs", "register", "alpha", f.checkout));
+  const result = spawnSync(process.execPath, [join(source, "bin", "projman-issue.mjs"), "create"], {
+    cwd: f.checkout, env: f.env, encoding: "utf8",
+    input: JSON.stringify({ project: "alpha", type: "task", name: "Backup fixture issue" }),
+  });
+  assert.ifError(result.error);
+  return JSON.parse(ok(result));
+}
+
 test("checkpoints contain only the exact data snapshot, preserve checkout state, and never push by default", (t) => {
   const f = fixture(t);
-  mkdirSync(join(f.store, "issues"));
-  writeFileSync(join(f.store, "issues", "one.md"), "first version\n");
-  writeFileSync(join(f.store, "issues", "delete.md"), "to delete\n");
+  const issue = createIssue(f);
+  mkdirSync(join(f.store, "proposals"));
+  writeFileSync(join(f.store, "proposals", "one.md"), "first version\n");
+  writeFileSync(join(f.store, "proposals", "delete.md"), "to delete\n");
   writeFileSync(join(f.checkout, "tracked.txt"), "staged unrelated\n");
   f.git("add", "tracked.txt");
   writeFileSync(join(f.checkout, "tracked.txt"), "unstaged unrelated\n");
@@ -99,7 +110,8 @@ test("checkpoints contain only the exact data snapshot, preserve checkout state,
   assert.equal(observed.status, 0, `checkpoint must create refs/projman/backup pointing to a commit:\n${observed.stderr}`);
   const [ref, first] = changedRef(before, refs(f));
   assert.equal(ref, "refs/projman/backup");
-  const paths = ["data/epoch", "data/issued-ids.md", "data/workers.md", "data/issues/one.md", "data/issues/delete.md"].sort();
+  const paths = ["data/epoch", "data/issued-ids.md", "data/workers.md", "data/projects/alpha.md",
+    `data/issues/${issue.id}.md`, "data/proposals/one.md", "data/proposals/delete.md"].sort();
   assert.deepEqual(tree(f, first), paths);
   for (const path of paths) {
     const blob = run("git", ["show", `${first}:${path}`], f.checkout, f.env);
@@ -112,16 +124,16 @@ test("checkpoints contain only the exact data snapshot, preserve checkout state,
   assert.equal(f.git("status", "--porcelain=v1", "--untracked-files=all"), status);
   assert.equal(ok(run("git", ["--git-dir", f.remote, "for-each-ref", "--format=%(refname)"], f.checkout, f.env)), "", "checkpoint must not push");
 
-  rmSync(join(f.store, "issues", "delete.md"));
-  writeFileSync(join(f.store, "issues", "one.md"), "second version\n");
-  writeFileSync(join(f.store, "issues", "two.md"), "new file\n");
+  rmSync(join(f.store, "proposals", "delete.md"));
+  writeFileSync(join(f.store, "proposals", "one.md"), "second version\n");
+  writeFileSync(join(f.store, "proposals", "two.md"), "new file\n");
   ok(f.cli("projman-backup.mjs", "checkpoint"));
   const second = refs(f).get(ref);
   assert.ok(second && second !== first, "second checkpoint must update the same backup ref");
   assert.equal(f.git("rev-parse", `${second}^`), first);
-  assert.deepEqual(tree(f, second), paths.filter((path) => !path.endsWith("delete.md")).concat("data/issues/two.md").sort());
-  assert.equal(f.git("show", `${second}:data/issues/one.md`), "second version");
-  assert.equal(f.git("show", `${second}:data/issues/two.md`), "new file");
+  assert.deepEqual(tree(f, second), paths.filter((path) => !path.endsWith("delete.md")).concat("data/proposals/two.md").sort());
+  assert.equal(f.git("show", `${second}:data/proposals/one.md`), "second version");
+  assert.equal(f.git("show", `${second}:data/proposals/two.md`), "new file");
   assert.equal(f.git("rev-parse", "HEAD"), head);
   assert.deepEqual(readFileSync(join(f.checkout, ".git", "index")), index);
   assert.equal(readFileSync(join(f.checkout, "tracked.txt"), "utf8"), "unstaged unrelated\n");
@@ -268,8 +280,9 @@ for (const invalid of ["issues/nested/private.md", "proposals/nested/private.md"
 
 test("checkpoint retains managed direct issues and proposals and scoped knowledge", (t) => {
   const f = fixture(t);
-  const paths = ["issues/example.md", "proposals/example.md", "knowledge/global/guides/example.md"];
-  for (const path of paths) {
+  const issue = createIssue(f);
+  const paths = [`issues/${issue.id}.md`, "proposals/example.md", "knowledge/global/guides/example.md"];
+  for (const path of paths.slice(1)) {
     mkdirSync(dirname(join(f.store, path)), { recursive: true });
     writeFileSync(join(f.store, path), `fixture ${path}\n`);
   }

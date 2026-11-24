@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -327,4 +327,55 @@ test("restore reservation proof permits known missing IDs but refuses a stale le
   assert.notEqual(result.status, 0, "a stale reservation proof must not authorize incomplete ledger reads");
   assert.match(`${result.stdout}\n${result.stderr}`, /reserv|ledger|recover|invalid/i);
   assert.deepEqual(snapshot(f.store), before);
+});
+
+test("offline restore preserves an orphan issue reservation from verified ancestry", needsRestore, (t) => {
+  const f = fixture(t);
+  const parent = issue(f, "create", { project: "alpha", type: "task", name: "Parent" });
+  const ledgerPath = join(f.store, "issued-ids.md");
+  const cleanLedger = readFileSync(ledgerPath);
+  const base = checkpoint(f);
+  const child = issue(f, "create", { project: "alpha", type: "task", name: "Historic child", parent: parent.id });
+  assert.equal(child.id, `${parent.id}.1`);
+  const childPath = join(f.store, "issues", `${child.id}.md`);
+
+  // Simulate a historical managed checkpoint produced before orphan records
+  // were refused, followed by a clean tip that omitted the record entirely.
+  f.git("read-tree", base);
+  const blob = ok(run(f, "git", ["hash-object", "-w", "--stdin"], readFileSync(childPath)));
+  f.git("update-index", "--add", "--cacheinfo", `100644,${blob},data/issues/${child.id}.md`);
+  const orphanTree = f.git("write-tree");
+  const ancestor = f.git("commit-tree", orphanTree, "-m", "Projman managed backup v1");
+  const cleanTree = f.git("rev-parse", `${base}^{tree}`);
+  const tip = f.git("commit-tree", cleanTree, "-p", ancestor, "-m", "Projman managed backup v1");
+  f.git("update-ref", "refs/projman/backup", tip, base);
+
+  const moduleUrl = pathToFileURL(join(root, "src", "backup.mjs")).href;
+  const script = `import { readVerifiedCheckpoint } from ${JSON.stringify(moduleUrl)};
+    const ancestor = readVerifiedCheckpoint(process.env.PROJMAN_STORE, ${JSON.stringify(ancestor)});
+    const tip = readVerifiedCheckpoint(process.env.PROJMAN_STORE, "refs/projman/backup");
+    const path = ${JSON.stringify(`issues/${child.id}.md`)};
+    process.stdout.write(JSON.stringify({
+      ancestorIssue: ancestor.files.has(path), tipIssue: tip.files.has(path),
+      ancestorLedger: ancestor.files.get("issued-ids.md").toString("utf8"),
+      tipLedger: tip.files.get("issued-ids.md").toString("utf8")
+    }));`;
+  const verified = JSON.parse(ok(run(f, process.execPath, ["--input-type=module", "-e", script])));
+  assert.equal(verified.ancestorIssue, true);
+  assert.equal(verified.tipIssue, false);
+  for (const ledger of [verified.ancestorLedger, verified.tipLedger]) {
+    assert.ok(!ledger.split("\n").includes(`- ${child.id}`));
+  }
+
+  rmSync(childPath);
+  writeFileSync(ledgerPath, cleanLedger);
+  ok(f.preview());
+  ok(f.activate());
+  assert.ok(readFileSync(ledgerPath, "utf8").split("\n").includes(`- ${child.id}`));
+  assert.equal(existsSync(childPath), false);
+  const beforeRead = snapshot(f.store);
+  const missing = f.request("issue", "get", { id: child.id });
+  assert.notEqual(missing.status, 0);
+  assert.match(`${missing.stdout}\n${missing.stderr}`, /reserved.*unavailable|unavailable.*restore/i);
+  assert.deepEqual(snapshot(f.store), beforeRead);
 });

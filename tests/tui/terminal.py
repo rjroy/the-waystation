@@ -24,9 +24,10 @@ def wait_for(read, predicate, label, seconds=12):
 
 
 class Host:
-    def __init__(self, fixture, binary):
+    def __init__(self, fixture, binary, installed):
         self.fixture = fixture
         self.binary = binary
+        self.installed = installed
         self.origin = fixture / "alpha"
         self.socket = fixture / "tmux.sock"
         self.log = fixture / "server.log"
@@ -78,11 +79,17 @@ class Host:
         assert body["data"]["location"]["directory"] == str(directory), body
         return body["data"]["id"]
 
-    def rpc(self, rpc_id, method, session_id, directory):
+    def rpc(self, rpc_id, method, session_id, directory, **input):
         query = urlencode({"location[directory]": str(directory)})
         return self.request("POST", f"/api/rpc/{rpc_id}/{method}?{query}", {
-            "input": {"sessionID": session_id},
+            "input": {**input, "sessionID": session_id},
         })
+
+    def store_process(self, cwd, operation, *args):
+        command = ["/usr/bin/node", "/tui/store-fixture.mjs", self.installed, operation, *args]
+        result = run(command, cwd=cwd, capture_output=True, text=True, timeout=12)
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        return json.loads(result.stdout)
 
     def tmux(self, *args, check=True):
         command = ["tmux", "-S", str(self.socket), "-f", "/dev/null", *map(str, args)]
@@ -128,6 +135,9 @@ class Terminal:
     def key(self, *keys):
         self.host.tmux("send-keys", "-t", self.name, *keys)
 
+    def identity(self):
+        return self.host.tmux("display-message", "-p", "-t", self.name, "#{pane_id} #{pane_pid}").strip()
+
     def text(self, text):
         self.host.tmux("send-keys", "-t", self.name, "-l", text)
 
@@ -166,7 +176,7 @@ def probe(host):
 
 def main():
     fixture = Path(sys.argv[1])
-    with Host(fixture, sys.argv[2]).running() as host:
+    with Host(fixture, sys.argv[2], sys.argv[4]).running() as host:
         if sys.argv[3] == "probe":
             probe(host)
         elif sys.argv[3] == "switch":

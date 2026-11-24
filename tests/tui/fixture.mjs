@@ -86,29 +86,11 @@ function seedStore(fixture, installed, env, dependencies) {
   for (const project of ["alpha", "beta", "empty"]) {
     projman("register", project, join(fixture, project));
   }
-  const rows = [
-    // IDs do not sort in priority order. Two priorities tie and an unset priority sorts last.
-    { id: "alpha-090", priority: "P1", name: "First tied task" },
-    { id: "alpha-080", priority: "P1", name: "Earlier tied task" },
-    { id: "alpha-060", priority: "P2", name: "Second priority" },
-    { id: "alpha-040", priority: "P3", name: "Third priority" },
-    { id: "alpha-020", priority: "P4", name: "Fourth priority" },
-    { id: "alpha-010", name: "No priority" },
-    { id: "alpha-100", status: "in-progress", priority: "P3", name: "Paused task", blocked_by: ["beta-101"] },
-    { id: "alpha-110", status: "in-progress", priority: "P2", name: "Ongoing task" },
-    { id: "alpha-120", priority: "P1", name: "Waiting task", blocked_by: ["beta-101"] },
-    { id: "alpha-130", status: "closed", priority: "P1", name: "Finished task" },
-    { id: "beta-101", priority: "P2", name: "Remote blocker" },
-    { id: "beta-110", status: "in-progress", priority: "P1", name: "Beta task" },
-  ];
-  const issues = join(env.PROJMAN_STORE, "issues");
-  mkdirSync(issues);
-  for (const row of rows) {
-    const frontmatter = { project: row.id.split("-")[0], status: "open", ...row };
-    const fields = Object.entries(frontmatter).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join("\n");
-    writeFileSync(join(issues, `${row.id}.md`), `---\n${fields}\n---\n\nNotes for ${row.id}.\n`);
-  }
-  writeFileSync(join(env.PROJMAN_STORE, "issued-ids.md"), `# Issued IDs\n${rows.map((row) => `- ${row.id}\n`).join("")}`);
+  sandbox(fixture, env, [
+    "--ro-bind", dependencies, join(fixture, "node_modules"),
+    "--ro-bind", helpers, "/tui",
+    "--", "/usr/bin/node", "/tui/store-fixture.mjs", installed, "seed",
+  ]);
 }
 
 export function runFixture(t, mode) {
@@ -148,7 +130,7 @@ export function runFixture(t, mode) {
     "--ro-bind", binary, binary,
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--ro-bind", helpers, "/tui",
-    "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode,
+    "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode, installed,
   ], 100_000);
   if (output.trim()) t.diagnostic(output.trim());
 }

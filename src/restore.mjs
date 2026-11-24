@@ -178,7 +178,7 @@ function reconcile(store) {
   const liveEpoch = live && epoch(live.files.get("epoch"));
   const tip = readVerifiedCheckpoint(store, tipOid).files;
   const tipEpoch = epoch(tip.get("epoch"));
-  const reservations = new Set();
+  const reservations = new Set(history.issueIds);
   const workers = new Set();
   const collectControls = (ledger, roster) => {
     for (const id of readLedger(ledger)) reservations.add(id);
