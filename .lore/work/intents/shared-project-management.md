@@ -33,6 +33,8 @@ The knowledge-base agent may review items for contradictions and reorganize mate
 
 At session start, prime the agent to use Projman in the current project. Show how to get started and discover the relevant tools, not the whole manual or the entire shared store. A useful first interaction would let an agent identify its project and find available work, then get detailed help on dependencies or knowledge curation only when needed.
 
+Refreshing project context is part of normal use, not just disaster recovery. An agent can ask to refresh its view in the current conversation, including when the operator resumes a months-old session after other sessions have changed the project. It should consult the current store rather than treat remembered issue status, claims, or knowledge as current. A refresh does not require starting a new chat and must not silently overwrite other sessions' work.
+
 The OpenCode TUI should show the active project's work in two groups:
 
 1. **In progress:** show every `in-progress` issue for the project first, even if it has a blocker.

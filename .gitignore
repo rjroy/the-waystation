@@ -44,6 +44,15 @@ yarn-error.log*
 *.tsbuildinfo
 
 # local
+/data/
+/.data.projman.lock
+/.data.projman-journal
+/.data.projman-journal.*.tmp
+/.data.projman-knowledge-journal
+/.data.projman-knowledge-journal.*.tmp
+/.data.projman-restore
+/.data.projman-restore.*
+/.data.projman-read-only
 *.local.json
 *.local.md
 .env

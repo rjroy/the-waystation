@@ -1,0 +1,9 @@
+{
+  "name": "projman-tui-contract-probe",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.mjs",
+    "./tui": "./tui.tsx"
+  }
+}

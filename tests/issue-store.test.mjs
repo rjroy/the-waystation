@@ -1,0 +1,366 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const admin = join(root, "bin", "projman.mjs");
+const cli = join(root, "bin", "projman-issue.mjs");
+const cliExists = existsSync(cli);
+const skip = !cliExists && "issue fixture CLI not implemented";
+
+function fixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), "projman-issue-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = join(directory, "store");
+  const repo = join(directory, "repo");
+  mkdirSync(repo);
+  const env = { ...process.env, PROJMAN_STORE: store };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.PROJMAN_TEST_PAUSE_AT;
+  const setup = (command, args) => {
+    const result = spawnSync(command, args, { cwd: directory, env, encoding: "utf8" });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `fixture setup failed: ${result.stderr}`);
+  };
+  setup("git", ["init", "-q", repo]);
+  setup(process.execPath, [admin, "init"]);
+  setup(process.execPath, [admin, "register", "alpha", repo]);
+  return { directory, store, env };
+}
+
+function invoke(f, operation, request) {
+  const result = spawnSync(process.execPath, [cli, operation], {
+    cwd: f.directory, env: f.env, input: JSON.stringify(request), encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null, `unexpected signal: ${result.signal}`);
+  assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError|ReferenceError/);
+  return result;
+}
+
+function success(result) {
+  assert.equal(result.status, 0, `command failed:\n${result.stdout.slice(0, 2000)}\n${result.stderr.slice(0, 2000)}`);
+  return JSON.parse(result.stdout);
+}
+
+function refuse(result) {
+  assert.notEqual(result.status, 0, "operation unexpectedly succeeded");
+  assert.equal(result.signal, null, "operation terminated by signal");
+  assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError|ReferenceError/);
+  assert.match(`${result.stdout}\n${result.stderr}`, /conflict|stale|revision|claim|immutable|invalid/i);
+}
+
+function create(f, fields = {}) {
+  return success(invoke(f, "create", { project: "alpha", type: "task", name: "Example", ...fields }));
+}
+
+function get(f, id) {
+  return success(invoke(f, "get", { id }));
+}
+
+function start(f, operation, request, overrides = {}) {
+  const child = spawn(process.execPath, [cli, operation], {
+    cwd: f.directory, env: { ...f.env, ...overrides }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const done = new Promise((resolvePromise, reject) => {
+    child.on("error", reject);
+    child.on("close", (status, signal) => resolvePromise({ status, signal, stdout, stderr }));
+  });
+  child.stdin.end(JSON.stringify(request));
+  return { child, done };
+}
+
+async function bounded(promise, message) {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([
+      promise,
+      delay(8000, undefined, { signal: controller.signal }).then(() => { throw new Error(message); }),
+    ]);
+  } finally {
+    controller.abort();
+  }
+}
+
+test("creating a root persists a real issue in the configured store", (t) => {
+  const f = fixture(t);
+  if (cliExists) {
+    const issue = create(f);
+    assert.match(issue.id, /^alpha-[a-z0-9]{3}$/);
+  }
+  const issues = join(f.store, "issues");
+  assert.ok(existsSync(issues), "create must persist an issue (fixture CLI absent or creation failed)");
+  const issue = create(f, { name: "Persisted issue" });
+  assert.ok(existsSync(join(issues, `${issue.id}.md`)), "returned ID must name an issue file");
+  assert.match(readFileSync(join(issues, `${issue.id}.md`), "utf8"), /Persisted issue/);
+  assert.match(readFileSync(join(f.store, "issued-ids.md"), "utf8"), new RegExp(issue.id));
+});
+
+test("child allocation remains unique across independent processes and moved children", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const parent = create(f);
+  const other = create(f);
+  const children = Array.from({ length: 5 }, (_, index) => start(f, "create", {
+    project: "alpha", type: "task", name: `Child ${index}`, parent: parent.id,
+  }));
+  t.after(() => children.forEach(({ child }) => child.kill()));
+  const results = await bounded(Promise.all(children.map(({ done }) => done)), "concurrent creates timed out");
+  const ids = results.map((result) => success(result).id);
+  assert.deepEqual(ids.slice().sort(), Array.from({ length: 5 }, (_, i) => `${parent.id}.${i + 1}`).sort());
+  const moved = get(f, ids[0]);
+  const updated = success(invoke(f, "patch", {
+    id: moved.id, revision: moved.revision, changes: { parent: other.id },
+  }));
+  assert.equal(updated.id, moved.id, "moving must not renumber the issue");
+  assert.equal(get(f, moved.id).parent, other.id);
+  assert.equal(create(f, { parent: parent.id }).id, `${parent.id}.6`);
+  const ledger = readFileSync(join(f.store, "issued-ids.md"), "utf8");
+  for (const id of [parent.id, other.id, ...ids, `${parent.id}.6`]) assert.ok(ledger.includes(id), `ledger missing ${id}`);
+});
+
+test("revision checks reject stale writes and IDs cannot be changed", { skip }, (t) => {
+  const f = fixture(t);
+  const original = create(f);
+  const current = success(invoke(f, "patch", {
+    id: original.id, revision: original.revision, changes: { status: "closed", name: "Updated" },
+  }));
+  assert.equal(current.status, "closed");
+  assert.notEqual(current.revision, original.revision);
+  refuse(invoke(f, "patch", { id: original.id, revision: original.revision, changes: { name: "Stale" } }));
+  refuse(invoke(f, "patch", { id: original.id, revision: current.revision, changes: { id: "alpha-zzz" } }));
+  assert.deepEqual(get(f, original.id), current, "refused writes must leave the issue unchanged");
+});
+
+test("claim-if-ready has one winner across independent processes", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const issue = create(f);
+  const attempts = ["session-a", "session-b"].map((session) =>
+    start(f, "claim-if-ready", { id: issue.id, session }));
+  t.after(() => attempts.forEach(({ child }) => child.kill()));
+  const results = await bounded(Promise.all(attempts.map(({ done }) => done)), "concurrent claims timed out");
+  assert.equal(results.filter((result) => result.status === 0).length, 1);
+  const winner = success(results.find((result) => result.status === 0));
+  const loser = results.find((result) => result.status !== 0);
+  refuse(loser);
+  const stored = get(f, issue.id);
+  assert.equal(stored.status, "in-progress");
+  assert.deepEqual(stored.claim, winner.claim);
+  assert.ok(JSON.stringify(stored.claim).includes("session-"), "claim must retain the winning fixture session");
+  assert.match(`${loser.stdout}\n${loser.stderr}`, /session-[ab]/, "loser must receive the current claimant");
+});
+
+test("description and notes round-trip arbitrary Markdown", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "# Title\n\n## Notes\n---\n```\n<!-- projman:notes -->\n```\n\nTrailing\n";
+  const notes = "## Description\n\n---\n<!-- projman:notes -->\n````\n---\n````\n";
+  const issue = create(f, { name: "Markdown", description, notes });
+  const stored = get(f, issue.id);
+  assert.equal(stored.description, description);
+  assert.equal(stored.notes, notes);
+  const changed = success(invoke(f, "patch", {
+    id: issue.id, revision: stored.revision, changes: { description: notes, notes: description },
+  }));
+  assert.equal(get(f, issue.id).description, notes);
+  assert.equal(get(f, issue.id).notes, description);
+  assert.equal(changed.id, issue.id);
+});
+
+test("leading U+FEFF is preserved in both Markdown fields on create and patch", { skip }, (t) => {
+  const f = fixture(t);
+  const original = create(f, { description: "\uFEFFDescription\n", notes: "\uFEFFNotes\n" });
+  const stored = get(f, original.id);
+  assert.equal(stored.description, "\uFEFFDescription\n");
+  assert.equal(stored.notes, "\uFEFFNotes\n");
+  success(invoke(f, "patch", {
+    id: original.id, revision: stored.revision,
+    changes: { description: "\uFEFF\uFEFFUpdated\n", notes: "\uFEFFUpdated notes\n" },
+  }));
+  const updated = get(f, original.id);
+  assert.equal(updated.description, "\uFEFF\uFEFFUpdated\n");
+  assert.equal(updated.notes, "\uFEFFUpdated notes\n");
+});
+
+test("idle manual append to notes is read exactly and changes the revision", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "Description\n<!-- projman:notes -->\nA delimiter inside the description.\n";
+  const notes = "Initial notes.\n";
+  const issue = create(f, { description, notes });
+  const file = join(f.store, "issues", `${issue.id}.md`);
+  const addition = "\n## Manual follow-up\n\nPlain notes with é.\n";
+  appendFileSync(file, addition, "utf8");
+  const updated = get(f, issue.id);
+  assert.equal(updated.description, description);
+  assert.equal(updated.notes, notes + addition);
+  assert.notEqual(updated.revision, issue.revision);
+  refuse(invoke(f, "patch", { id: issue.id, revision: issue.revision, changes: { name: "Stale" } }));
+  assert.equal(get(f, issue.id).notes, notes + addition);
+});
+
+test("idle insertion cannot silently move description text into notes", { skip }, (t) => {
+  const f = fixture(t);
+  const marker = "\n<!-- projman:notes -->\n";
+  const prefix = "Description prefix";
+  const tail = "Description tail";
+  const description = prefix + marker + tail;
+  const notes = "Original notes.\n";
+  const issue = create(f, { description, notes });
+  const insertion = "x".repeat(Buffer.byteLength(marker + tail));
+  const editedDescription = prefix + insertion + marker + tail;
+  const path = join(f.store, "issues", `${issue.id}.md`);
+  const original = readFileSync(path, "utf8");
+  assert.ok(original.includes(description), "fixture description must be present in the issue file");
+  const edited = original.replace(description, editedDescription);
+  writeFileSync(path, edited);
+
+  const result = invoke(f, "get", { id: issue.id });
+  if (result.status === 0) {
+    const recovered = success(result);
+    assert.equal(recovered.description, editedDescription);
+    assert.equal(recovered.notes, notes);
+    assert.notEqual(recovered.revision, issue.revision);
+  } else {
+    assert.match(`${result.stdout}\n${result.stderr}`, /ambigu|cannot.*(?:boundar|separat|determin)/i,
+      "unrecoverable boundary must be reported as ambiguous");
+  }
+  assert.equal(readFileSync(path, "utf8"), edited, "read must not alter the manual edit");
+});
+
+test("four MiB of valid Markdown survives create and get", { skip, timeout: 30000 }, (t) => {
+  const f = fixture(t);
+  const description = "# Large document\n" + "a".repeat(4 * 1024 * 1024) + "\n\n## Notes\né\n";
+  const notes = "Notes remain distinct.\n";
+  const digest = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+  const expected = digest(description);
+  const issue = create(f, { description, notes });
+  assert.equal(digest(issue.description), expected);
+  const stored = get(f, issue.id);
+  assert.equal(digest(stored.description), expected);
+  assert.equal(digest(stored.notes), digest(notes));
+});
+
+test("isolated UTF-16 surrogates are rejected without changing persisted issues", { skip }, (t) => {
+  const f = fixture(t);
+  const issue = create(f, { description: "Original description", notes: "Original notes" });
+  const path = join(f.store, "issues", `${issue.id}.md`);
+  const before = readFileSync(path);
+  const ledger = readFileSync(join(f.store, "issued-ids.md"));
+  for (const [field, value] of [["description", "\ud800"], ["notes", "\udc00"]]) {
+    for (const result of [
+      invoke(f, "create", { project: "alpha", type: "task", name: "Invalid", [field]: value }),
+      invoke(f, "patch", { id: issue.id, revision: issue.revision, changes: { [field]: value } }),
+    ]) {
+      assert.notEqual(result.status, 0, `isolated surrogate in ${field} must be rejected`);
+      assert.match(`${result.stdout}\n${result.stderr}`, /invalid|unicode|surrogate|utf/i);
+    }
+    assert.deepEqual(readFileSync(path), before);
+    assert.deepEqual(readFileSync(join(f.store, "issued-ids.md")), ledger);
+  }
+  assert.deepEqual(get(f, issue.id), issue);
+});
+
+async function interruptReservation(f) {
+  const parent = create(f);
+  const childId = `${parent.id}.1`;
+  const pending = start(f, "create", {
+    project: "alpha", type: "task", name: "Interrupted child", parent: parent.id,
+  }, { PROJMAN_TEST_PAUSE_AT: "issue-ledger-after-first-write" });
+  try {
+    await bounded(Promise.race([
+      new Promise((resolvePromise) => {
+        let seen = "";
+        pending.child.stderr.on("data", (chunk) => {
+          seen += chunk;
+          if (seen.includes("PROJMAN_TEST_PAUSED issue-ledger-after-first-write\n")) resolvePromise();
+        });
+      }),
+      pending.done.then((result) => { throw new Error(`fixture exited before boundary: ${result.stderr}`); }),
+    ]), "fixture did not reach the controlled write boundary");
+    pending.child.kill("SIGKILL");
+    const killed = await bounded(pending.done, "interrupted fixture did not exit");
+    assert.equal(killed.signal, "SIGKILL");
+  } finally {
+    pending.child.kill("SIGKILL");
+  }
+  return { parent, childId };
+}
+
+function assertRecovered(f, parent, childId) {
+  const recovered = get(f, childId);
+  assert.equal(recovered.id, childId);
+  assert.equal(recovered.name, "Interrupted child");
+  assert.equal(recovered.parent, parent.id);
+  assert.ok(existsSync(join(f.store, "issues", `${childId}.md`)));
+  assert.ok(readFileSync(join(f.store, "issued-ids.md"), "utf8").includes(childId));
+  assert.equal(create(f, { parent: parent.id }).id, `${parent.id}.2`);
+}
+
+test("read rolls forward an issue and ledger interrupted by SIGKILL", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const { parent, childId } = await interruptReservation(f);
+  assertRecovered(f, parent, childId);
+});
+
+// Test-owned reconstruction of a stage interrupted while writeNew was writing.
+// The journal is durable and contains the intended full image.
+function journalFixture(f) {
+  const path = join(f.directory, ".store.projman-journal");
+  const bytes = readFileSync(path);
+  const journal = JSON.parse(bytes);
+  const ledger = journal.entries.find((entry) => entry.path === "issued-ids.md");
+  assert.ok(ledger, "interrupted transaction must contain a ledger image");
+  const stage = join(f.store, `.projman-txn-${ledger.after}.tmp`);
+  return { path, bytes, ledger, stage };
+}
+
+test("replay replaces an incomplete stage when live targets match the journal", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const { parent, childId } = await interruptReservation(f);
+  const { ledger, stage } = journalFixture(f);
+  const image = Buffer.from(ledger.data, "base64");
+  assert.ok(image.length > 1);
+  writeFileSync(stage, image.subarray(0, 1), { flag: "wx" });
+  assertRecovered(f, parent, childId);
+});
+
+test("replay refuses an unexplained live target conflict without altering evidence", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const { childId } = await interruptReservation(f);
+  const { path, bytes, ledger, stage } = journalFixture(f);
+  const ledgerPath = join(f.store, ledger.path);
+  const issuePath = join(f.store, "issues", `${childId}.md`);
+  const issueBytes = readFileSync(issuePath);
+  const conflict = Buffer.from("# Unexplained ledger edit\n");
+  writeFileSync(ledgerPath, conflict);
+  writeFileSync(stage, Buffer.from(ledger.data, "base64").subarray(0, 1), { flag: "wx" });
+  const stageBytes = readFileSync(stage);
+  const result = invoke(f, "get", { id: childId });
+  assert.notEqual(result.status, 0);
+  assert.match(`${result.stdout}\n${result.stderr}`, /conflict.*issued-ids\.md/i);
+  assert.deepEqual(readFileSync(ledgerPath), conflict);
+  assert.deepEqual(readFileSync(issuePath), issueBytes);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readFileSync(stage), stageBytes);
+});
+
+test("replay accepts fully published targets with a leftover incomplete stage", { skip, timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const { parent, childId } = await interruptReservation(f);
+  const { ledger, stage } = journalFixture(f);
+  const image = Buffer.from(ledger.data, "base64");
+  writeFileSync(join(f.store, ledger.path), image);
+  writeFileSync(stage, image.subarray(0, 1), { flag: "wx" });
+  assertRecovered(f, parent, childId);
+});
