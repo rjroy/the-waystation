@@ -1,81 +1,143 @@
 # Projman for OpenCode (pilot)
 
-Projman is a personal project-management plugin for OpenCode 2.4+, intended for one local, private Markdown checkout. This repository continues to use Beads as its authoritative issue tracker. This pilot is not a production cutover.
+Projman is a personal project-management plugin for OpenCode 2.4+, intended for one local, private Markdown checkout. Beads remains this repository's authoritative tracker. This pilot is not a production cutover.
 
-## Disposable pilot setup
+## Disposable local install
 
-Use two disposable Git checkouts: a plugin checkout and project A. The canonical store is `<plugin-checkout>/data`, ignored on the plugin source branch. Run the operator commands from the plugin checkout; do not put the store in project A. Linux, Git, `flock` (util-linux), Node.js, and OpenCode are required. The minimum supported Node.js version has not yet been established.
+Use only disposable checkouts for the plugin/store and project A. Linux, Git 2.43 or newer, `flock` (util-linux), Node.js, and OpenCode are required. Git 2.43+ is needed for `git show-ref --exists` in backup and allocator checkpoint-continuity checks. The local npm-pack/install/bin rehearsal was run with Node.js `v26.13.1`; this is a tested runtime, not a declared minimum.
 
-For example, make a disposable plugin checkout from this source tree and a separate disposable project checkout, then from the plugin checkout:
-
-```sh
-npm ci --ignore-scripts
-node /absolute/path/to/disposable-plugin-checkout/bin/projman.mjs init
-node /absolute/path/to/disposable-plugin-checkout/bin/projman.mjs register alpha /absolute/path/to/disposable-project-A
-```
-
-`PROJMAN_STORE` is required by the CLI and must be the absolute path to the plugin checkout's `data` directory:
+Pack the package from the source checkout and install its tarball under an isolated prefix (no publish step):
 
 ```sh
-export PROJMAN_STORE=/absolute/path/to/disposable-plugin-checkout/data
+npm pack --ignore-scripts --pack-destination /tmp/opencode
+npm install --prefix /tmp/opencode/projman-install --ignore-scripts --no-audit --no-fund \
+  /tmp/opencode/opencode-projman-plugin-0.1.0.tgz
 ```
 
-Set the same variable in the OpenCode process environment. Registration requires project A to be a Git repository and uses a lowercase alphanumeric project slug. Keep the plugin checkout private: `data/` is local project data, not source to commit or publish.
+Create a disposable Git checkout for the store and another Git repository for project A. Set the absolute `PROJMAN_STORE` path **before** initializing the store:
 
-In project A, create a project-local `opencode.json` that loads the absolute plugin checkout path as one plugin entry:
+```sh
+mkdir -p /tmp/opencode/projman-checkout /tmp/opencode/project-A
+git -C /tmp/opencode/projman-checkout init
+git -C /tmp/opencode/project-A init
+export PROJMAN_STORE=/tmp/opencode/projman-checkout/data
+export PATH="/tmp/opencode/projman-install/node_modules/.bin:$PATH"
+cd /tmp/opencode/projman-checkout
+projman init
+projman register alpha /tmp/opencode/project-A
+```
+
+The installed package creates npm shims `projman`, `projman-backup`, `projman-migrate`, and `projman-restore`. Registration requires a Git repository and a lowercase alphanumeric project slug. Keep `data/` and credentials private; do not commit or publish them.
+
+Set the same `PROJMAN_STORE` in the OpenCode process environment. In project A, create a project-local `opencode.json` with the absolute installed package path as **one** plugin entry:
 
 ```json
 {
-  "plugins": ["/absolute/path/to/disposable-plugin-checkout"]
+  "plugins": ["/tmp/opencode/projman-install/node_modules/opencode-projman-plugin"]
 }
 ```
 
-The package loader and host fixture use this single entry for the server and TUI integrations; do not add `/tui` as a second plugin. Keep private data and credentials out of configuration.
+Do not add `/tui` as a second plugin. Keep private data and credentials out of configuration and package contents.
 
-## Using Projman
+## Issue workflows
 
-The server contributes a short primer to the session with the active project and pointers to `projman_help()` and `projman_work()`. Help describes the available tools; work lists in-progress and ready issues. `projman_refresh(...)` reads current work and selected issues/knowledge in the same chat without rewriting its transcript.
+The server primer points to `projman_help()` and `projman_work()`. Find searches issue IDs and names in the active project, including blocked and closed issues; use an explicit project only for a deliberate cross-project read. Use `projman_help({topic:"issues"})` to see the issue-tool names and inputs:
 
-When another session changes an issue, refresh before editing. `projman_issue_patch` checks the revision supplied by a fresh read and rejects stale revisions. Re-read the issue, review the newer content, and intentionally retry with its current revision.
+```js
+projman_issue_find({ query: "parser" })
+projman_issue_get({ id: "alpha-abc" })
+projman_issue_create({ type: "task", name: "Handle parser error" })
+```
 
-### Human edits to issue files
+Claim a ready issue as the calling session. Keep the returned epoch and generation as the claim token. Release with that exact token; takeover must name the current claimant and token, and returns a new token that invalidates the old one:
 
-An issue is one Markdown file. If making a user-approved manual edit, preserve its frontmatter and exactly the per-issue comment already in that file; edit the description, notes, or both. If the comment is missing or duplicated, the system refuses to read or write rather than guess. Restore it deliberately from a known prior copy when safe; do not substitute an arbitrary replacement. Unambiguous legacy issue files are upgraded to the current format on their next system write.
+```js
+projman_issue_claim({ id: "alpha-abc" })
+projman_issue_release({ id: "alpha-abc", epoch: "<claim epoch>", generation: 1 })
+projman_issue_takeover({
+  id: "alpha-abc", previousSession: "<current session>",
+  epoch: "<current claim epoch>", generation: 1
+})
+```
 
-With the TUI integration loaded, run `/projman-work`. The read-only panel shows project in-progress and ready issues, priority/block status, and selected issue description and notes. It refreshes periodically; Up/Down selects or scrolls, Enter opens details, `r` refreshes, and Esc backs out or closes.
+For an edit or reparent, first get the current revision. Reparenting changes the parent link, not the issue ID:
 
-Operator commands are separate from model-facing host tools. Operator CLIs: `projman` (`init`, `register`), `projman-backup`, and `projman-migrate` (preview). Host tools include `projman_help`, `projman_work`, `projman_issue_get`, `projman_issue_patch`, `projman_refresh`, and scoped knowledge tools.
+```js
+projman_issue_patch({
+  id: "alpha-abc", revision: "<current revision>",
+  changes: { parent: "alpha-def" }
+})
+```
 
-## Version checks and evidence
+Stale revisions fail without applying the edit. For subtree transfer, preview and inspect the affected IDs/token, then confirm with that token; if the preview is stale, make a new preview:
 
-Check the actual host binary and runtime with:
+```js
+projman_issue_transfer_preview({ id: "alpha-abc", destination: "beta" })
+projman_issue_transfer_confirm({
+  id: "alpha-abc", destination: "beta", token: "<preview token>"
+})
+```
+
+When another session changes work, refresh without replacing the conversation, then review current content and revisions before editing:
+
+```js
+projman_refresh({ issueIds: ["alpha-abc"] })
+```
+
+An issue is one Markdown file with frontmatter and a unique generated divider between description and notes. Preserve both when editing manually. A missing or duplicated divider is an error; do not guess the split. Unambiguous legacy records upgrade on their next successful system write.
+
+With the TUI integration loaded, `/projman-work` opens the read-only work view. Select an issue for details without claiming it; `r` refreshes, and Esc backs out or closes.
+
+### Knowledge curation
+
+Import source with `projman_knowledge_import({project:"alpha",data:"..."})`. This creates a pending proposal and dispatches a curator; a distinct reviewer must accept or reject the exact candidate bytes. If rejected, inspect the proposal and have the curator revise it. If dispatch remains pending, use `projman_knowledge_redispatch`. Preserve conflicting source claims and ask the operator to decide; do not infer a resolution.
+
+## Version checks
+
+Run host checks with the actual binary path. The version command must expand the variable:
 
 ```sh
-OPENCODE_HOST_BIN=/absolute/path/to/opencode node --test tests/host-readiness.test.mjs
-OPENCODE_HOST_BIN=/absolute/path/to/opencode node --test tests/host-refresh.test.mjs
-OPENCODE_HOST_BIN=/absolute/path/to/opencode node --test tests/host-knowledge.test.mjs
-OPENCODE_HOST_BIN=/absolute/path/to/opencode node --test --test-name-pattern='Projman shows' tests/tui-work.test.mjs
-OPENCODE_HOST_BIN --version
+export OPENCODE_HOST_BIN=/absolute/path/to/opencode
+"$OPENCODE_HOST_BIN" --version
 node --version
+OPENCODE_HOST_BIN="$OPENCODE_HOST_BIN" node --test tests/host-readiness.test.mjs
+OPENCODE_HOST_BIN="$OPENCODE_HOST_BIN" node --test tests/host-refresh.test.mjs
+OPENCODE_HOST_BIN="$OPENCODE_HOST_BIN" node --test tests/host-knowledge.test.mjs
+OPENCODE_HOST_BIN="$OPENCODE_HOST_BIN" node --test --test-name-pattern='Projman shows' tests/tui-work.test.mjs
 ```
 
-The installed-host checks and TUI fixture have passed on native OpenCode 2.4.0 and 2.4.1. Host refresh and native knowledge workflows have also passed on both versions. These are automated disposable-fixture results, not a production deployment or cutover decision.
+Prior disposable host checks are documented in `.lore/work/validation/projman-readiness.md`; they are not deployment or cutover evidence.
 
-## Backup and remaining limits
+## Backup and restore limits
 
-Run backup commands from the plugin checkout, where `PROJMAN_STORE` points to its `data/`:
+Backups bind to the Git checkout that contains `PROJMAN_STORE`; the operator command can be invoked from elsewhere, but running it from that checkout is recommended. Git checkpoints need a commit identity; set it **locally in the disposable checkout only**, never globally:
 
 ```sh
-node bin/projman-backup.mjs checkpoint
+cd /tmp/opencode/projman-checkout
+git config user.name "Projman Fixture"
+git config user.email "fixture@example.invalid"
+projman-backup checkpoint
 ```
 
-This creates a local checkpoint under `refs/projman/backup` in the plugin checkout. It does not automatically push. Publishing requires an explicit destination: `node bin/projman-backup.mjs push --remote <remote> --branch <branch>`. Do not push private data without approval.
+This creates a local checkpoint under `refs/projman/backup`; no remote is needed and this runbook does not push.
 
-The native host knowledge pipeline and both tested OpenCode versions (2.4.0 and 2.4.1) have been verified in disposable integration tests. The offline restore CLI's preview, activate, resume, and abort paths have also been tested in disposable stores (11/11). For example, run from the plugin checkout with no plugin/host writers running and a disposable store:
+Restore is offline and only for a disposable store with all plugin/host writers stopped:
 
 ```sh
-node bin/projman-restore.mjs preview --ref refs/projman/backup --stage /absolute/path/outside-plugin-checkout/restore-stage
-node bin/projman-restore.mjs activate --stage /absolute/path/outside-plugin-checkout/restore-stage
+projman-restore preview --ref refs/projman/backup \
+  --stage /tmp/opencode/restore-stage
+projman-restore activate --stage /tmp/opencode/restore-stage
 ```
 
-Restore is an offline operator operation, not automatic cutover. Existing sessions have no write grant after restore; a trusted post-restore write-admission UX is not implemented. If multiple checkpoints have ambiguous divergent paths, restore stops rather than auto-merging. This is distinct from normal same-chat refresh, which reads current data and does not perform recovery. Restore testing does not make the overall readiness gate GO; keep evaluation disposable and do not replace Beads or cut over production data.
+Activation deliberately leaves the restored store permanently read-only: trusted post-restore write admission is not implemented. Ambiguous divergent history stops for operator reconciliation rather than auto-merging. Restore is distinct from normal same-chat refresh.
+
+## Beads migration rehearsal
+
+[docs/beads-rehearsal.md](docs/beads-rehearsal.md) documents the disposable Beads v1.2.2 export-to-stage rehearsal. It exports a fresh fixture, previews, then stages into a disposable store with the actual command:
+
+```sh
+node bin/projman-migrate.mjs --project alpha --stage "$REHEARSAL/stage" \
+  --repository "$REHEARSAL/repository" "$REHEARSAL/source/export.jsonl"
+```
+
+The recorded fixture stage, normal issue-interface read-back, loss reports, and candidate discard passed. This rehearses an isolated import only; it does not change a live Beads database or authorize cutover. Beads remains authoritative.

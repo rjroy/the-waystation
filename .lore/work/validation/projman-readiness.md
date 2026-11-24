@@ -1,14 +1,45 @@
 ---
-title: Projman first implementation step and go/no-go gate
-date: 2026-11-23
-status: draft
+title: Projman local delivery and readiness gate
+date: 2026-11-24
+status: completed
 tags: [opencode-plugin, compatibility, readiness]
 related: [.lore/work/design/projman.md, .lore/work/intents/shared-project-management.md]
 ---
 
-# Projman first implementation step and go/no-go gate
+# Projman local delivery and readiness gate
 
-**Current result: in progress, not GO.** The official `@opencode/cli@2.4.0` binary runs in isolation alongside the installed 2.4.1. This gate retires architectural unknowns before unattended implementation. It does not claim that passing a prototype proves the finished plugin correct.
+**GO for local installation, not deployment.** On the settled implementation, the full native OpenCode 2.4.0 suite passed **123/123**, exit 0, and the native 2.4.1 host-facing suite passed **11/11**, exit 0. Neither run skipped a test. Beads stays authoritative; no live migration, remote push, or global configuration change was made or authorized.
+
+Reports: `/tmp/opencode/projman-goal-native240.report` and `/tmp/opencode/projman-goal-native241.report`. Retained production terminal captures: `/tmp/opencode/projman-tui-AHuvXg` (2.4.0) and `/tmp/opencode/projman-tui-2CKhHi` (2.4.1). The disposable native session-provenance probe also exited 0 on each binary. These results establish the two tested releases, not compatibility with every later release.
+
+### Local acceptance evidence
+
+The npm tarball installed in an isolated prefix; the archive's file allowlist and runtime imports matched. All four command shims were executable. Installed `projman init`, `register`, `projman-migrate --stage` and a read-back of the mapped issue exited 0. Tested with Node 26.13.1, npm 11.20.0 and Git 2.56.0. The retained local archive `opencode-projman-plugin-0.1.0.tgz` has SHA-256 `e4b7b5fc618c3e6933c6f25f410f737e0cbd3f92830537e10ab0640add8b7e7d`; packaging evidence and companion runbooks are under `/tmp/opencode/projman-local-release/`. Temporary artifacts can be removed; the repository contains the sources and [install instructions](../../../README.md).
+
+| Gate | Result | Evidence and limit |
+|---|---|---|
+| Bootstrap and first write | PASS | `store-init`, `bootstrap-recovery`, and `issue-store` exercise explicit initialization, registration, journal recovery, competing writers and refusal on damaged metadata. `issue-completion` exercises all 46,656 root IDs and interrupting a multi-record transfer. |
+| Installation on the minimum release | PASS | A locally packed tarball installed under an isolated prefix; npm's four executable shims ran on Node 26.13.1. `host-readiness` loads the package into a native host, reads the primer, and executes real tools. `tui-work` exercises its terminal entry. No global install was used. |
+| Repository and session identity | PASS | `host-issue-lifecycle` uses two actual sessions, scope-checked creation, default vs explicit search, stale-token rejection and confirmed transfer. `host-refresh` keeps the same conversation and rejects stale edits. `tui-switch` changes the selected project with a query in flight. |
+| Independent knowledge review | PASS | `host-knowledge` and `host-dispatch-order` verify separate host-created identities, refusal of wrong-role writes, rejection, redispatch and publication of the reviewed bytes. The worker is instructed to preserve contradictions; the test establishes the workflow, not that a model is a factual oracle. |
+| Terminal work view | PASS | `tui-work` tests keyboard details, priority and blocked state, narrow and empty views, and no mutations by reads. The same Alpha panel observes Beta close and reopen a blocker; its visible Ready IDs match the shared work query. |
+| Local persistence | PASS | Issue/knowledge recovery and restore suites cover the tested process-kill boundaries. Issue tests verify human-edited Unicode Markdown, unique dividers, stale revisions, claim generations, and membership-bound atomic transfer. This is not a power-loss guarantee for every filesystem. |
+| Backup and offline recovery | FALLBACK VERIFIED | `backup`, `allocator-checkpoint` and `restore` exercise verified Git history, local ref publication without index/HEAD changes, conflict refusal, epoch rotation and crash resume/abort. Restored stores have **no writer admission**. An old release against a newly admitted post-restore claimant is not a claimed outcome: no such claimant can exist under this fallback. |
+| Tracker replacement rehearsal | FALLBACK VERIFIED | Real Beads 1.2.2 export, preview, stage, ordinary issue read-back and discard ran on disposable data. Tested hierarchy, blocker, status, notes, loss reports and source hash: [reproduce the rehearsal](../../../docs/beads-rehearsal.md). This verifies rehearsal only, not permission to replace the live tracker. |
+
+**Repeat the release checks.** Use Linux with Git 2.43+, `flock`, installed dependencies, `bwrap`, Python 3, tmux, and unprivileged namespaces for the terminal fixtures. Supply absolute paths to the native Linux executables, not npm launchers. `OPENCODE_TUI_KEEP_FIXTURE=1` retains terminal captures under `/tmp/opencode`; omit it when retention is unnecessary.
+
+```sh
+mkdir -p /tmp/opencode
+export NATIVE_240=/absolute/path/to/native-2.4.0/opencode
+export NATIVE_241=/absolute/path/to/native-2.4.1/opencode
+"$NATIVE_240" --version && "$NATIVE_241" --version
+OPENCODE_HOST_BIN="$NATIVE_240" node --test --test-concurrency=1 tests/*.test.mjs
+OPENCODE_HOST_BIN="$NATIVE_241" node --test --test-concurrency=1 \
+  tests/host-readiness.test.mjs tests/host-refresh.test.mjs \
+  tests/host-knowledge.test.mjs tests/host-issue-lifecycle.test.mjs \
+  tests/tui-work.test.mjs tests/tui-switch.test.mjs
+```
 
 ### Observed during the first pass
 
@@ -34,7 +65,7 @@ Replay the native session-provenance check with `PROOF_TMPDIR=/tmp/opencode bash
 - A disposable Beads 1.2.2 export piped to `node bin/projman-migrate.mjs --project alpha /dev/stdin` exited 0. Three issues were represented, the child retained its mapped parent prefix, its blocker resolved to the mapped ID, and 21 unmapped entries were reported. This is a read-only preview, not a live migration or cutover.
 - `node --test tests/store-init.test.mjs tests/bootstrap-recovery.test.mjs tests/issue-store.test.mjs` exited 0 (22/22). Five child-creation processes received unique sequential IDs; two claimants produced exactly one winner. Killing the issue writer after its first synced replacement left a journal that the next read recovered; the next allocation did not reuse the interrupted child's ID. This establishes recovery at the tested process-kill boundary, not resilience to every possible power loss.
 
-**Operator decision required: ordinary session admission after restore.** On stock 2.4.0 and 2.4.1 the probe did not find a trustworthy marker distinguishing ordinary session creation from import or ID reuse. The default server does not persist a usable creation-event history. Recommended fallback: following a restore, existing and independently opened sessions can read, but the operator invokes **Open Projman write session** to create a fresh session through the trusted dispatcher. Bind its grant to the returned host identity and observed creation instance. If continuity is lost, require a new trusted creation rather than re-granting by ID alone. This changes recovery UX and is not an approved fallback until the operator chooses it. Nothing here authorizes treating arbitrary resumed sessions as new.
+**Recovery decision for this delivery: read-only after activation.** On stock 2.4.0 and 2.4.1 neither a session event, timestamp nor ID proves a fresh post-restore writer. Normal resume still supports revision-checked writes. After a restore, existing and independently opened sessions may read, but no session can acquire a new claim or write grant. A future writable recovery flow needs separate operator approval and proof; it is not a prerequisite for this read-only recovery contract.
 
 ## Run one installed vertical slice
 
