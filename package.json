@@ -22,6 +22,7 @@
     "src/restore.mjs",
     "src/backup.mjs",
     "src/migration-preview.mjs",
+    "src/migration-stage.mjs",
     "bin/projman.mjs",
     "bin/projman-backup.mjs",
     "bin/projman-migrate.mjs",

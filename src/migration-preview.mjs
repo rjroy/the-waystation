@@ -1,5 +1,16 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { stageMigration } from "./migration-stage.mjs";
+
+function readExport(file) {
+  const bytes = readFileSync(file);
+  try {
+    // Preserve a leading BOM, matching the previous readFileSync UTF-8 behavior.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("Export is not valid UTF-8; correct the source file before retrying");
+  }
+}
 
 function argumentsForPreview(args) {
   if (args.length !== 3 || args[0] !== "--project" || !args[1] || !args[2] ||
@@ -93,9 +104,10 @@ function preview(source, project) {
     if (value && typeof value === "object") return Object.values(value).some(hasUnsafeNumber);
     return false;
   }
-  const report = (id, field, value, reason, raw = rawLines.get(id)) => {
+  const report = (id, field, value, reason, raw = rawLines.get(id), disposition) => {
     const detail = hasUnsafeNumber(value) ? `${reason}; parsed numeric value may be imprecise, consult source_line` : reason;
-    unmapped.push({ original_id: id, field, value, reason: detail, source_line: raw });
+    unmapped.push({ original_id: id, field, value, reason: detail, source_line: raw,
+      ...(disposition ? { disposition } : {}) });
   };
   for (const { value, line, raw, prioritySource } of source) {
     const object = value !== null && typeof value === "object" && !Array.isArray(value);
@@ -226,14 +238,27 @@ function preview(source, project) {
         record.blocked_by.push(target);
       }
       const extra = Object.fromEntries(Object.entries(edge).filter(([key]) => !["issue_id", "depends_on_id", "type"].includes(key)));
-      if (Object.keys(extra).length) report(id, field, edge, "Dependency metadata has no target equivalent");
+      if (Object.keys(extra).length) report(id, field, edge, "Dependency metadata has no target equivalent", rawLines.get(id), "metadata-only");
     }
   }
   return { records, unmapped };
 }
 
 export function run(args) {
+  if (args.includes("--stage") || args.includes("--repository")) {
+    if (args.length !== 7 || args[0] !== "--project" || !/^[A-Za-z0-9]+$/.test(args[1] ?? "") ||
+        args[1].toLowerCase() === "global" || args[2] !== "--stage" || !args[3] ||
+        args[4] !== "--repository" || !args[5] || !args[6]) {
+      throw new Error("Usage: projman-migrate --project <project-slug> --stage <absolute-new-dir> --repository <git-repo> <export.jsonl>");
+    }
+    const project = args[1].toLowerCase();
+    const source = parseExport(readExport(args[6]));
+    const report = preview(source, project);
+    stageMigration({ project, stage: args[3], repository: args[5], sourceFile: args[6], report });
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
   const { project, file } = argumentsForPreview(args);
-  const source = parseExport(readFileSync(file, "utf8"));
+  const source = parseExport(readExport(file));
   process.stdout.write(`${JSON.stringify(preview(source, project), null, 2)}\n`);
 }
