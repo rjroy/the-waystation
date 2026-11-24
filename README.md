@@ -38,6 +38,10 @@ The server contributes a short primer to the session with the active project and
 
 When another session changes an issue, refresh before editing. `projman_issue_patch` checks the revision supplied by a fresh read and rejects stale revisions. Re-read the issue, review the newer content, and intentionally retry with its current revision.
 
+### Human edits to issue files
+
+An issue is one Markdown file. If making a user-approved manual edit, preserve its frontmatter and exactly the per-issue comment already in that file; edit the description, notes, or both. If the comment is missing or duplicated, the system refuses to read or write rather than guess. Restore it deliberately from a known prior copy when safe; do not substitute an arbitrary replacement. Unambiguous legacy issue files are upgraded to the current format on their next system write.
+
 With the TUI integration loaded, run `/projman-work`. The read-only panel shows project in-progress and ready issues, priority/block status, and selected issue description and notes. It refreshes periodically; Up/Down selects or scrolls, Enter opens details, `r` refreshes, and Esc backs out or closes.
 
 Operator commands are separate from model-facing host tools. Operator CLIs: `projman` (`init`, `register`), `projman-backup`, and `projman-migrate` (preview). Host tools include `projman_help`, `projman_work`, `projman_issue_get`, `projman_issue_patch`, `projman_refresh`, and scoped knowledge tools.

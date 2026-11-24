@@ -225,17 +225,137 @@ test("idle insertion cannot silently move description text into notes", { skip }
   const edited = original.replace(description, editedDescription);
   writeFileSync(path, edited);
 
-  const result = invoke(f, "get", { id: issue.id });
-  if (result.status === 0) {
-    const recovered = success(result);
-    assert.equal(recovered.description, editedDescription);
-    assert.equal(recovered.notes, notes);
-    assert.notEqual(recovered.revision, issue.revision);
-  } else {
-    assert.match(`${result.stdout}\n${result.stderr}`, /ambigu|cannot.*(?:boundar|separat|determin)/i,
-      "unrecoverable boundary must be reported as ambiguous");
-  }
+  const recovered = get(f, issue.id);
+  assert.equal(recovered.description, editedDescription);
+  assert.equal(recovered.notes, notes);
+  assert.notEqual(recovered.revision, issue.revision);
   assert.equal(readFileSync(path, "utf8"), edited, "read must not alter the manual edit");
+});
+
+function dividerFor(f, issue, description, notes) {
+  const file = readFileSync(join(f.store, "issues", `${issue.id}.md`), "utf8");
+  assert.ok(file.startsWith("---\n"));
+  const end = file.indexOf("\n---\n", 4);
+  assert.notEqual(end, -1, "issue frontmatter must end");
+  const body = file.slice(end + 5);
+  assert.ok(body.startsWith(description) && body.endsWith(notes), "fixture fields must be stored as Markdown");
+  const divider = body.slice(description.length, body.length - notes.length);
+  assert.ok(divider, "issue divider must not be empty");
+  return divider;
+}
+
+test("issue dividers are distinct and stable across reads, edits and ordinary patches", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "First description";
+  const notes = "First notes";
+  const first = create(f, { description, notes });
+  const second = create(f, { description, notes });
+  const divider = dividerFor(f, first, description, notes);
+  assert.notEqual(divider, dividerFor(f, second, description, notes));
+  assert.notEqual(divider, "\n<!-- projman:notes -->\n", "the legacy generic separator is not a per-issue divider");
+  const file = join(f.store, "issues", `${first.id}.md`);
+  const editedDescription = "Manual description\n<!-- projman:notes -->\nwith a legacy marker.";
+  const editedNotes = "Manual notes\n<!-- projman:notes -->\nwith another legacy marker.";
+  const edited = readFileSync(file, "utf8").replace(description + divider + notes, editedDescription + divider + editedNotes);
+  writeFileSync(file, edited);
+  const read = get(f, first.id);
+  assert.equal(read.description, editedDescription);
+  assert.equal(read.notes, editedNotes);
+  assert.notEqual(read.revision, first.revision);
+  assert.equal(dividerFor(f, first, editedDescription, editedNotes), divider);
+  success(invoke(f, "patch", { id: first.id, revision: read.revision, changes: { name: "Renamed" } }));
+  assert.equal(dividerFor(f, first, editedDescription, editedNotes), divider);
+  assert.equal(get(f, second.id).description, description);
+  assert.equal(get(f, second.id).notes, notes);
+});
+
+test("a requested divider collision is rejected safely or written with a new divider", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "Collision description";
+  const notes = "Collision notes";
+  const issue = create(f, { description, notes });
+  const divider = dividerFor(f, issue, description, notes);
+  const file = join(f.store, "issues", `${issue.id}.md`);
+  const before = readFileSync(file);
+  const requested = `Literal divider:${divider}in the description`;
+  const result = invoke(f, "patch", { id: issue.id, revision: issue.revision, changes: { description: requested } });
+  if (result.status !== 0) {
+    assert.match(`${result.stdout}\n${result.stderr}`, /divid|separator|collision|conflict/i);
+    assert.deepEqual(readFileSync(file), before);
+    assert.equal(get(f, issue.id).description, description);
+  } else {
+    const updated = success(result);
+    assert.equal(updated.description, requested);
+    assert.equal(get(f, issue.id).description, requested);
+    assert.equal(get(f, issue.id).notes, notes);
+    assert.notEqual(dividerFor(f, issue, requested, notes), divider);
+  }
+});
+
+for (const damage of ["missing", "duplicate"]) {
+  test(`${damage} issue divider refuses reads and edits without changing the file`, { skip }, (t) => {
+    const f = fixture(t);
+    const description = "Description";
+    const notes = "Notes";
+    const issue = create(f, { description, notes });
+    const divider = dividerFor(f, issue, description, notes);
+    const file = join(f.store, "issues", `${issue.id}.md`);
+    const damaged = readFileSync(file, "utf8").replace(description + divider + notes,
+      description + (damage === "missing" ? "" : divider + divider) + notes);
+    writeFileSync(file, damaged);
+    for (const result of [
+      invoke(f, "get", { id: issue.id }),
+      invoke(f, "patch", { id: issue.id, revision: issue.revision, changes: { name: "Must not write" } }),
+    ]) {
+      assert.notEqual(result.status, 0, `${damage} divider must be refused`);
+      assert.match(`${result.stdout}\n${result.stderr}`, /divid|separator|boundar|ambigu/i);
+      assert.equal(readFileSync(file, "utf8"), damaged);
+    }
+  });
+}
+
+function writeLegacyIssue(f, issue, description, notes) {
+  const { id, project, type, name, parent, blocked_by, priority, status, claim, claim_generation } = issue;
+  const metadata = {
+    id, project, type, name, parent, blocked_by, priority, status, claim, claim_generation,
+    description_bytes: Buffer.byteLength(description), notes_bytes: Buffer.byteLength(notes),
+  };
+  const file = join(f.store, "issues", `${id}.md`);
+  writeFileSync(file, `---\n${JSON.stringify(metadata)}\n---\n${description}\n<!-- projman:notes -->\n${notes}`);
+  return file;
+}
+
+test("unambiguous legacy issue can be read and safely upgraded on patch", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "Legacy description";
+  const notes = "Legacy notes";
+  const issue = create(f, { description, notes });
+  writeLegacyIssue(f, issue, description, notes);
+  const read = get(f, issue.id);
+  assert.equal(read.description, description);
+  assert.equal(read.notes, notes);
+  const patched = success(invoke(f, "patch", { id: issue.id, revision: read.revision, changes: { name: "Upgraded" } }));
+  assert.equal(patched.name, "Upgraded");
+  assert.equal(get(f, issue.id).description, description);
+  assert.equal(get(f, issue.id).notes, notes);
+  assert.notEqual(dividerFor(f, issue, description, notes), "\n<!-- projman:notes -->\n");
+});
+
+test("ambiguous legacy issue refuses reads and edits without changing bytes", { skip }, (t) => {
+  const f = fixture(t);
+  const description = "Legacy description\n<!-- projman:notes -->\nmore description";
+  const notes = "Legacy notes";
+  const issue = create(f, { description, notes });
+  const file = writeLegacyIssue(f, issue, description, notes);
+  const before = readFileSync(file);
+  for (const result of [
+    invoke(f, "get", { id: issue.id }),
+    invoke(f, "patch", { id: issue.id, revision: issue.revision, changes: { name: "Must not write" } }),
+  ]) {
+    assert.notEqual(result.status, 0);
+    assert.match(`${result.stdout}\n${result.stderr}`, /ambigu|separator|boundar/i);
+    assert.deepEqual(readFileSync(file), before);
+  }
 });
 
 test("four MiB of valid Markdown survives create and get", { skip, timeout: 30000 }, (t) => {

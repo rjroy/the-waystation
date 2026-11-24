@@ -5,7 +5,8 @@ import { commitIssueReservation, issueIdPattern, parseIssuedIds, withStoreLock }
 import { projectRecords, readIssues } from "./work-query.mjs";
 import { assertRestoreReservations, assertRestoreWritable } from "./restore-control.mjs";
 
-const separator = Buffer.from("\n<!-- projman:notes -->\n");
+const legacySeparator = "\n<!-- projman:notes -->\n";
+const dividerPattern = /^\n<!-- projman:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const invalid = (message) => { throw new Error(`Invalid ${message}`); };
 
@@ -35,52 +36,52 @@ function storePath() {
   return join(realpathSync(dirname(path)), basename(path));
 }
 
-function encodeIssue(issue) {
-  const { description, notes, revision, ready, ...fields } = issue;
+function encodeIssue(issue, records) {
+  const { description, notes, revision, ready, body_divider, ...fields } = issue;
   const descriptionBytes = Buffer.from(description, "utf8");
   const notesBytes = Buffer.from(notes, "utf8");
+  const used = new Set([...records.values()].filter((item) => item.id !== issue.id).map((item) => item.body_divider));
+  const safeDivider = (candidate) => {
+    const body = description + candidate + notes;
+    return body.indexOf(candidate) === description.length && body.indexOf(candidate, description.length + 1) === -1;
+  };
+  let divider = body_divider;
+  if (!divider || !safeDivider(divider) || used.has(divider)) {
+    divider = null;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const candidate = `\n<!-- projman:notes:${randomUUID()} -->\n`;
+      if (safeDivider(candidate) && !used.has(candidate)) {
+        divider = candidate;
+        break;
+      }
+    }
+    if (!divider) invalid("issue divider collision; retry the write");
+  }
+  issue.body_divider = divider;
   const metadata = {
     ...fields, description_bytes: descriptionBytes.length, notes_bytes: notesBytes.length,
-    description_sha256: hash(descriptionBytes), notes_sha256: hash(notesBytes),
+    body_divider: divider,
   };
-  return Buffer.concat([Buffer.from(`---\n${JSON.stringify(metadata)}\n---\n`), descriptionBytes, separator, notesBytes]);
+  return Buffer.concat([Buffer.from(`---\n${JSON.stringify(metadata)}\n---\n`), descriptionBytes, Buffer.from(divider), notesBytes]);
 }
 
 export function decodeIssueBody(bytes, item) {
   const boundary = bytes.indexOf(Buffer.from("\n---\n"), 4);
   if (boundary < 0 || !bytes.subarray(0, 4).equals(Buffer.from("---\n"))) invalid("issue body boundary");
   const start = boundary + 5;
-  const d = item.description_bytes;
-  const n = item.notes_bytes;
-  if (!Number.isSafeInteger(d) || d < 0 || !Number.isSafeInteger(n) || n < 0) invalid("issue body lengths");
-  const descriptionHash = item.description_sha256;
-  const notesHash = item.notes_sha256;
-  const legacy = descriptionHash === undefined && notesHash === undefined;
-  if (!legacy && (typeof descriptionHash !== "string" || !/^[0-9a-f]{64}$/.test(descriptionHash) ||
-      typeof notesHash !== "string" || !/^[0-9a-f]{64}$/.test(notesHash))) invalid("issue body field digests");
-  const first = bytes.indexOf(separator, start);
-  if (first < 0) invalid("issue body separator");
-  let split = first;
-  if (bytes.indexOf(separator, first + 1) !== -1) {
-    // A prior byte offset alone cannot distinguish a shifted literal marker.
-    // A matching digest proves that side was not changed by an idle edit.
-    if (legacy) invalid("ambiguous issue body separator; legacy record lacks field digests");
-    const candidates = new Set();
-    const descriptionEnd = start + d;
-    if (bytes.subarray(descriptionEnd, descriptionEnd + separator.length).equals(separator) &&
-        hash(bytes.subarray(start, descriptionEnd)) === descriptionHash) candidates.add(descriptionEnd);
-    const notesStart = bytes.length - n;
-    const notesBoundary = notesStart - separator.length;
-    if (notesBoundary >= start && bytes.subarray(notesBoundary, notesStart).equals(separator) &&
-        hash(bytes.subarray(notesStart)) === notesHash) candidates.add(notesBoundary);
-    if (candidates.size !== 1) invalid("ambiguous issue body separator after text edit");
-    [split] = candidates;
+  const divider = item.body_divider === undefined ? legacySeparator : item.body_divider;
+  if (item.body_divider !== undefined && (typeof divider !== "string" || !dividerPattern.test(divider))) {
+    invalid("issue divider metadata; restore the original divider");
   }
+  const separator = Buffer.from(divider);
+  const first = bytes.indexOf(separator, start);
+  if (first < 0) invalid("issue divider missing; restore the expected divider before retrying");
+  if (bytes.indexOf(separator, first + 1) !== -1) invalid("ambiguous issue divider duplicated; remove the extra divider before retrying");
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   try {
     return {
-      description: decoder.decode(bytes.subarray(start, split)),
-      notes: decoder.decode(bytes.subarray(split + separator.length)),
+      description: decoder.decode(bytes.subarray(start, first)),
+      notes: decoder.decode(bytes.subarray(first + separator.length)),
     };
   } catch { invalid("issue body UTF-8"); }
 }
@@ -88,6 +89,12 @@ export function decodeIssueBody(bytes, item) {
 function readState(store, reservedWithoutRecords) {
   const projects = projectRecords(store);
   const records = readIssues(store, projects);
+  const dividers = new Set();
+  for (const item of records.values()) {
+    if (item.body_divider === undefined) continue;
+    if (dividers.has(item.body_divider)) invalid("duplicate issue divider metadata");
+    dividers.add(item.body_divider);
+  }
   const ledgerText = readFileSync(join(store, "issued-ids.md"), "utf8");
   const ids = parseIssuedIds(ledgerText);
   const issued = new Set(ids);
@@ -191,7 +198,8 @@ function validateFields(issue, projects) {
 }
 
 function output(issue, records) {
-  return { ...issue, ready: issue.status === "open" && issue.blocked_by.every((id) => records.get(id).status === "closed") };
+  const { body_divider, ...fields } = issue;
+  return { ...fields, ready: issue.status === "open" && issue.blocked_by.every((id) => records.get(id).status === "closed") };
 }
 
 function getIssue(state, id) {
@@ -211,8 +219,8 @@ function issueDirectory(store) {
   if (!stat.isDirectory() || stat.isSymbolicLink()) invalid("issues directory");
 }
 
-function replaceIssue(store, issue) {
-  const bytes = encodeIssue(issue);
+function replaceIssue(store, issue, records) {
+  const bytes = encodeIssue(issue, records);
   const target = join(store, "issues", `${issue.id}.md`);
   const temp = join(dirname(store), `.${basename(store)}.issue-${randomUUID()}.tmp`);
   const fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
@@ -261,7 +269,7 @@ function create(store, state, request) {
   state.records.set(issue.id, issue);
   validateGraph(state.records);
   issueDirectory(store);
-  const bytes = encodeIssue(issue);
+  const bytes = encodeIssue(issue, state.records);
   const ledger = Buffer.from(`${state.ledgerText}- ${issue.id}\n`);
   commitIssueReservation(store, `issues/${issue.id}.md`, bytes, ledger);
   issue.revision = hash(bytes);
@@ -279,7 +287,7 @@ function patch(store, state, request) {
   validateFields(issue, state.projects);
   state.records.set(issue.id, issue);
   validateGraph(state.records);
-  issue.revision = replaceIssue(store, issue);
+  issue.revision = replaceIssue(store, issue, state.records);
   return output(issue, state.records);
 }
 
@@ -291,7 +299,7 @@ function claim(store, state, request) {
   if (!Number.isSafeInteger(generation)) invalid("claim generation");
   const epoch = readFileSync(join(store, "epoch"), "utf8").trim().split("\n").at(-1);
   const issue = { ...current, status: "in-progress", claim_generation: generation, claim: { session: request.session, generation, epoch } };
-  issue.revision = replaceIssue(store, issue);
+  issue.revision = replaceIssue(store, issue, state.records);
   state.records.set(issue.id, issue);
   return output(issue, state.records);
 }
