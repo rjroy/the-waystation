@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "opencode_projman_plugin",
+  "project_id": "e4b8cd99-cd0e-4f86-aea6-ed2ca04fa968"
+}
