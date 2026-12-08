@@ -6,7 +6,7 @@ import { projectRecords } from "./work-query.mjs";
 // The managed block is generated from this single content constant, never
 // hand-edited per project. Bump the version in beginMarker when the content
 // changes so stale blocks are replaced in place.
-const beginMarker = "<!-- BEGIN PROJMAN INTEGRATION v:1 -->";
+const beginMarker = "<!-- BEGIN PROJMAN INTEGRATION v:2 -->";
 const endMarker = "<!-- END PROJMAN INTEGRATION -->";
 
 const quickReference = [
@@ -27,8 +27,8 @@ export function agentsBlock() {
     "",
     "Project work for this repository is tracked in Projman. Mutations are",
     "scoped to the active project, and model inputs cannot override mutation",
-    "authority. Where Beads (bd) is also present it remains the authoritative",
-    "tracker; do not duplicate or drop work by tracking it in both places.",
+    "authority. Use Projman for all durable task tracking; do not duplicate or",
+    "drop work by tracking it in a parallel system.",
     "",
     "### Quick Reference",
     "",
