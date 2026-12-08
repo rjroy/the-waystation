@@ -1,12 +1,13 @@
 {
   "name": "opencode-projman-plugin",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "exports": {
     ".": "./src/server.mjs",
     "./tui": "./src/tui.tsx"
   },
   "files": [
+    "src/agents-setup.mjs",
     "src/server.mjs",
     "src/store-config.mjs",
     "src/host-knowledge.mjs",

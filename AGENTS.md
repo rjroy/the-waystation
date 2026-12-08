@@ -126,3 +126,23 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/SYNC_CONCEPTS.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+<!-- BEGIN PROJMAN INTEGRATION v:1 -->
+## Projman
+
+Project work for this repository is tracked in Projman. Mutations are
+scoped to the active project, and model inputs cannot override mutation
+authority. Where Beads (bd) is also present it remains the authoritative
+tracker; do not duplicate or drop work by tracking it in both places.
+
+### Quick Reference
+
+- `projman_work()` — ready and in-progress work for the active project
+- `projman_refresh()` — current issues and knowledge
+- `projman_issue_find({query?, project?})` — find issues by ID or title, including blocked and closed ones
+- `projman_issue_get({id})` then `projman_issue_patch({id, revision, changes})` — read an issue, then edit or reparent it
+- `projman_issue_claim` — claim ready work atomically; release with its epoch and generation, or take over with `previousSession` and that token
+- `projman_issue_create` — create an issue in the active project
+- `projman_knowledge_get/add/patch/remove` — explicitly scoped project knowledge; patch and remove require the current revision
+- `projman_knowledge_import` — import source as a pending proposal for an assigned curator and independent reviewer; use `projman_knowledge_redispatch` if dispatch needs retrying
+<!-- END PROJMAN INTEGRATION -->

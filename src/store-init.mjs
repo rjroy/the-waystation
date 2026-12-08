@@ -339,6 +339,8 @@ function register(store, slugInput, repo) {
   console.log(`Registered ${slug}: ${common}`);
 }
 
+import { setupProjects } from "./agents-setup.mjs";
+
 function parseArgs(args) {
   const configured = process.env.PROJMAN_STORE;
   if (!configured || !isAbsolute(configured)) fail("PROJMAN_STORE must be an absolute data directory");
@@ -346,8 +348,9 @@ function parseArgs(args) {
   const parent = realpathSync(dirname(requested));
   const store = join(parent, basename(requested));
   const [command, ...rest] = args;
-  if (!((command === "init" && rest.length === 0) || (command === "register" && rest.length === 2))) {
-    fail("Usage: projman init | projman register <slug> <repository>");
+  if (!((command === "init" && rest.length === 0) || (command === "register" && rest.length === 2) ||
+      (command === "setup" && rest.length === 0))) {
+    fail("Usage: projman init | projman register <slug> <repository> | projman setup");
   }
   return { store, parent, command, rest };
 }
@@ -355,6 +358,7 @@ function parseArgs(args) {
 export function runLocked(args) {
   const { store, command, rest } = parseArgs(args);
   if (command === "init") init(store);
+  else if (command === "setup") setupProjects(store);
   else register(store, rest[0], rest[1]);
 }
 

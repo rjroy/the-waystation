@@ -2,7 +2,7 @@
 
 You are my installation agent. **Perform the setup, verify it, then tell me exactly how to launch it.** Do not just summarize this document. The goal is one local OpenCode plugin installation and one shared private Markdown store for the Git projects I choose. It is not a Beads migration or a tracker cutover.
 
-**Install once, register many repositories.** Every participating repo loads the same installed package and uses the exact same absolute `PROJMAN_STORE`. A repo's slug selects its default work context; it does not create a private knowledge database. To onboard a second repo, reuse the existing prefix, config entry and store, register the new slug and make sure that repo's sessions load the plugin. Do not repeat `projman init` or install another copy.
+**Install once, register many repositories.** Every participating repo loads the same installed package and uses the exact same absolute `PROJMAN_STORE`. A repo's slug selects its default work context; it does not create a private knowledge database. To onboard a second repo, reuse the existing prefix, config entry and store, register the new slug and make sure that repo's sessions load the plugin. Do not repeat `projman init` or install another copy. After registering, run `projman setup` to install the managed Projman block in each registered repo's `AGENTS.md`; it is idempotent and safe to re-run.
 
 ## 1. Resolve the inputs
 

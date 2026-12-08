@@ -29,6 +29,10 @@ projman register alpha /tmp/opencode/project-A
 
 The installed package creates npm shims `projman`, `projman-backup`, and `projman-migrate`. Registration requires a Git repository and a lowercase alphanumeric project slug. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
 
+### Managed AGENTS.md block
+
+`projman setup` installs a managed block into each registered project's root `AGENTS.md`, marked with `<!-- BEGIN/END PROJMAN INTEGRATION -->` comments. The block is generated from the single content constant in `src/agents-setup.mjs`; running setup again replaces the marked region in place, keeps hand-written content before and after it, and appends to files that have no block yet. It is an explicit command, never run implicitly at session start.
+
 Set the same `PROJMAN_STORE` in the OpenCode process environment. In project A, create a project-local `opencode.json` with the absolute installed package path as **one** plugin entry:
 
 ```json

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,9 @@ function fixture(t, { initialCommit = true } = {}) {
   cpSync(join(source, "bin"), join(checkout, "bin"), { recursive: true });
   cpSync(join(source, "src"), join(checkout, "src"), { recursive: true });
   cpSync(join(source, ".gitignore"), join(checkout, ".gitignore"));
+  // A real install resolves declared dependencies (yaml) through node_modules;
+  // mirror that so the fixture exercises the same module graph.
+  symlinkSync(join(source, "node_modules"), join(checkout, "node_modules"), "dir");
   const store = join(checkout, "data");
   const env = {
     PATH: process.env.PATH,
