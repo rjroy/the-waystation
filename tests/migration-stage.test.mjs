@@ -183,8 +183,7 @@ test("stage rejects existing and protected paths, including symlink aliases", (t
   const alias = join(f.dir, "repo-alias");
   symlinkSync(f.repo, alias);
   const reservedMarkers = [
-    join(f.dir, ".live.projman-restore"),
-    join(f.dir, ".live.projman-read-only"),
+    join(f.dir, ".live.projman-journal"),
   ];
   const paths = [
     existing, f.live, join(f.live, "nested"), join(f.repo, "nested"),

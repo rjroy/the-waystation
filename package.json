@@ -8,6 +8,7 @@
   },
   "files": [
     "src/server.mjs",
+    "src/store-config.mjs",
     "src/host-knowledge.mjs",
     "src/tui.tsx",
     "src/work-rpc.mjs",
@@ -18,24 +19,20 @@
     "src/refresh.mjs",
     "src/work-query.mjs",
     "src/store-init.mjs",
-    "src/restore-control.mjs",
-    "src/restore.mjs",
     "src/backup.mjs",
     "src/migration-preview.mjs",
     "src/migration-stage.mjs",
     "bin/projman.mjs",
     "bin/projman-backup.mjs",
-    "bin/projman-migrate.mjs",
-    "bin/projman-restore.mjs"
+    "bin/projman-migrate.mjs"
   ],
   "bin": {
     "projman": "./bin/projman.mjs",
     "projman-backup": "./bin/projman-backup.mjs",
-    "projman-migrate": "./bin/projman-migrate.mjs",
-    "projman-restore": "./bin/projman-restore.mjs"
+    "projman-migrate": "./bin/projman-migrate.mjs"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.0",
+    "@opencode/plugin": "^2.4.0",
     "yaml": "2.8.1"
   }
 }

@@ -8,7 +8,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
 import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
-import { assertRestoreIdle, assertRestoreWritable } from "./restore-control.mjs";
 
 const epochHeader = "# Store epoch\n\n";
 const issuedHeader = "# Issued IDs\n";
@@ -187,7 +186,6 @@ export function recoverStoreJournal(store) {
   const path = journalPath(store);
   const bytes = currentBytes(path);
   if (bytes !== null) {
-    assertRestoreWritable(store);
     let journal;
     try { journal = JSON.parse(bytes.toString("utf8")); } catch { fail("Invalid transaction journal"); }
     const entries = journalEntries(store, journal);
@@ -356,14 +354,13 @@ function parseArgs(args) {
 
 export function runLocked(args) {
   const { store, command, rest } = parseArgs(args);
-  assertRestoreWritable(store);
   if (command === "init") init(store);
   else register(store, rest[0], rest[1]);
 }
 
 // An optional inherited fd must remain open for the entire outer operation.
 // Acquiring flock on the shared open-file description is safely reentrant.
-function acquireStoreLock(store, action, inheritedFd, offlineRestore) {
+function acquireStoreLock(store, action, inheritedFd) {
   const parent = dirname(store);
   // A persistent sibling lock allows initialization and registration to share
   // the same inode even before the data directory exists.
@@ -381,24 +378,14 @@ function acquireStoreLock(store, action, inheritedFd, offlineRestore) {
     if (result.signal || result.status !== 0) fail("Cannot acquire required flock lock");
     const lockedPath = lstatSync(lockPath);
     if (!lockedPath.isFile() || lockedPath.dev !== stat.dev || lockedPath.ino !== stat.ino) fail(`Invalid lock file: ${lockPath}`);
-    if (!offlineRestore) {
-      assertRestoreIdle(store);
-      recoverStoreJournal(store);
-      recoverKnowledgeJournal(store);
-    }
+    recoverStoreJournal(store);
+    recoverKnowledgeJournal(store);
     return action(fd);
   } finally { if (inheritedFd === undefined) closeSync(fd); }
 }
 
 export function withStoreLock(store, action, inheritedFd) {
-  assertRestoreIdle(store);
-  return acquireStoreLock(store, action, inheritedFd, false);
-}
-
-// This bypass is solely for the trusted offline restore command. It still
-// serializes on the same inode but deliberately does not inspect live data.
-export function withOfflineRestoreLock(store, action) {
-  return acquireStoreLock(store, action, undefined, true);
+  return acquireStoreLock(store, action, inheritedFd);
 }
 
 export function run(args) {

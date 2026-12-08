@@ -7,9 +7,10 @@ import { createServer as netServer } from "node:net";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const host = process.env.OPENCODE_HOST_BIN ?? "/tmp/opencode/2.4.0-cli/node_modules/@opencode/cli-linux-x64/bin/opencode";
+const host = resolveHostBin();
 const extensions = new Set([".js", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".md"]);
 const tool = (name, input) => `return await tools.${name}(${JSON.stringify(input)})`;
 
@@ -127,12 +128,12 @@ test("host dispatcher binds independent review workers and revokes replaced auth
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost,127.0.0.1",
   };
   const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
-  assert.match(command(host, ["--version"], project, env), /opencode v2\.4\.[01]\b/);
+  const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
   const manifest = packageFixture(join(dir, "stage"));
   const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], join(dir, "stage"), npmEnv));
   assert.equal(packed.length, 1);
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", "@opencode/plugin@2.4.0", join(dir, packed[0].filename)], project, npmEnv);
+  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
   command("git", ["init", "-q", project], project, env);
   const admin = join(project, "node_modules", manifest.name, "bin", "projman.mjs");
   command(process.execPath, [admin, "init"], project, env);

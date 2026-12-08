@@ -2,9 +2,9 @@ import { debuglog } from "node:util";
 import { assertOrdinaryWriter, prepareWorkerEnrollment } from "./knowledge-authority.mjs";
 import { assignKnowledgeWorkerLocked, runKnowledgeOperationLocked } from "./knowledge-store.mjs";
 import { commitKnowledgeFiles, readKnowledgeEpoch } from "./knowledge-transaction.mjs";
-import { assertRestoreWritable } from "./restore-control.mjs";
 import { withStoreLock } from "./store-init.mjs";
 import { readSnapshot, storePath } from "./work-query.mjs";
+import { resolveStore } from "./store-config.mjs";
 
 const log = debuglog("projman");
 const text = { type: "string" };
@@ -18,7 +18,7 @@ const change = {
 const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
 
 function locked(location, action) {
-  const store = storePath(process.env.PROJMAN_STORE);
+  const store = storePath(resolveStore());
   return withStoreLock(store, () => action(store, readSnapshot(store, location, false).project));
 }
 
@@ -69,7 +69,6 @@ async function disposeUnassigned(ctx, workerID) {
 async function dispatch(ctx, caller, proposalID, role) {
   const location = caller.location?.directory;
   const preflight = locked(location, (store, project) => {
-    assertRestoreWritable(store);
     assertOrdinaryWriter(store, caller.id);
     const proposal = proposalForProject(store, project, caller.id, proposalID);
     return { store, epoch: readKnowledgeEpoch(store), state: dispatchState(proposal, role) };
@@ -87,7 +86,6 @@ async function dispatch(ctx, caller, proposalID, role) {
   // An unbound worker remains a worker even when host removal is unavailable.
   try {
     withStoreLock(preflight.store, () => {
-      assertRestoreWritable(preflight.store);
       const enrollment = prepareWorkerEnrollment(preflight.store, worker.id);
       if (enrollment) commitKnowledgeFiles(preflight.store, [enrollment]);
     });
@@ -103,7 +101,6 @@ async function dispatch(ctx, caller, proposalID, role) {
   let grant;
   try {
     grant = locked(location, (store, project) => {
-      assertRestoreWritable(store);
       assertOrdinaryWriter(store, caller.id);
       const proposal = proposalForProject(store, project, caller.id, proposalID);
       if (readKnowledgeEpoch(store) !== preflight.epoch || dispatchState(proposal, role) !== preflight.state) {

@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { gitCommonDirectory, validateControlRecords, withStoreLock } from "./store-init.mjs";
+import { resolveStore } from "./store-config.mjs";
 
 function regularFile(path) {
   const stat = lstatSync(path);
@@ -98,6 +99,6 @@ export function readSnapshot(store, location, includeWork = true) {
 }
 
 export function snapshot(location, includeWork = true) {
-  const store = storePath(process.env.PROJMAN_STORE);
+  const store = storePath(resolveStore());
   return withStoreLock(store, () => readSnapshot(store, location, includeWork));
 }

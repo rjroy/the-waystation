@@ -52,10 +52,10 @@ export async function registerWorkRpc(ctx) {
   // Import the store only on the server. The same contract runs in the TUI
   // when it is attached to another machine and has no local store.
   const [
-    { readSnapshot, storePath }, { withStoreLock }, { decodeIssueBody },
+    { readSnapshot, storePath }, { withStoreLock }, { decodeIssueBody }, { resolveStore },
     { readFileSync, constants }, { join },
   ] = await Promise.all([
-    import("./work-query.mjs"), import("./store-init.mjs"), import("./issue-store.mjs"),
+    import("./work-query.mjs"), import("./store-init.mjs"), import("./issue-store.mjs"), import("./store-config.mjs"),
     import("node:fs"), import("node:path"),
   ]);
 
@@ -72,7 +72,7 @@ export async function registerWorkRpc(ctx) {
     }
     try {
       signal.throwIfAborted();
-      const store = storePath(process.env.PROJMAN_STORE);
+      const store = storePath(resolveStore());
       return withStoreLock(store, () => read(readSnapshot(store, directory), store));
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Could not read the project store.";

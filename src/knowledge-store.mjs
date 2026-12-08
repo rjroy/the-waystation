@@ -5,9 +5,9 @@ import {
   commitKnowledgeFiles, hashBytes, hashPattern, maxKnowledgeChanges, readKnowledgeEpoch, readManagedFile,
   uuidPattern, validKnowledgePath, validKnowledgeScope,
 } from "./knowledge-transaction.mjs";
-import { assertRestoreWritable } from "./restore-control.mjs";
 import { withStoreLock } from "./store-init.mjs";
 import { projectRecords, storePath } from "./work-query.mjs";
+import { resolveStore } from "./store-config.mjs";
 
 const log = debuglog("projman");
 const knowledgeFormat = "projman-knowledge-v1";
@@ -23,7 +23,6 @@ const maxRejectionReasonBytes = 4096;
 // including a replacement curator grant after the proposal is rejected.
 const reviewReserveBytes = maxRejectionReasonBytes * 6 + 4096;
 const roles = ["curator", "reviewer"];
-const readOperations = new Set(["get", "proposal-get", "refresh"]);
 const invalid = (what) => { throw new Error(`Invalid ${what}`); };
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isHash = (value) => typeof value === "string" && hashPattern.test(value);
@@ -287,7 +286,6 @@ function importProposal(store, input, projects) {
 // Only the operator fixture (or a future trusted host dispatcher) calls this
 // separate entry point. It is never reachable by choosing a tool operation.
 export function assignKnowledgeWorkerLocked(store, { proposal: id, role }, sessionID) {
-  assertRestoreWritable(store);
   assertSessionID(sessionID);
   if (!roles.includes(role)) invalid("assignment role");
   const projects = new Set(projectRecords(store).map(({ slug }) => slug));
@@ -405,7 +403,6 @@ function requireScope(projects, scope) {
 // Identity comes from the invoking host (or the operator-only fixture), never
 // from request fields. As with issue operations, all checks run under one lock.
 export function runKnowledgeOperationLocked(store, operation, input, { sessionID, afterAcceptanceWrite } = {}) {
-  if (!readOperations.has(operation)) assertRestoreWritable(store);
   if (!isObject(input)) invalid("request");
   assertSessionID(sessionID);
   const projects = new Set(projectRecords(store).map(({ slug }) => slug));
@@ -450,6 +447,6 @@ export function runKnowledgeOperationLocked(store, operation, input, { sessionID
 }
 
 export function runKnowledgeOperation(operation, input, options) {
-  const store = storePath(process.env.PROJMAN_STORE);
+  const store = storePath(resolveStore());
   return withStoreLock(store, () => runKnowledgeOperationLocked(store, operation, input, options));
 }

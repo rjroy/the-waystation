@@ -222,14 +222,14 @@ test("explicit references reject mismatched owners, unregistered scopes and unsa
   }
 });
 
-test("refresh distinguishes a verified restored reservation from an ordinary missing issue", (t) => {
+test("refresh treats a lost issue record as a ledger hole, and git checkout restores it", (t) => {
   const f = fixture(t, { storeInCheckout: true });
   function run(program, args) {
     const result = spawnSync(program, args, {
       cwd: f.repo, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, encoding: "utf8",
     });
     assert.ifError(result.error);
-    assert.equal(result.status, 0, `restore fixture command failed: ${result.stderr}`);
+    assert.equal(result.status, 0, `git fixture command failed: ${result.stderr}`);
     return result.stdout;
   }
   const git = (...args) => run("git", args);
@@ -246,35 +246,21 @@ test("refresh distinguishes a verified restored reservation from an ordinary mis
   });
   cli("backup", "checkpoint");
   rmSync(join(f.store, "issues", `${reserved.id}.md`));
-  cli("backup", "checkpoint");
-  const stage = join(f.directory, "stage");
-  cli("restore", "preview", "--ref", "refs/projman/backup", "--stage", stage);
-  cli("restore", "activate", "--stage", stage);
-
+  // A hole in the ledger is a hard error, not an availability category.
+  assert.throws(() => f.refresh({ issueIds: [reserved.id, survivor.id] }), /ledger|missing|recover|invalid/i);
+  // Restore is plain git: the checkpointed record is ordinary committed content.
+  git("checkout", "HEAD", "--", `data/issues/${reserved.id}.md`);
   const absent = ["alpha-000", "alpha-001", "alpha-002"].find((id) => ![survivor.id, reserved.id].includes(id));
   const result = f.refresh({ issueIds: [reserved.id, absent, survivor.id], knowledgePaths: [guide.path] });
   assert.ok(result.work.ready.some((item) => item.id === survivor.id));
   assert.ok(result.issues.some((item) => item.id === survivor.id));
+  assert.ok(result.issues.some((item) => item.id === reserved.id));
   assert.ok(result.knowledge.some((item) => item.path === guide.path && item.content === "Surviving knowledge"));
   assert.ok(result.missing.issueIds.includes(absent));
-  assert.ok(!result.missing.issueIds.includes(reserved.id), "a verified reservation is not an unissued ID");
-  // Permit either a dedicated category or a per-reference status, but the
-  // unavailable status must be associated with the reserved ID.
-  const unavailable = [];
-  function collect(value, status = "") {
-    if (!value || typeof value !== "object") return;
-    for (const [key, child] of Object.entries(value)) {
-      const label = `${status} ${key}`.toLowerCase();
-      if (/unavailable|reserv/.test(label) && Array.isArray(child)) unavailable.push(...child);
-      if (child && typeof child === "object") collect(child, label);
-    }
-    if (value.id === reserved.id && /unavailable|reserv/i.test(JSON.stringify(value))) unavailable.push(value.id);
-  }
-  collect(result);
-  assert.ok(unavailable.some((entry) => entry === reserved.id || entry?.id === reserved.id),
-    "refresh must identify the reserved issue as unavailable");
+  assert.ok(!result.missing.issueIds.includes(reserved.id), "a restored record is an ordinary issue again");
 
+  // The ledger hole guard still fails closed on fresh tampering.
   const ledger = join(f.store, "issued-ids.md");
   writeFileSync(ledger, `${readFileSync(ledger, "utf8")}- alpha-zzz\n`);
-  assert.throws(() => f.refresh({ issueIds: [reserved.id, survivor.id] }), /reserv|ledger|recover|invalid/i);
+  assert.throws(() => f.refresh({ issueIds: [reserved.id, survivor.id] }), /ledger|missing|recover|invalid/i);
 });

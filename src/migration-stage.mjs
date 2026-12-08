@@ -47,8 +47,8 @@ function safeStagePath(stage, repository, sourceFile) {
     const stores = new Set([store, canonical(configured)]);
     for (const path of stores) {
       protectedPaths.push(path);
-      // Restore markers, the read-only guard, lock, journals and their
-      // temporary files live beside the store, as do issue write temps.
+      // The lock, journals and their temporary files live beside the store,
+      // as do issue write temps.
       const sibling = relative(dirname(path), target).split(sep)[0];
       const prefix = `.${basename(path)}`;
       if (sibling.startsWith(`${prefix}.projman`) || sibling.startsWith(`${prefix}.issue-`)) {

@@ -1,10 +1,10 @@
 # Projman for OpenCode (pilot)
 
-Projman is a personal project-management plugin for OpenCode 2.4+, intended for one local, private Markdown checkout. Beads remains this repository's authoritative tracker. This pilot is not a production cutover.
+Projman is a personal project-management plugin for OpenCode, intended for one local, private Markdown checkout. The test suite runs against the installed OpenCode version; no supported-version range is declared. Beads remains this repository's authoritative tracker. This pilot is not a production cutover.
 
 ## Disposable local install
 
-Use only disposable checkouts for the plugin/store and project A. Linux, Git 2.43 or newer, `flock` (util-linux), Node.js, and OpenCode are required. Git 2.43+ is needed for `git show-ref --exists` in backup and allocator checkpoint-continuity checks. The local npm-pack/install/bin rehearsal was run with Node.js `v26.13.1`; this is a tested runtime, not a declared minimum.
+Use only disposable checkouts for the plugin/store and project A. Linux, Git 2.31 or newer, `flock` (util-linux), Node.js, and OpenCode are required. Registration uses `git rev-parse --path-format=absolute` (Git 2.31+); backup checkpoints use plain Git plumbing. The local npm-pack/install/bin rehearsal was run with Node.js `v26.13.1` and Git `2.56.1`; these are tested runtimes, not declared minimums.
 
 Pack the package from the source checkout and install its tarball under an isolated prefix (no publish step):
 
@@ -27,7 +27,7 @@ projman init
 projman register alpha /tmp/opencode/project-A
 ```
 
-The installed package creates npm shims `projman`, `projman-backup`, `projman-migrate`, and `projman-restore`. Registration requires a Git repository and a lowercase alphanumeric project slug. Keep `data/` and credentials private; do not commit or publish them.
+The installed package creates npm shims `projman`, `projman-backup`, and `projman-migrate`. Registration requires a Git repository and a lowercase alphanumeric project slug. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
 
 Set the same `PROJMAN_STORE` in the OpenCode process environment. In project A, create a project-local `opencode.json` with the absolute installed package path as **one** plugin entry:
 
@@ -94,7 +94,7 @@ Import source with `projman_knowledge_import({project:"alpha",data:"..."})`. Thi
 
 ## Version checks
 
-Run host checks with the actual binary path. The version command must expand the variable:
+Host tests resolve the installed OpenCode binary from PATH; set `OPENCODE_HOST_BIN` to override. The version command must expand the variable:
 
 ```sh
 export OPENCODE_HOST_BIN=/absolute/path/to/opencode
@@ -108,9 +108,9 @@ OPENCODE_HOST_BIN="$OPENCODE_HOST_BIN" node --test --test-name-pattern='Projman 
 
 Prior disposable host checks are documented in `.lore/work/validation/projman-readiness.md`; they are not deployment or cutover evidence.
 
-## Backup and restore limits
+## Backup
 
-Backups bind to the Git checkout that contains `PROJMAN_STORE`; the operator command can be invoked from elsewhere, but running it from that checkout is recommended. Git checkpoints need a commit identity; set it **locally in the disposable checkout only**, never globally:
+Backups are Git itself. `data/` is tracked on the checkout's branch; a checkpoint is a path-scoped commit of `data`; recovery is ordinary Git (`git checkout`, `git revert`, `git log`). The backup command binds to the Git checkout that contains `PROJMAN_STORE`; it can be invoked from elsewhere, but running it from that checkout is recommended. Git checkpoints need a commit identity; set it **locally in the checkout only**, never globally:
 
 ```sh
 cd /tmp/opencode/projman-checkout
@@ -119,17 +119,15 @@ git config user.email "fixture@example.invalid"
 projman-backup checkpoint
 ```
 
-This creates a local checkpoint under `refs/projman/backup`; no remote is needed and this runbook does not push.
+A checkpoint commits `data` on the current branch and leaves unrelated staged checkout state untouched. An unchanged data directory is a clean no-op. The allocator continuity guard refuses creation when committed history carries an issued ID that the live ledger no longer lists: Git history is the reservation evidence, so a rolled-back or reverted ledger must be reconciled with Git, not by deleting IDs.
 
-Restore is offline and only for a disposable store with all plugin/host writers stopped:
+Publishing is a separate, explicit operation:
 
 ```sh
-projman-restore preview --ref refs/projman/backup \
-  --stage /tmp/opencode/restore-stage
-projman-restore activate --stage /tmp/opencode/restore-stage
+projman-backup push --remote origin --branch master
 ```
 
-Activation deliberately leaves the restored store permanently read-only: trusted post-restore write admission is not implemented. Ambiguous divergent history stops for operator reconciliation rather than auto-merging. Restore is distinct from normal same-chat refresh.
+Push publishes the current HEAD to the named branch of the configured remote. Nothing pushes automatically unless you schedule it.
 
 ## Beads migration rehearsal
 

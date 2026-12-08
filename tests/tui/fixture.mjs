@@ -6,10 +6,10 @@ import {
 } from "node:fs";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveHostBin } from "../host-bin.mjs";
 
 const helpers = dirname(fileURLToPath(import.meta.url));
 const root = resolve(helpers, "../..");
-const defaultBinary = "/tmp/opencode/2.4.0-cli/node_modules/@opencode/cli-linux-x64/bin/opencode";
 const extensions = new Set([".cjs", ".js", ".json", ".md", ".mjs", ".ts", ".tsx"]);
 
 function command(executable, args, cwd, env, timeout = 20_000) {
@@ -97,7 +97,7 @@ export function runFixture(t, mode) {
   const fixture = mkdtempSync("/tmp/opencode/projman-tui-");
   if (process.env.OPENCODE_TUI_KEEP_FIXTURE === "1") t.diagnostic(`TUI fixture and screen captures: ${fixture}`);
   else t.after(() => rmSync(fixture, { recursive: true, force: true }));
-  const binary = realpathSync(process.env.OPENCODE_HOST_BIN ?? defaultBinary);
+  const binary = realpathSync(resolveHostBin());
   assert.ok(isAbsolute(binary));
   for (const name of ["home", "config", "cache", "data", "state", "runtime", "tmp", "node_modules"]) mkdirSync(join(fixture, name));
   const env = {
@@ -124,7 +124,7 @@ export function runFixture(t, mode) {
   }
   writeFileSync(env.OPENCODE_CONFIG, JSON.stringify({ plugins: [installed] }));
   const version = command(binary, ["--version"], fixture, env).trim();
-  assert.match(version, /^opencode v2\.4\.[01]$/);
+  assert.match(version, /^opencode v\d+\.\d+\.\d+/);
   t.diagnostic(version);
   const output = sandbox(fixture, env, [
     "--ro-bind", binary, binary,

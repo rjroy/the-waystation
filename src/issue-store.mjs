@@ -5,26 +5,18 @@ import { debuglog } from "node:util";
 import { assertAllocatorContinuity } from "./backup.mjs";
 import { commitIssueReservation, commitIssueTransfer, issueIdPattern, parseIssuedIds, readStoreEpoch, withStoreLock } from "./store-init.mjs";
 import { projectRecords, readIssues } from "./work-query.mjs";
-import { assertRestoreReservations, assertRestoreWritable } from "./restore-control.mjs";
+import { resolveStore } from "./store-config.mjs";
 
 const log = debuglog("projman");
 const legacySeparator = "\n<!-- projman:notes -->\n";
 const dividerPattern = /^\n<!-- projman:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const invalid = (message) => { throw new Error(`Invalid ${message}`); };
-const mutations = new Set(["create", "patch", "claim-if-ready", "release", "takeover", "transfer-confirm"]);
 
 export class IssueNotFoundError extends Error {
   constructor(id) {
     super(`Invalid issue ${id}`);
     this.name = "IssueNotFoundError";
-  }
-}
-
-export class IssueUnavailableAfterRestoreError extends Error {
-  constructor(id) {
-    super(`Issue ${id} is reserved; record unavailable after restore`);
-    this.name = "IssueUnavailableAfterRestoreError";
   }
 }
 
@@ -34,7 +26,7 @@ function syncDir(path) {
 }
 
 function storePath() {
-  const value = process.env.PROJMAN_STORE;
+  const value = resolveStore();
   if (!value || !isAbsolute(value)) invalid("PROJMAN_STORE; expected an absolute path");
   const path = resolve(value);
   return join(realpathSync(dirname(path)), basename(path));
@@ -94,7 +86,7 @@ export function decodeIssueBody(bytes, item) {
   } catch { invalid("issue body UTF-8"); }
 }
 
-function readState(store, reservedWithoutRecords) {
+function readState(store) {
   const projects = projectRecords(store);
   const records = readIssues(store, projects);
   const dividers = new Map();
@@ -106,13 +98,6 @@ function readState(store, reservedWithoutRecords) {
   const ledgerText = readFileSync(join(store, "issued-ids.md"), "utf8");
   const ids = parseIssuedIds(ledgerText);
   const issued = new Set(ids);
-  if (reservedWithoutRecords !== undefined && !Array.isArray(reservedWithoutRecords)) invalid("reserved issue allowlist");
-  const unavailable = new Set();
-  for (const id of reservedWithoutRecords ?? []) {
-    if (typeof id !== "string" || !issueIdPattern.test(id) || unavailable.has(id) ||
-        !issued.has(id) || records.has(id)) invalid(`reserved issue allowlist entry ${id}`);
-    unavailable.add(id);
-  }
   const childNumbers = new Map();
   for (const id of ids) {
     const dot = id.lastIndexOf(".");
@@ -129,15 +114,7 @@ function readState(store, reservedWithoutRecords) {
   }
   for (const id of records.keys()) if (!issued.has(id)) invalid(`ledger missing issue ${id}`);
   const holes = ids.filter((id) => !records.has(id));
-  if (reservedWithoutRecords === undefined && holes.length) {
-    try {
-      assertRestoreReservations(store, holes);
-    } catch (error) {
-      throw new Error(`Invalid ledger issue ${holes[0]} missing; recovery required (${error.message})`, { cause: error });
-    }
-  } else if (reservedWithoutRecords !== undefined) {
-    for (const id of holes) if (!unavailable.has(id)) invalid(`ledger issue ${id} missing; recovery required`);
-  }
+  if (holes.length) invalid(`ledger issue ${holes[0]} missing; recovery required`);
   for (const [id, record] of records) {
     const bytes = readFileSync(join(store, "issues", `${id}.md`));
     const body = decodeIssueBody(bytes, record);
@@ -154,9 +131,9 @@ function readState(store, reservedWithoutRecords) {
   return { projects, records, ids, issued, ledgerText, dividers };
 }
 
-// Offline candidate validation only. Normal operations never accept this list.
-export function validateIssueImage(store, { reservedWithoutRecords = [] } = {}) {
-  readState(store, reservedWithoutRecords);
+// Offline candidate validation only.
+export function validateIssueImage(store) {
+  readState(store);
 }
 
 function validateGraph(records) {
@@ -222,10 +199,7 @@ function findIssues(state, { project, query = "" }) {
 
 function getIssue(state, id) {
   if (typeof id !== "string" || !issueIdPattern.test(id)) invalid(`issue ${id}`);
-  if (!state.records.has(id)) {
-    if (state.issued.has(id)) throw new IssueUnavailableAfterRestoreError(id);
-    throw new IssueNotFoundError(id);
-  }
+  if (!state.records.has(id)) throw new IssueNotFoundError(id);
   return state.records.get(id);
 }
 
@@ -405,7 +379,6 @@ function transfer(store, state, operation, request) {
 // Internal service entry point. The caller must hold the canonical store lock.
 export function runIssueOperationLocked(store, operation, request) {
   if (!request || typeof request !== "object" || Array.isArray(request)) invalid("request");
-  if (mutations.has(operation)) assertRestoreWritable(store);
   const state = readState(store);
   switch (operation) {
     case "create": return create(store, state, request);

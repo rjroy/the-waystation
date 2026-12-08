@@ -9,7 +9,7 @@ bin=$1
 version=$2
 case "$bin" in /*) ;; *) echo "Binary path must be absolute" >&2; exit 2 ;; esac
 [ -f "$bin" ] && [ -x "$bin" ] || { echo "Binary must be an executable file" >&2; exit 2; }
-case "$version" in 2.4.0|2.4.1) ;; *) echo "Supported versions: 2.4.0, 2.4.1" >&2; exit 2 ;; esac
+case "$version" in *[0-9]*.[0-9]*.[0-9]*) ;; *) echo "VERSION must be the X.Y.Z the host binary reports (opencode --version)" >&2; exit 2 ;; esac
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 umask 077
 parent=${PROOF_TMPDIR:-${TMPDIR:-/tmp}}

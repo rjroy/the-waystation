@@ -1,9 +1,11 @@
 # Real terminal and RPC fixture
 
-Run from the repository root with installed package dependencies, a native
-OpenCode 2.4.0 or 2.4.1 binary, and Linux `bwrap`, `tmux`, Python 3, and Git.
-`bwrap` needs unprivileged user and network namespaces. Use the actual native
-binary, not an npm launcher or a shell shim.
+Run from the repository root with installed package dependencies, the
+installed native OpenCode binary, and Linux `bwrap`, `tmux`, Python 3, and
+Git. `bwrap` needs unprivileged user and network namespaces. The harness
+resolves the installed `opencode` from PATH, following symlinks and bin
+shims to the real executable; set `OPENCODE_HOST_BIN` to override with an
+absolute path.
 
 ```sh
 OPENCODE_HOST_BIN=/absolute/path/to/opencode \

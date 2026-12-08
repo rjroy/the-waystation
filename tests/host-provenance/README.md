@@ -1,9 +1,9 @@
 # Native session provenance proof
 
-This is a rerunnable, sanitized form of the native session proof for OpenCode
-2.4.0 and 2.4.1. It uses the public server API and fixture-only Git projects.
-It does not exercise this plugin or prove that a production admission gate
-exists.
+This is a rerunnable, sanitized form of the native session proof for the
+installed OpenCode binary. It uses the public server API and fixture-only Git
+projects. It does not exercise this plugin or prove that a production admission
+gate exists.
 
 ## Run
 
@@ -11,11 +11,11 @@ On Linux, install `bwrap`, Python 3, Git, `ip`, and `ss` under `/usr`, and
 enable unprivileged user and network namespaces. Supply the **absolute path to
 the actual native Linux executable**, not an npm wrapper or symlink requiring
 other package files. The executable must be compatible with the system
-libraries exposed from `/usr`. Supply each binary separately:
+libraries exposed from `/usr`. VERSION is the X.Y.Z the binary reports
+(`opencode --version`):
 
 ```sh
-PROOF_TMPDIR=/path/to/disposable/parent bash tests/host-provenance/run.sh /absolute/path/to/opencode-2.4.0 2.4.0
-PROOF_TMPDIR=/path/to/disposable/parent bash tests/host-provenance/run.sh /absolute/path/to/opencode-2.4.1 2.4.1
+PROOF_TMPDIR=/path/to/disposable/parent bash tests/host-provenance/run.sh /absolute/path/to/opencode X.Y.Z
 ```
 
 `PROOF_TMPDIR` must already exist; it defaults to `TMPDIR`, then `/tmp`. It

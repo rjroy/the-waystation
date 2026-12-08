@@ -8,9 +8,10 @@ import {
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const host = process.env.OPENCODE_HOST_BIN ?? "/tmp/opencode/2.4.0-cli/node_modules/@opencode/cli-linux-x64/bin/opencode";
+const host = resolveHostBin();
 const allowedExtensions = new Set([".js", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".md"]);
 
 // Never pack the checkout. Copy only public source trees, rejecting symlinks,
@@ -94,7 +95,7 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   };
   // npm needs the public registry; OpenCode below receives the blocked proxy.
   const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
-  assert.match(command(host, ["--version"], project, env), /opencode v2\.4\.[01]\b/);
+  const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
   const manifestPath = join(root, "package.json");
   const present = existsSync(manifestPath);
   let manifest;
@@ -105,7 +106,7 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   } else {
     // An installed, valid but empty plugin makes missing product behavior a
     // behavioral red, rather than a missing-file or dependency failure.
-    manifest = { name: "projman-host-empty-baseline", version: "0.0.0", type: "module", exports: "./index.js", files: ["index.js"], dependencies: { "@opencode/plugin": "2.4.0" } };
+    manifest = { name: "projman-host-empty-baseline", version: "0.0.0", type: "module", exports: "./index.js", files: ["index.js"], dependencies: { "@opencode/plugin": hostVersion } };
     writeFileSync(join(stage, "index.js"), 'import { Plugin } from "@opencode/plugin"; export default Plugin.define({ id: "projman-empty-baseline", setup() {} });\n');
   }
   assert.ok(manifest.name, "production manifest needs a package name");
@@ -113,7 +114,7 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], stage, npmEnv));
   assert.equal(packed.length, 1);
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", "@opencode/plugin@2.4.0", join(dir, packed[0].filename)], project, npmEnv);
+  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
   if (present) {
     command("git", ["init", "-q", project], project, env);
     env.PROJMAN_STORE = join(dir, "store");

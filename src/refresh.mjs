@@ -1,8 +1,9 @@
-import { IssueNotFoundError, IssueUnavailableAfterRestoreError, runIssueOperationLocked } from "./issue-store.mjs";
+import { IssueNotFoundError, runIssueOperationLocked } from "./issue-store.mjs";
 import { assertOrdinaryWriter } from "./knowledge-authority.mjs";
 import { KnowledgeNotFoundError, readKnowledgeLocked } from "./knowledge-store.mjs";
 import { projectRecords, readSnapshot, storePath } from "./work-query.mjs";
 import { withStoreLock } from "./store-init.mjs";
+import { resolveStore } from "./store-config.mjs";
 
 const maxItems = 20;
 const maxKnowledgeBytes = 32 * 1024;
@@ -59,7 +60,7 @@ export function sessionOperation(location, sessionID, operation, input) {
     throw new Error("Invalid or unexpected session operation input.");
   }
   if (typeof sessionID !== "string" || !sessionID.trim()) throw new Error("Calling session identity unavailable.");
-  const store = storePath(process.env.PROJMAN_STORE);
+  const store = storePath(resolveStore());
   return withStoreLock(store, () => {
     const work = readSnapshot(store, location);
     const scopedIssue = (id, project = work.project) => {
@@ -128,13 +129,11 @@ export function sessionOperation(location, sessionID, operation, input) {
     const result = {
       work, issues: [], knowledge: [],
       missing: { issueIds: [], knowledgePaths: [], issueRefs: [], knowledgeRefs: [] },
-      unavailable: { issueIds: [], issueRefs: [] },
     };
     for (const id of issueIds) {
       try { result.issues.push(scopedIssue(id)); }
       catch (error) {
         if (error instanceof IssueNotFoundError) result.missing.issueIds.push(id);
-        else if (error instanceof IssueUnavailableAfterRestoreError) result.unavailable.issueIds.push(id);
         else throw error;
       }
     }
@@ -149,7 +148,6 @@ export function sessionOperation(location, sessionID, operation, input) {
       try { result.issues.push(scopedIssue(ref.id, ref.project)); }
       catch (error) {
         if (error instanceof IssueNotFoundError) result.missing.issueRefs.push(ref);
-        else if (error instanceof IssueUnavailableAfterRestoreError) result.unavailable.issueRefs.push(ref);
         else throw error;
       }
     }
