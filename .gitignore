@@ -44,5 +44,17 @@ yarn-error.log*
 *.tsbuildinfo
 
 # local
+/.data.projman.lock
+/.data.projman-journal
+/.data.projman-journal.*.tmp
+/.data.projman-knowledge-journal
+/.data.projman-knowledge-journal.*.tmp
 *.local.json
 *.local.md
+.env
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/

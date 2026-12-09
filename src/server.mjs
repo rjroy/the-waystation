@@ -1,0 +1,133 @@
+import { Plugin } from "@opencode/plugin";
+import { snapshot } from "./work-query.mjs";
+import { sessionOperation } from "./refresh.mjs";
+import { registerWorkRpc } from "./work-rpc.mjs";
+import { registerKnowledgeTools } from "./host-knowledge.mjs";
+import { setStoreOverride } from "./store-config.mjs";
+
+const marker = "[Projman context]";
+const help = "Use projman_work() for work, projman_issue_get({id}) and projman_issue_patch({id,revision,changes}) for issues, and projman_refresh({issueIds,knowledgePaths,issueRefs,knowledgeRefs}) for current data. Shorthand uses the active project; issueRefs explicitly name {project,id}, knowledgeRefs name {scope,path}, including global. Knowledge tools provide explicitly scoped get, add, patch and remove; import creates a pending proposal for an assigned curator and independent reviewer. Use projman_knowledge_redispatch for pending work. Configure an absolute PROJMAN_STORE, initialize with projman init, and register a Git repository with projman register <slug> <repository>.";
+const helpTopics = {
+  issues: "Use projman_work for ready and in-progress work. Use projman_issue_find({query?,project?}) to find IDs or titles, including blocked and closed issues; an explicit project must be registered. Use projman_issue_create to create in the active project, and projman_issue_get then projman_issue_patch with its revision to edit or reparent. Claim ready work with projman_issue_claim; release with its epoch and generation, or take over with previousSession and that token. Preview a subtree transfer with projman_issue_transfer_preview({id,destination}), then confirm with its token using projman_issue_transfer_confirm. Mutations are scoped to the active project.",
+  knowledge: "Use projman_knowledge_get, add, patch and remove with explicit scope and path. Patch and remove require the current revision. Import source with projman_knowledge_import to create a pending proposal and dispatch a curator; use projman_knowledge_redispatch if dispatch needs retrying.",
+  review: "Knowledge imports need an assigned curator to stage a candidate and an independent assigned reviewer to accept or reject it. Use projman_knowledge_proposal_get to inspect the proposal and projman_knowledge_redispatch to assign a worker. Preserve conflicts for operator decision.",
+  admin: "Set the store with the plugin's store option in OpenCode configuration, or the PROJMAN_STORE environment variable for CLI commands. Run projman init and projman register <slug> <repository> to register each Git repository, then projman setup to install the managed Projman block in each registered repository's AGENTS.md. Session location determines the active project; model inputs cannot override mutation authority.",
+};
+
+const string = { type: "string" };
+const optionalString = { anyOf: [string, { type: "null" }] };
+const issueChanges = {
+  type: "object",
+  properties: {
+    name: string, type: string, parent: optionalString,
+    blocked_by: { type: "array", items: string },
+    priority: { anyOf: [{ enum: ["P1", "P2", "P3", "P4"] }, { type: "null" }] },
+    status: { enum: ["open", "in-progress", "closed"] },
+    description: string, notes: string,
+  },
+  additionalProperties: false,
+};
+
+function sessionTool(ctx, operation) {
+  return async (input, context) => {
+    try {
+      const session = await ctx.session.get({ sessionID: context.sessionID });
+      if (!session || session.id !== context.sessionID) throw new Error("Calling session identity unavailable.");
+      const result = sessionOperation(session.location?.directory, session.id, operation, input);
+      return { content: JSON.stringify(result) };
+    } catch (error) {
+      return { content: `Projman ${operation} failed: ${error.message}` };
+    }
+  };
+}
+
+async function location(ctx, sessionID) {
+  const session = await ctx.session.get({ sessionID });
+  return session.location?.directory;
+}
+
+function renderWork(work) {
+  const line = (item) => `- ${item.id}${item.priority ? ` ${item.priority}` : ""} ${item.name}${item.blocked ? " [Blocked]" : ""}`;
+  return `Project: ${work.project}\n\nIn progress:\n${work.inProgress.map(line).join("\n") || "(none)"}\n\nReady:\n${work.ready.map(line).join("\n") || "(none)"}`;
+}
+
+export default Plugin.define({
+  id: "projman",
+  async setup(ctx) {
+    setStoreOverride(ctx.options?.store);
+    await registerWorkRpc(ctx);
+    await ctx.tool.transform((editor) => {
+      registerKnowledgeTools(ctx, editor);
+      editor.add({
+        name: "projman_help",
+        description: "Explain available Projman project management tools and setup.",
+        input: { type: "object", properties: { topic: { type: "string", description: "Optional help topic" } }, additionalProperties: false },
+        async execute(input) {
+          return { content: Object.hasOwn(helpTopics, input.topic) ? helpTopics[input.topic] : `${help} Topics: issues, knowledge, review, admin.` };
+        },
+      });
+      editor.add({
+        name: "projman_work",
+        description: "List the current project's in-progress and ready work without changing it.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_input, context) {
+          try { return { content: renderWork(snapshot(await location(ctx, context.sessionID))) }; }
+          catch (error) { return { content: `Projman cannot read work: ${error.message}` }; }
+        },
+      });
+      editor.add({
+        name: "projman_issue_get",
+        description: "Read an issue and its current revision in the active project.",
+        input: { type: "object", properties: { id: string }, required: ["id"], additionalProperties: false },
+        execute: sessionTool(ctx, "get"),
+      });
+      editor.add({
+        name: "projman_issue_patch",
+        description: "Apply a revision-checked issue edit in the active project.",
+        input: { type: "object", properties: { id: string, revision: string, changes: issueChanges }, required: ["id", "revision", "changes"], additionalProperties: false },
+        execute: sessionTool(ctx, "patch"),
+      });
+      const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
+      const token = { epoch: string, generation: { type: "integer", minimum: 1 } };
+      const issueTools = [
+        ["create", "Create an issue in the active project.", object({
+          type: string, name: string, project: { ...string, description: "Optional precondition; must match the active project." }, parent: optionalString, blocked_by: { type: "array", items: string },
+          priority: issueChanges.properties.priority, description: string, notes: string,
+        }, ["type", "name"])],
+        ["find", "Find issue IDs or titles, including closed and blocked issues, in a registered project.", object({ query: string, project: string }, [])],
+        ["claim", "Claim ready work for the calling session.", object({ id: string }, ["id"])],
+        ["release", "Release the calling session's claim using its epoch and generation.", object({ id: string, ...token }, ["id", "epoch", "generation"])],
+        ["takeover", "Take over a claim using the previous owner and claim token.", object({ id: string, previousSession: string, ...token }, ["id", "previousSession", "epoch", "generation"])],
+        ["transfer_preview", "Preview transfer of an active-project subtree to a registered destination.", object({ id: string, destination: string }, ["id", "destination"])],
+        ["transfer_confirm", "Confirm a subtree transfer using the unchanged preview token.", object({ id: string, destination: string, token: string }, ["id", "destination", "token"])],
+      ];
+      for (const [name, description, input] of issueTools) {
+        editor.add({ name: `projman_issue_${name}`, description, input, execute: sessionTool(ctx, name.replaceAll("_", "-")) });
+      }
+      editor.add({
+        name: "projman_refresh",
+        description: "Read fresh project work, selected issues and bounded knowledge without changing the chat history.",
+        input: {
+          type: "object",
+          properties: {
+            issueIds: { type: "array", items: string, maxItems: 20 },
+            knowledgePaths: { type: "array", items: string, maxItems: 20 },
+            issueRefs: { type: "array", maxItems: 20, items: { type: "object", properties: { project: string, id: string }, required: ["project", "id"], additionalProperties: false } },
+            knowledgeRefs: { type: "array", maxItems: 20, items: { type: "object", properties: { scope: string, path: string }, required: ["scope", "path"], additionalProperties: false } },
+          },
+          additionalProperties: false,
+        },
+        execute: sessionTool(ctx, "refresh"),
+      });
+    });
+    await ctx.session.hook("context", async (event) => {
+      let state;
+      try { state = `Active project: ${snapshot(await location(ctx, event.sessionID), false).project}.`; }
+      catch (error) { state = `Project unavailable: ${error.message}`; }
+      const text = `${marker} ${state} Use projman_help(topic) for guidance, projman_work() for work, and projman_refresh() for current issues and knowledge.`;
+      const index = event.system.findIndex((part) => part.text?.startsWith(marker));
+      if (index < 0) event.system.push({ type: "text", text });
+      else event.system[index] = { type: "text", text };
+    });
+  },
+});

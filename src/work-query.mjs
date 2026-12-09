@@ -1,0 +1,104 @@
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { parseDocument } from "yaml";
+import { gitCommonDirectory, validateControlRecords, withStoreLock } from "./store-init.mjs";
+import { resolveStore } from "./store-config.mjs";
+
+function regularFile(path) {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Invalid store file: ${path}`);
+  return readFileSync(path, "utf8");
+}
+
+function directory(path) {
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Invalid store directory: ${path}`);
+}
+
+export function storePath(value) {
+  if (!value || !isAbsolute(value)) throw new Error("Set PROJMAN_STORE to the absolute path of an initialized store.");
+  const requested = resolve(value);
+  return join(realpathSync(dirname(requested)), basename(requested));
+}
+
+export function projectRecords(store) {
+  validateControlRecords(store);
+  const projects = join(store, "projects");
+  directory(projects);
+  const records = [];
+  const roots = new Set();
+  for (const name of readdirSync(projects)) {
+    const text = regularFile(join(projects, name));
+    const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n---\n$/.exec(text);
+    let slug, common;
+    try { if (match) [slug, common] = [JSON.parse(match[1]), JSON.parse(match[2])]; } catch { /* rejected below */ }
+    if (typeof slug !== "string" || !/^[a-z0-9]+$/.test(slug) || slug === "global" ||
+        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) || roots.has(common)) {
+      throw new Error(`Invalid or conflicting project record: ${name}`);
+    }
+    roots.add(common);
+    records.push({ slug, common });
+  }
+  return records;
+}
+
+export function parseIssue(name, text, slugs) {
+  if (!/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*\.md$/.test(name)) throw new Error(`Invalid issue filename: ${name}`);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!match) throw new Error(`Missing issue frontmatter: ${name}`);
+  const doc = parseDocument(match[1], { uniqueKeys: true });
+  if (doc.errors.length) throw new Error(`Invalid issue frontmatter: ${name}`);
+  const item = doc.toJS({ maxAliasCount: 0 });
+  const id = name.slice(0, -3);
+  if (!item || typeof item !== "object" || Array.isArray(item) || (item.id != null && item.id !== id) ||
+      !slugs.has(item.project) || !["open", "in-progress", "closed"].includes(item.status) ||
+      typeof item.name !== "string" || !item.name.trim() ||
+      (item.priority != null && !["P1", "P2", "P3", "P4"].includes(item.priority)) ||
+      (item.blocked_by != null && (!Array.isArray(item.blocked_by) || item.blocked_by.some((value) => typeof value !== "string")))) {
+    throw new Error(`Invalid issue fields: ${name}`);
+  }
+  return { ...item, id, priority: item.priority ?? null, blocked_by: item.blocked_by ?? [] };
+}
+
+export function readIssues(store, projects) {
+  const path = join(store, "issues");
+  try { directory(path); } catch (error) { if (error.code === "ENOENT") return new Map(); throw error; }
+  const result = new Map();
+  const slugs = new Set(projects.map((project) => project.slug));
+  for (const name of readdirSync(path)) {
+    const text = regularFile(join(path, name));
+    const item = parseIssue(name, text, slugs);
+    result.set(item.id, item);
+  }
+  for (const item of result.values()) {
+    for (const blocker of item.blocked_by) {
+      if (!result.has(blocker) || blocker === item.id) throw new Error(`Invalid blocker ${blocker} on ${item.id}; recover the issue records.`);
+    }
+  }
+  return result;
+}
+
+export function orderWork(records, project) {
+  const blocked = (item) => item.blocked_by.some((id) => records.get(id).status !== "closed");
+  const own = [...records.values()].filter((item) => item.project === project);
+  const compareId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  const inProgress = own.filter((item) => item.status === "in-progress").sort(compareId).map((item) => ({ ...item, blocked: blocked(item) }));
+  const ready = own.filter((item) => item.status === "open" && !blocked(item)).sort((a, b) =>
+    (a.priority ?? "P5").localeCompare(b.priority ?? "P5") || compareId(a, b)).map((item) => ({ ...item, blocked: false }));
+  return { project, inProgress, ready };
+}
+
+export function readSnapshot(store, location, includeWork = true) {
+  const projects = projectRecords(store);
+  if (typeof location !== "string" || !isAbsolute(location)) throw new Error("Session location is unavailable; select a project location.");
+  const common = gitCommonDirectory(location);
+  const project = projects.find((item) => item.common === common);
+  if (!project) throw new Error("This repository is not registered. Run projman register <slug> <repository> with the configured PROJMAN_STORE.");
+  if (!includeWork) return { project: project.slug };
+  return orderWork(readIssues(store, projects), project.slug);
+}
+
+export function snapshot(location, includeWork = true) {
+  const store = storePath(resolveStore());
+  return withStoreLock(store, () => readSnapshot(store, location, includeWork));
+}

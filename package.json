@@ -1,0 +1,39 @@
+{
+  "name": "opencode-projman-plugin",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/server.mjs",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src/agents-setup.mjs",
+    "src/server.mjs",
+    "src/store-config.mjs",
+    "src/host-knowledge.mjs",
+    "src/tui.tsx",
+    "src/work-rpc.mjs",
+    "src/issue-store.mjs",
+    "src/knowledge-authority.mjs",
+    "src/knowledge-store.mjs",
+    "src/knowledge-transaction.mjs",
+    "src/refresh.mjs",
+    "src/work-query.mjs",
+    "src/store-init.mjs",
+    "src/backup.mjs",
+    "src/migration-preview.mjs",
+    "src/migration-stage.mjs",
+    "bin/projman.mjs",
+    "bin/projman-backup.mjs",
+    "bin/projman-migrate.mjs"
+  ],
+  "bin": {
+    "projman": "./bin/projman.mjs",
+    "projman-backup": "./bin/projman-backup.mjs",
+    "projman-migrate": "./bin/projman-migrate.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.0",
+    "yaml": "2.8.1"
+  }
+}
