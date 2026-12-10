@@ -44,10 +44,6 @@ yarn-error.log*
 *.tsbuildinfo
 
 # local
-# Local development channel: loads the working copy of the plugin instead of
-# the released one, against a disposable copy of the shared store. Machine
-# specific, so it stays out of the repository.
-/opencode.json
 /.data.projman.lock
 /.data.projman-journal
 /.data.projman-journal.*.tmp

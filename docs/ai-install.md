@@ -66,7 +66,7 @@ In the OpenCode configuration that governs the approved projects, merge **one** 
 }
 ```
 
-The entry names the release by spec; do not substitute an absolute path into a machine-specific install directory. The plugin's id is `projman`, which matters if a project needs its own copy: a project-local configuration may disable the released one and load a development checkout instead, but only for the repository being developed, and only with my say-so.
+The entry names the release by spec; do not substitute an absolute path into a machine-specific install directory. If I ask for the development copy of the plugin instead, do not add it to the same configuration: OpenCode keeps the first plugin it loads under a given id and reads the global configuration before the project's, so a second entry loads alongside the release and is reported as a duplicate. Give the development copy its own configuration scope whose plugin entry names the checkout and a disposable copy of the store.
 
 Preserve existing plugins, settings and comments; back up existing configuration privately before editing. Inspect the actual config first and prefer the broadest file that already loads the plugin for every participating project (for example the global `~/.config/opencode/opencode.json`), so one entry covers all repos and no per-project duplication is needed. Do not replace a JSONC config with a second competing JSON file, duplicate the entry on rerun, or add a separate `/tui` entry. If the effective configuration can't be edited safely, explain why. Do not create launcher scripts or change login profiles; do not restart running sessions.
 

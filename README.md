@@ -14,15 +14,21 @@ The command shims `projman`, `projman-backup` and `projman-migrate` ship with th
 
 ## Development channel
 
-The plugin id is `projman`, so a project that needs the working copy instead of the release disables the released one and loads the checkout. OpenCode merges plugin entries from every applicable configuration file, lowest precedence first, so a project-local configuration overrides the global one for that project only:
+Two ways to work on the plugin without releasing it.
 
-```json
-{
-  "plugins": ["-github:rjroy/the-waystation#v1.1.0", "/absolute/path/to/the-waystation"]
-}
+**Test the working copy.** The suite loads the working tree itself, drives a real OpenCode host and a real terminal, and keeps its own store. Nothing is released, nothing deployed, nothing shared:
+
+```sh
+node --test tests/*.test.mjs
 ```
 
-Point the development copy at a disposable store, not the shared one: the plugin writes to the store, and the shared store is read by every registered project.
+**Run the working copy in a session.** OpenCode keeps the first plugin it loads under a given id, and it reads the global configuration before the project's. A project-local entry therefore cannot displace a released plugin: both load, the released one stays active, and the local one is reported as a duplicate. To run the working copy instead, give OpenCode a separate configuration scope whose plugin entry names the checkout:
+
+```sh
+XDG_CONFIG_HOME=~/.local/share/projman/dev-config opencode
+```
+
+That scope is a copy of the global configuration with one change: the plugin entry names the checkout and a disposable copy of the store, so a change to the plugin cannot reach the shared store. Refresh the copy when the global configuration changes.
 
 ## Disposable local install
 

@@ -7,6 +7,7 @@ import {
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveHostBin } from "../host-bin.mjs";
+import { gitSpec } from "../git-spec.mjs";
 
 const helpers = dirname(fileURLToPath(import.meta.url));
 const root = resolve(helpers, "../..");
@@ -66,6 +67,15 @@ function packPlugin(fixture, env, probe) {
   return installed;
 }
 
+function installFromGit(fixture, env, tag) {
+  const source = gitSpec(tag);
+  assert.ok(source, `git tag ${tag ?? "(default)"} is not present in the checkout`);
+  const prefix = join(fixture, "git-install");
+  mkdirSync(prefix, { recursive: true });
+  command("npm", ["install", "--prefix", prefix, "--ignore-scripts", "--no-audit", "--no-fund", source.spec], fixture, env, 120_000);
+  return join(prefix, "node_modules", source.name);
+}
+
 function gitFixtures(fixture, env) {
   const git = (...args) => command("git", args, fixture, env);
   for (const project of ["alpha", "beta", "empty"]) {
@@ -93,7 +103,7 @@ function seedStore(fixture, installed, env, dependencies) {
   ]);
 }
 
-export function runFixture(t, mode) {
+export function runFixture(t, mode, { target = "installed", source = "pack", tag } = {}) {
   const fixture = mkdtempSync("/tmp/opencode/projman-tui-");
   if (process.env.OPENCODE_TUI_KEEP_FIXTURE === "1") t.diagnostic(`TUI fixture and screen captures: ${fixture}`);
   else t.after(() => rmSync(fixture, { recursive: true, force: true }));
@@ -115,19 +125,29 @@ export function runFixture(t, mode) {
     PROJMAN_STORE: join(fixture, "store"),
   };
   gitFixtures(fixture, env);
-  const installed = packPlugin(fixture, env, mode === "probe");
+  const installed = mode === "probe" || source === "pack"
+    ? packPlugin(fixture, env, mode === "probe")
+    : installFromGit(fixture, env, tag);
   const dependencies = realpathSync(join(root, "node_modules"));
   if (mode !== "probe") {
     // Node's ESM resolver needs a fixture-local ancestor for the checkout's
     // installed dependency tree. Expose it read-only in the host sandbox.
     seedStore(fixture, installed, env, dependencies);
   }
-  writeFileSync(env.OPENCODE_CONFIG, JSON.stringify({ plugins: [installed] }));
+  // The checkout form lets OpenCode resolve the plugin straight from the
+  // local working tree. The probe keeps its stub because terminal.py loads it
+  // from `installed` regardless of the configured plugin.
+  const checkout = mode !== "probe" && target === "checkout";
+  const repo = join(fixture, "repo");
+  if (checkout) mkdirSync(repo);
+  const pluginTarget = checkout ? repo : installed;
+  writeFileSync(env.OPENCODE_CONFIG, JSON.stringify({ plugins: [pluginTarget] }));
   const version = command(binary, ["--version"], fixture, env).trim();
   assert.match(version, /^opencode v\d+\.\d+\.\d+/);
   t.diagnostic(version);
   const output = sandbox(fixture, env, [
     "--ro-bind", binary, binary,
+    ...(checkout ? ["--ro-bind", root, repo] : []),
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--ro-bind", helpers, "/tui",
     "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode, installed,
