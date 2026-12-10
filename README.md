@@ -7,7 +7,7 @@ The Waystation is a personal creative engineering environment. This package curr
 OpenCode installs and manages the plugin package itself. The released channel is pinned by tag:
 
 ```sh
-opencode plugin add github:rjroy/the-waystation#v2.0.0
+opencode plugin add github:rjroy/the-waystation#v1.1.0
 ```
 
 The command shims `projman`, `projman-backup` and `projman-migrate` ship with the same release. [docs/ai-install.md](docs/ai-install.md) is the full runbook: the shared store, the configuration entry, and the development channel.
@@ -18,7 +18,7 @@ The plugin id is `projman`, so a project that needs the working copy instead of 
 
 ```json
 {
-  "plugins": ["-projman", "/absolute/path/to/the-waystation"]
+  "plugins": ["-github:rjroy/the-waystation#v1.1.0", "/absolute/path/to/the-waystation"]
 }
 ```
 
@@ -33,7 +33,7 @@ Pack the package from the source checkout and install its tarball under an isola
 ```sh
 npm pack --ignore-scripts --pack-destination /tmp/opencode
 npm install --prefix /tmp/opencode/projman-install --ignore-scripts --no-audit --no-fund \
-  /tmp/opencode/the-waystation-2.0.0.tgz
+  /tmp/opencode/the-waystation-1.1.0.tgz
 ```
 
 Create a disposable Git checkout for the store and another Git repository for project A. Set the absolute `PROJMAN_STORE` path **before** initializing the store:
