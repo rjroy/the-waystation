@@ -19,16 +19,20 @@
     "src/knowledge-transaction.mjs",
     "src/refresh.mjs",
     "src/work-query.mjs",
+    "src/service-client.mjs",
+    "src/service-socket.mjs",
     "src/store-init.mjs",
     "src/backup.mjs",
     "src/migration-preview.mjs",
     "src/migration-stage.mjs",
     "bin/waystation.mjs",
+    "bin/waystation-service.mjs",
     "bin/waystation-backup.mjs",
     "bin/waystation-migrate.mjs"
   ],
   "bin": {
     "waystation": "./bin/waystation.mjs",
+    "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs",
     "waystation-migrate": "./bin/waystation-migrate.mjs"
   },

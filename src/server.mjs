@@ -4,6 +4,7 @@ import { sessionOperation } from "./refresh.mjs";
 import { registerWorkRpc } from "./work-rpc.mjs";
 import { registerKnowledgeTools } from "./host-knowledge.mjs";
 import { setStoreOverride } from "./store-config.mjs";
+import { requireServiceConfig, serviceMode, serviceWork } from "./service-client.mjs";
 
 const marker = "[Waystation context]";
 const help = "Use waystation_work() for work, waystation_issue_get({id}) and waystation_issue_patch({id,revision,changes}) for issues, and waystation_refresh({issueIds,knowledgePaths,issueRefs,knowledgeRefs}) for current data. Shorthand uses the active project; issueRefs explicitly name {project,id}, knowledgeRefs name {scope,path}, including global. Knowledge tools provide explicitly scoped get, add, patch and remove; import creates a pending proposal for an assigned curator and independent reviewer. Use waystation_knowledge_redispatch for pending work. Configure an absolute WAYSTATION_STORE, initialize with waystation init, and register a Git repository with waystation register <slug> <repository>.";
@@ -54,6 +55,29 @@ function renderWork(work) {
 export default Plugin.define({
   id: "waystation",
   async setup(ctx) {
+    if (serviceMode()) {
+      requireServiceConfig();
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: "waystation_work",
+          description: "List the configured service project's in-progress and ready work.",
+          input: { type: "object", properties: {}, additionalProperties: false },
+          async execute() {
+            try { return { content: renderWork(await serviceWork()) }; }
+            catch (error) { return { content: `Waystation cannot read work: ${error.message}` }; }
+          },
+        });
+        editor.add({
+          name: "waystation_issue_claim",
+          description: "Claims are unavailable in service mode until session association is supported.",
+          input: { type: "object", properties: { id: string }, required: ["id"], additionalProperties: false },
+          async execute() {
+            return { content: "Waystation claim failed: session mutations are unsupported in service mode." };
+          },
+        });
+      });
+      return;
+    }
     setStoreOverride(ctx.options?.store);
     await registerWorkRpc(ctx);
     await ctx.tool.transform((editor) => {

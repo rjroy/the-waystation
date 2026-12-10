@@ -39,6 +39,9 @@ function environment(store, overrides = {}) {
   const env = { ...process.env, WAYSTATION_STORE: store, ...overrides };
   if (!Object.hasOwn(overrides, "GIT_DIR")) delete env.GIT_DIR;
   if (!Object.hasOwn(overrides, "GIT_WORK_TREE")) delete env.GIT_WORK_TREE;
+  if (!Object.hasOwn(overrides, "WAYSTATION_MODE")) delete env.WAYSTATION_MODE;
+  if (!Object.hasOwn(overrides, "WAYSTATION_SOCKET")) delete env.WAYSTATION_SOCKET;
+  if (!Object.hasOwn(overrides, "WAYSTATION_URL")) delete env.WAYSTATION_URL;
   return env;
 }
 
@@ -122,6 +125,29 @@ test("registration requires init, then records the first project", { skip: !cliE
   assert.ok(existsSync(registration), "registration must persist a project record");
   assert.ok(readFileSync(registration, "utf8").includes(join(repo, ".git")), "registration must identify the Git common directory");
   for (const name of requiredMetadata) assert.ok(existsSync(join(store, name)));
+});
+
+test("service-mode registration refuses to mutate a writable local store", { skip: !cliExists && "CLI entry not implemented" }, (t) => {
+  const control = fixture(t);
+  const localEnv = { WAYSTATION_MODE: "local", WAYSTATION_SOCKET: undefined, TMPDIR: dirname(control.store) };
+  success(invokeWithEnv(control.store, localEnv, "init"));
+  success(invokeWithEnv(control.store, localEnv, "register", "alpha", control.repo));
+  assert.ok(existsSync(join(control.store, "projects", "alpha.md")), "local control must persist a registration");
+
+  const { store, repo } = fixture(t);
+  const tmp = dirname(store);
+  success(invokeWithEnv(store, { WAYSTATION_MODE: "local", WAYSTATION_SOCKET: undefined, TMPDIR: tmp }, "init"));
+  const before = snapshot(store);
+  const socket = join(tmp, "nonexistent.sock");
+  assert.equal(existsSync(socket), false);
+  const result = invokeWithEnv(store, {
+    WAYSTATION_MODE: "service",
+    WAYSTATION_SOCKET: socket,
+    TMPDIR: tmp,
+  }, "register", "alpha", repo);
+  refused(result, /service[\s-]*mode/i);
+  assert.deepEqual(snapshot(store), before, "service-mode registration must not mutate the local store");
+  assert.equal(existsSync(join(store, "projects", "alpha.md")), false, "service-mode registration must not write a project record");
 });
 
 test("registration rejects hyphenated slugs and canonicalizes alphanumeric slugs", { skip: !cliExists && "CLI entry not implemented" }, (t) => {
