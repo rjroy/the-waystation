@@ -78,7 +78,7 @@ function runHost(cwd, env) {
 }
 
 test("packed plugin contributes tools and a primer to a real OpenCode 2.4 session", { timeout: 180_000 }, async (t) => {
-  const dir = mkdtempSync("/tmp/opencode/projman-host-test-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-host-test-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const project = join(dir, "project");
   const stage = join(dir, "stage");
@@ -106,8 +106,8 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   } else {
     // An installed, valid but empty plugin makes missing product behavior a
     // behavioral red, rather than a missing-file or dependency failure.
-    manifest = { name: "projman-host-empty-baseline", version: "0.0.0", type: "module", exports: "./index.js", files: ["index.js"], dependencies: { "@opencode/plugin": hostVersion } };
-    writeFileSync(join(stage, "index.js"), 'import { Plugin } from "@opencode/plugin"; export default Plugin.define({ id: "projman-empty-baseline", setup() {} });\n');
+    manifest = { name: "waystation-host-empty-baseline", version: "0.0.0", type: "module", exports: "./index.js", files: ["index.js"], dependencies: { "@opencode/plugin": hostVersion } };
+    writeFileSync(join(stage, "index.js"), 'import { Plugin } from "@opencode/plugin"; export default Plugin.define({ id: "waystation-empty-baseline", setup() {} });\n');
   }
   assert.ok(manifest.name, "production manifest needs a package name");
   if (!present) writeFileSync(join(stage, "package.json"), JSON.stringify(manifest));
@@ -117,12 +117,12 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
   if (present) {
     command("git", ["init", "-q", project], project, env);
-    env.PROJMAN_STORE = join(dir, "store");
-    const cli = join(project, "node_modules", manifest.name, "bin", "projman.mjs");
+    env.WAYSTATION_STORE = join(dir, "store");
+    const cli = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
     command(process.execPath, [cli, "init"], project, env);
     command(process.execPath, [cli, "register", "alpha", project], project, env);
-    mkdirSync(join(env.PROJMAN_STORE, "issues"), { recursive: true });
-    writeFileSync(join(env.PROJMAN_STORE, "issues", "alpha-a1.md"), "---\nid: alpha-a1\nproject: alpha\nstatus: in-progress\nname: Host fixture task\n---\n");
+    mkdirSync(join(env.WAYSTATION_STORE, "issues"), { recursive: true });
+    writeFileSync(join(env.WAYSTATION_STORE, "issues", "alpha-a1.md"), "---\nid: alpha-a1\nproject: alpha\nstatus: in-progress\nname: Host fixture task\n---\n");
   }
   mkdirSync(join(project, "observer"));
   copyFileSync(join(root, "tests", "host", "observer.js"), join(project, "observer", "index.js"));
@@ -140,9 +140,9 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
       if (!toolCallSent && body.tools?.some((tool) => tool.function?.name === "execute")) {
         toolCallSent = true;
         const chunk = { id: "test", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{
-          index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_projman", type: "function", function: {
+          index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_waystation", type: "function", function: {
             name: "execute",
-            arguments: JSON.stringify({ code: "return { help: await tools.projman_help({}), work: await tools.projman_work({}) }" }),
+            arguments: JSON.stringify({ code: "return { help: await tools.waystation_help({}), work: await tools.waystation_work({}) }" }),
           } }] }, finish_reason: null,
         }] };
         const end = { id: "test", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] };
@@ -167,7 +167,7 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   assert.ok(tools.some((tool) => tool.id === "read"), "host tool registry baseline is not populated");
   assert.ok(contexts[0].system.some((text) => text.includes(project)), "host session did not use the disposable project location");
 
-  for (const id of ["projman_help", "projman_work"]) {
+  for (const id of ["waystation_help", "waystation_work"]) {
     await t.test(`${id} is a described, typed host tool`, () => {
       const tool = tools.find((item) => item.id === id);
       assert.ok(tool, `${id} missing from actual host registry`);
@@ -181,21 +181,21 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
     assert.ok(contexts.length >= 2, "expected two host context hooks");
     for (const [index, request] of modelRequests.entries()) {
       const text = request.body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
-      const primers = text.match(/\[Projman context\][^\n]*/g) ?? [];
+      const primers = text.match(/\[Waystation context\][^\n]*/g) ?? [];
       assert.equal(primers.length, 1, `model request ${index + 1} must contain exactly one explicit primer`);
-      assert.match(primers[0], /projman_help/i);
-      assert.match(primers[0], /projman_work/i);
+      assert.match(primers[0], /waystation_help/i);
+      assert.match(primers[0], /waystation_work/i);
       assert.ok(primers[0].length < 4000, "primer should be short");
     }
     for (const context of contexts) {
-      assert.equal(context.system.filter((text) => text.startsWith("[Projman context]")).length, 1, "context hook must not duplicate the primer");
+      assert.equal(context.system.filter((text) => text.startsWith("[Waystation context]")).length, 1, "context hook must not duplicate the primer");
     }
   });
   await t.test("model invokes both tools and receives the actual fixture results", () => {
-    const continuation = requests.find((request) => request.body.messages?.some((message) => message.role === "tool" && message.tool_call_id === "call_projman"));
+    const continuation = requests.find((request) => request.body.messages?.some((message) => message.role === "tool" && message.tool_call_id === "call_waystation"));
     assert.ok(continuation, "model did not receive execute tool result");
-    const result = continuation.body.messages.find((message) => message.role === "tool" && message.tool_call_id === "call_projman").content;
-    assert.match(result, /projman_work/i, "help result missing");
+    const result = continuation.body.messages.find((message) => message.role === "tool" && message.tool_call_id === "call_waystation").content;
+    assert.match(result, /waystation_work/i, "help result missing");
     assert.match(result, /Project: alpha/);
     assert.match(result, /alpha-a1.*Host fixture task/);
   });

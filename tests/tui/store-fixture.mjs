@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 const [installed, operation, ...args] = process.argv.slice(2);
 const load = (module) => import(pathToFileURL(join(installed, "src", module)).href);
-const store = process.env.PROJMAN_STORE;
+const store = process.env.WAYSTATION_STORE;
 
 async function seed() {
   const { encodeIssueWithDividers, validateIssueImage } = await load("issue-store.mjs");
@@ -14,7 +14,7 @@ async function seed() {
     { id: "alpha-090", priority: "P1", name: "First tied task" },
     {
       id: "alpha-080", priority: "P1", name: "Earlier tied task",
-      description: "Description for alpha-080.\n<!-- projman:notes -->\nStill the description.",
+      description: "Description for alpha-080.\n<!-- waystation:notes -->\nStill the description.",
       notes: "  Notes for alpha-080.\n\nSecond note line.  \n",
     },
     { id: "alpha-060", priority: "P2", name: "Second priority" },
@@ -39,7 +39,7 @@ async function seed() {
   for (const issue of records.values()) {
     writeFileSync(join(issues, `${issue.id}.md`), encodeIssueWithDividers(issue, dividers));
   }
-  assert.match(records.get("alpha-080").body_divider, /^\n<!-- projman:notes:[a-f0-9-]+ -->\n$/);
+  assert.match(records.get("alpha-080").body_divider, /^\n<!-- waystation:notes:[a-f0-9-]+ -->\n$/);
   writeFileSync(join(store, "issued-ids.md"), `# Issued IDs\n${rows.map((row) => `- ${row.id}\n`).join("")}`);
   validateIssueImage(store);
 }
@@ -48,7 +48,7 @@ if (operation === "seed") {
   await seed();
 } else if (operation === "work") {
   const { snapshot } = await load("work-query.mjs");
-  // Exactly the same locked query called by the host's `projman_work` tool.
+  // Exactly the same locked query called by the host's `waystation_work` tool.
   const { project, inProgress, ready } = snapshot(process.cwd());
   console.log(JSON.stringify({
     project,

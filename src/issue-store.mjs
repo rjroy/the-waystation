@@ -7,9 +7,12 @@ import { commitIssueReservation, commitIssueTransfer, issueIdPattern, parseIssue
 import { projectRecords, readIssues } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
 
-const log = debuglog("projman");
-const legacySeparator = "\n<!-- projman:notes -->\n";
-const dividerPattern = /^\n<!-- projman:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
+const log = debuglog("waystation");
+// Records written before the rename carry the old spelling. The reader accepts
+// both, and the next successful write upgrades a record to the current one.
+const legacySeparators = ["\n<!-- projman:notes -->\n", "\n<!-- waystation:notes -->\n"];
+const currentDivider = /^\n<!-- waystation:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
+const dividerPattern = /^\n<!-- (?:waystation|projman):notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const invalid = (message) => { throw new Error(`Invalid ${message}`); };
 
@@ -27,7 +30,7 @@ function syncDir(path) {
 
 function storePath() {
   const value = resolveStore();
-  if (!value || !isAbsolute(value)) invalid("PROJMAN_STORE; expected an absolute path");
+  if (!value || !isAbsolute(value)) invalid("WAYSTATION_STORE; expected an absolute path");
   const path = resolve(value);
   return join(realpathSync(dirname(path)), basename(path));
 }
@@ -44,10 +47,10 @@ export function encodeIssueWithDividers(issue, dividers) {
     return body.indexOf(candidate) === description.length && body.indexOf(candidate, description.length + 1) === -1;
   };
   let divider = body_divider;
-  if (!divider || !safeDivider(divider) || !available(divider)) {
+  if (!divider || !currentDivider.test(divider) || !safeDivider(divider) || !available(divider)) {
     divider = null;
     for (let attempt = 0; attempt < 100; attempt++) {
-      const candidate = `\n<!-- projman:notes:${randomUUID()} -->\n`;
+      const candidate = `\n<!-- waystation:notes:${randomUUID()} -->\n`;
       if (safeDivider(candidate) && available(candidate)) {
         divider = candidate;
         break;
@@ -69,14 +72,24 @@ export function decodeIssueBody(bytes, item) {
   const boundary = bytes.indexOf(Buffer.from("\n---\n"), 4);
   if (boundary < 0 || !bytes.subarray(0, 4).equals(Buffer.from("---\n"))) invalid("issue body boundary");
   const start = boundary + 5;
-  const divider = item.body_divider === undefined ? legacySeparator : item.body_divider;
+  const divider = item.body_divider === undefined ? null : item.body_divider;
   if (item.body_divider !== undefined && (typeof divider !== "string" || !dividerPattern.test(divider))) {
     invalid("issue divider metadata; restore the original divider");
   }
-  const separator = Buffer.from(divider);
-  const first = bytes.indexOf(separator, start);
+  const separators = divider === null
+    ? legacySeparators.map((value) => Buffer.from(value))
+    : [Buffer.from(divider)];
+  let separator = null;
+  let first = -1;
+  for (const candidate of separators) {
+    const at = bytes.indexOf(candidate, start);
+    if (at < 0) continue;
+    if (bytes.indexOf(candidate, at + 1) !== -1) {
+      invalid("ambiguous issue divider duplicated; remove the extra divider before retrying");
+    }
+    if (first === -1 || at < first) { first = at; separator = candidate; }
+  }
   if (first < 0) invalid("issue divider missing; restore the expected divider before retrying");
-  if (bytes.indexOf(separator, first + 1) !== -1) invalid("ambiguous issue divider duplicated; remove the extra divider before retrying");
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   try {
     return {

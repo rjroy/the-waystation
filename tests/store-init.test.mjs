@@ -15,12 +15,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const cli = join(root, "bin", "projman.mjs");
+const cli = join(root, "bin", "waystation.mjs");
 const cliExists = existsSync(cli);
 const requiredMetadata = ["epoch", "issued-ids.md", "workers.md"];
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-init-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-init-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
   const repo = join(directory, "project");
@@ -36,7 +36,7 @@ function invoke(store, ...args) {
 }
 
 function environment(store, overrides = {}) {
-  const env = { ...process.env, PROJMAN_STORE: store, ...overrides };
+  const env = { ...process.env, WAYSTATION_STORE: store, ...overrides };
   if (!Object.hasOwn(overrides, "GIT_DIR")) delete env.GIT_DIR;
   if (!Object.hasOwn(overrides, "GIT_WORK_TREE")) delete env.GIT_WORK_TREE;
   return env;
@@ -160,7 +160,7 @@ test("registration holds the canonical sibling flock before mutating", { skip: !
   const { store, repo } = fixture(t);
   success(invoke(store, "init"));
   const cwd = join(dirname(store), "cwd");
-  const lockPath = join(dirname(store), ".store.projman.lock");
+  const lockPath = join(dirname(store), ".store.waystation.lock");
   const holder = spawn("flock", ["-x", lockPath, process.execPath, "-e",
     'process.stdout.write("locked\\n"); process.stdin.resume(); process.stdin.on("end", () => process.exit(0));'],
   { cwd, stdio: ["pipe", "pipe", "pipe"] });

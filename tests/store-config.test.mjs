@@ -3,13 +3,13 @@ import test from "node:test";
 import { resolveStore, setStoreOverride } from "../src/store-config.mjs";
 
 test("resolveStore falls back to the environment value", () => {
-  const previous = process.env.PROJMAN_STORE;
-  process.env.PROJMAN_STORE = "/env/store";
+  const previous = process.env.WAYSTATION_STORE;
+  process.env.WAYSTATION_STORE = "/env/store";
   try {
     assert.equal(resolveStore(), "/env/store");
   } finally {
-    if (previous === undefined) delete process.env.PROJMAN_STORE;
-    else process.env.PROJMAN_STORE = previous;
+    if (previous === undefined) delete process.env.WAYSTATION_STORE;
+    else process.env.WAYSTATION_STORE = previous;
   }
 });
 

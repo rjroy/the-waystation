@@ -16,7 +16,7 @@ function directory(path) {
 }
 
 export function storePath(value) {
-  if (!value || !isAbsolute(value)) throw new Error("Set PROJMAN_STORE to the absolute path of an initialized store.");
+  if (!value || !isAbsolute(value)) throw new Error("Set WAYSTATION_STORE to the absolute path of an initialized store.");
   const requested = resolve(value);
   return join(realpathSync(dirname(requested)), basename(requested));
 }
@@ -93,7 +93,7 @@ export function readSnapshot(store, location, includeWork = true) {
   if (typeof location !== "string" || !isAbsolute(location)) throw new Error("Session location is unavailable; select a project location.");
   const common = gitCommonDirectory(location);
   const project = projects.find((item) => item.common === common);
-  if (!project) throw new Error("This repository is not registered. Run projman register <slug> <repository> with the configured PROJMAN_STORE.");
+  if (!project) throw new Error("This repository is not registered. Run waystation register <slug> <repository> with the configured WAYSTATION_STORE.");
   if (!includeWork) return { project: project.slug };
   return orderWork(readIssues(store, projects), project.slug);
 }

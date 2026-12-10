@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin";
 import { contract } from "./rpc.mjs";
 
 export default Plugin.define({
-  id: "projman-tui-contract-probe",
+  id: "waystation-tui-contract-probe",
   async setup(ctx) {
     await ctx.rpc.register(contract, {
       async work({ sessionID }, { error }) {

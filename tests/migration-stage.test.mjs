@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const migrate = join(root, "bin/projman-migrate.mjs");
-const admin = join(root, "bin/projman.mjs");
-const issue = join(root, "bin/projman-issue.mjs");
+const migrate = join(root, "bin/waystation-migrate.mjs");
+const admin = join(root, "bin/waystation.mjs");
+const issue = join(root, "bin/waystation-issue.mjs");
 
 function command(f, executable, args, options = {}) {
   const result = spawnSync(executable, args, {
@@ -29,7 +29,7 @@ function success(result) {
 }
 
 function fixture(t) {
-  const dir = mkdtempSync("/tmp/opencode/projman-stage-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-stage-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, "repository");
   const sourceDir = join(dir, "source");
@@ -40,7 +40,7 @@ function fixture(t) {
   mkdirSync(sourceDir);
   const env = {
     PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", PROJMAN_STORE: live,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", WAYSTATION_STORE: live,
   };
   const f = { dir, repo, sourceDir, live, stage, file, env };
   for (const [exe, args] of [
@@ -68,7 +68,7 @@ function stage(f, path = f.stage, repository = f.repo) {
 
 function get(f, id) {
   return command(f, process.execPath, [issue, "get"], {
-    env: { ...f.env, PROJMAN_STORE: f.stage }, input: JSON.stringify({ id }),
+    env: { ...f.env, WAYSTATION_STORE: f.stage }, input: JSON.stringify({ id }),
   });
 }
 
@@ -87,7 +87,7 @@ test("stage rehearses a real import with deterministic IDs, links, notes and res
   const lines = exportLines(f, [
     { _type: "issue", id: "old-parent", title: "Parent", status: "open", priority: 1, issue_type: "epic", notes: "Parent notes\né" },
     { _type: "issue", id: "old-block", title: "Blocker", status: "closed", priority: 4, issue_type: "task" },
-    { _type: "issue", id: "old-child", title: "Child", description: "Details", notes: "Child notes\n<!-- projman:notes -->", status: "in_progress", priority: 2, issue_type: "bug", dependencies: [
+    { _type: "issue", id: "old-child", title: "Child", description: "Details", notes: "Child notes\n<!-- waystation:notes -->", status: "in_progress", priority: 2, issue_type: "bug", dependencies: [
       { issue_id: "old-child", depends_on_id: "old-parent", type: "parent-child", created_at: "2026-11-24T07:57:02Z", created_by: "Fixture Actor", metadata: "{}" },
       { issue_id: "old-child", depends_on_id: "old-block", type: "blocks", created_at: "2026-11-24T07:57:02Z", created_by: "Fixture Actor", metadata: "{}" },
     ], labels: ["legacy"] },
@@ -128,7 +128,7 @@ test("stage rehearses a real import with deterministic IDs, links, notes and res
   assert.equal(child.project, "alpha");
   assert.equal(child.name, "Child");
   assert.equal(child.description, "Details");
-  assert.equal(child.notes, "Child notes\n<!-- projman:notes -->");
+  assert.equal(child.notes, "Child notes\n<!-- waystation:notes -->");
   assert.equal(child.status, "in-progress");
   assert.equal(child.parent, parent.id);
   assert.deepEqual(child.blocked_by, [blocker.id]);
@@ -137,7 +137,7 @@ test("stage rehearses a real import with deterministic IDs, links, notes and res
   const ledger = readFileSync(join(f.stage, "issued-ids.md"), "utf8").split("\n");
   for (const item of [parent, child, blocker]) assert.ok(ledger.includes(`- ${item.id}`));
   const created = success(command(f, process.execPath, [issue, "create"], {
-    env: { ...f.env, PROJMAN_STORE: f.stage },
+    env: { ...f.env, WAYSTATION_STORE: f.stage },
     input: JSON.stringify({ project: "alpha", type: "task", name: "After import", parent: parent.id }),
   }));
   assert.equal(created.id, `${parent.id}.2`, "imported child IDs must remain reserved");
@@ -183,13 +183,13 @@ test("stage rejects existing and protected paths, including symlink aliases", (t
   const alias = join(f.dir, "repo-alias");
   symlinkSync(f.repo, alias);
   const reservedMarkers = [
-    join(f.dir, ".live.projman-journal"),
+    join(f.dir, ".live.waystation-journal"),
   ];
   const paths = [
     existing, f.live, join(f.live, "nested"), join(f.repo, "nested"),
     join(f.repo, ".git", "nested"), join(alias, "nested"),
     join(f.sourceDir, "nested"), f.file, "relative-stage",
-    ...reservedMarkers, join(f.dir, ".live.projman.lock"),
+    ...reservedMarkers, join(f.dir, ".live.waystation.lock"),
   ];
   for (const marker of reservedMarkers) assert.equal(existsSync(marker), false);
   const before = [snapshot(f.live), snapshot(f.repo), snapshot(f.sourceDir), snapshot(existing)];

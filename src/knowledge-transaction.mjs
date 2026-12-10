@@ -6,7 +6,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { debuglog } from "node:util";
 
-const log = debuglog("projman");
+const log = debuglog("waystation");
 const dirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const maxJournalBytes = 32 * 1024 * 1024;
 export const maxKnowledgeChanges = 20;
@@ -14,7 +14,7 @@ export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]
 export const hashPattern = /^[a-f0-9]{64}(?![\s\S])/;
 export const hashBytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const fingerprint = (file) => file === null ? null : hashBytes(file.bytes);
-const journalPath = (store) => join(dirname(store), `.${basename(store)}.projman-knowledge-journal`);
+const journalPath = (store) => join(dirname(store), `.${basename(store)}.waystation-knowledge-journal`);
 const descriptorPath = (fd, name) => join("/proc/self/fd", String(fd), name);
 
 export function validKnowledgePath(path) {
@@ -129,7 +129,7 @@ function journalEntries(journal) {
   return entries;
 }
 
-const stageName = (id, index) => `.projman-knowledge-${id}-${index}.tmp`;
+const stageName = (id, index) => `.waystation-knowledge-${id}-${index}.tmp`;
 
 function preflight(store, entries, id, recovering) {
   for (const [index, entry] of entries.entries()) {

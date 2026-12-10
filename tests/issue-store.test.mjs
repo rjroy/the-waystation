@@ -9,21 +9,21 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const admin = join(root, "bin", "projman.mjs");
-const cli = join(root, "bin", "projman-issue.mjs");
+const admin = join(root, "bin", "waystation.mjs");
+const cli = join(root, "bin", "waystation-issue.mjs");
 const cliExists = existsSync(cli);
 const skip = !cliExists && "issue fixture CLI not implemented";
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-issue-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-issue-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
   const repo = join(directory, "repo");
   mkdirSync(repo);
-  const env = { ...process.env, PROJMAN_STORE: store };
+  const env = { ...process.env, WAYSTATION_STORE: store };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
-  delete env.PROJMAN_TEST_PAUSE_AT;
+  delete env.WAYSTATION_TEST_PAUSE_AT;
   const setup = (command, args) => {
     const result = spawnSync(command, args, { cwd: directory, env, encoding: "utf8" });
     assert.ifError(result.error);
@@ -164,8 +164,8 @@ test("claim-if-ready has one winner across independent processes", { skip, timeo
 
 test("description and notes round-trip arbitrary Markdown", { skip }, (t) => {
   const f = fixture(t);
-  const description = "# Title\n\n## Notes\n---\n```\n<!-- projman:notes -->\n```\n\nTrailing\n";
-  const notes = "## Description\n\n---\n<!-- projman:notes -->\n````\n---\n````\n";
+  const description = "# Title\n\n## Notes\n---\n```\n<!-- waystation:notes -->\n```\n\nTrailing\n";
+  const notes = "## Description\n\n---\n<!-- waystation:notes -->\n````\n---\n````\n";
   const issue = create(f, { name: "Markdown", description, notes });
   const stored = get(f, issue.id);
   assert.equal(stored.description, description);
@@ -195,7 +195,7 @@ test("leading U+FEFF is preserved in both Markdown fields on create and patch", 
 
 test("idle manual append to notes is read exactly and changes the revision", { skip }, (t) => {
   const f = fixture(t);
-  const description = "Description\n<!-- projman:notes -->\nA delimiter inside the description.\n";
+  const description = "Description\n<!-- waystation:notes -->\nA delimiter inside the description.\n";
   const notes = "Initial notes.\n";
   const issue = create(f, { description, notes });
   const file = join(f.store, "issues", `${issue.id}.md`);
@@ -211,7 +211,7 @@ test("idle manual append to notes is read exactly and changes the revision", { s
 
 test("idle insertion cannot silently move description text into notes", { skip }, (t) => {
   const f = fixture(t);
-  const marker = "\n<!-- projman:notes -->\n";
+  const marker = "\n<!-- waystation:notes -->\n";
   const prefix = "Description prefix";
   const tail = "Description tail";
   const description = prefix + marker + tail;
@@ -252,10 +252,10 @@ test("issue dividers are distinct and stable across reads, edits and ordinary pa
   const second = create(f, { description, notes });
   const divider = dividerFor(f, first, description, notes);
   assert.notEqual(divider, dividerFor(f, second, description, notes));
-  assert.notEqual(divider, "\n<!-- projman:notes -->\n", "the legacy generic separator is not a per-issue divider");
+  assert.notEqual(divider, "\n<!-- waystation:notes -->\n", "the legacy generic separator is not a per-issue divider");
   const file = join(f.store, "issues", `${first.id}.md`);
-  const editedDescription = "Manual description\n<!-- projman:notes -->\nwith a legacy marker.";
-  const editedNotes = "Manual notes\n<!-- projman:notes -->\nwith another legacy marker.";
+  const editedDescription = "Manual description\n<!-- waystation:notes -->\nwith a legacy marker.";
+  const editedNotes = "Manual notes\n<!-- waystation:notes -->\nwith another legacy marker.";
   const edited = readFileSync(file, "utf8").replace(description + divider + notes, editedDescription + divider + editedNotes);
   writeFileSync(file, edited);
   const read = get(f, first.id);
@@ -321,7 +321,7 @@ function writeLegacyIssue(f, issue, description, notes) {
     description_bytes: Buffer.byteLength(description), notes_bytes: Buffer.byteLength(notes),
   };
   const file = join(f.store, "issues", `${id}.md`);
-  writeFileSync(file, `---\n${JSON.stringify(metadata)}\n---\n${description}\n<!-- projman:notes -->\n${notes}`);
+  writeFileSync(file, `---\n${JSON.stringify(metadata)}\n---\n${description}\n<!-- waystation:notes -->\n${notes}`);
   return file;
 }
 
@@ -338,12 +338,12 @@ test("unambiguous legacy issue can be read and safely upgraded on patch", { skip
   assert.equal(patched.name, "Upgraded");
   assert.equal(get(f, issue.id).description, description);
   assert.equal(get(f, issue.id).notes, notes);
-  assert.notEqual(dividerFor(f, issue, description, notes), "\n<!-- projman:notes -->\n");
+  assert.notEqual(dividerFor(f, issue, description, notes), "\n<!-- waystation:notes -->\n");
 });
 
 test("ambiguous legacy issue refuses reads and edits without changing bytes", { skip }, (t) => {
   const f = fixture(t);
-  const description = "Legacy description\n<!-- projman:notes -->\nmore description";
+  const description = "Legacy description\n<!-- waystation:notes -->\nmore description";
   const notes = "Legacy notes";
   const issue = create(f, { description, notes });
   const file = writeLegacyIssue(f, issue, description, notes);
@@ -396,14 +396,14 @@ async function interruptReservation(f) {
   const childId = `${parent.id}.1`;
   const pending = start(f, "create", {
     project: "alpha", type: "task", name: "Interrupted child", parent: parent.id,
-  }, { PROJMAN_TEST_PAUSE_AT: "issue-ledger-after-first-write" });
+  }, { WAYSTATION_TEST_PAUSE_AT: "issue-ledger-after-first-write" });
   try {
     await bounded(Promise.race([
       new Promise((resolvePromise) => {
         let seen = "";
         pending.child.stderr.on("data", (chunk) => {
           seen += chunk;
-          if (seen.includes("PROJMAN_TEST_PAUSED issue-ledger-after-first-write\n")) resolvePromise();
+          if (seen.includes("WAYSTATION_TEST_PAUSED issue-ledger-after-first-write\n")) resolvePromise();
         });
       }),
       pending.done.then((result) => { throw new Error(`fixture exited before boundary: ${result.stderr}`); }),
@@ -436,12 +436,12 @@ test("read rolls forward an issue and ledger interrupted by SIGKILL", { skip, ti
 // Test-owned reconstruction of a stage interrupted while writeNew was writing.
 // The journal is durable and contains the intended full image.
 function journalFixture(f) {
-  const path = join(f.directory, ".store.projman-journal");
+  const path = join(f.directory, ".store.waystation-journal");
   const bytes = readFileSync(path);
   const journal = JSON.parse(bytes);
   const ledger = journal.entries.find((entry) => entry.path === "issued-ids.md");
   assert.ok(ledger, "interrupted transaction must contain a ledger image");
-  const stage = join(f.store, `.projman-txn-${ledger.after}.tmp`);
+  const stage = join(f.store, `.waystation-txn-${ledger.after}.tmp`);
   return { path, bytes, ledger, stage };
 }
 

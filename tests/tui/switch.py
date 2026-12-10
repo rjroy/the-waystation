@@ -14,7 +14,7 @@ from work import store_bytes
 
 @contextmanager
 def hold_store(host):
-    lock_path = host.fixture / ".store.projman.lock"
+    lock_path = host.fixture / ".store.waystation.lock"
     with lock_path.open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         st = os.fstat(lock.fileno())
@@ -62,7 +62,7 @@ def switch(host):
         terminal.wait("alpha-tab-returned", predicate=lambda frame: active(frame, "alpha") and "alpha-100" in frame)
 
         with hold_store(host) as reader:
-            terminal.slash("projman-work")
+            terminal.slash("waystation-work")
             terminal.wait("alpha-work-pending", "Loading work…", seconds=3)
             evidence["blockedReader"] = reader()
             terminal.key("M-Down")
@@ -76,7 +76,7 @@ def switch(host):
             stream = host.fixture / "beta-after-switch.ansi"
             host.tmux("pipe-pane", "-O", "-t", terminal.name, f"cat > {quote(str(stream))}")
             wait_for(stream.exists, bool, "post-switch PTY capture started", seconds=2)
-            terminal.slash("projman-work")
+            terminal.slash("waystation-work")
             terminal.wait("beta-work-pending", predicate=lambda frame: "Loading work…" in frame and "Esc close" in frame, seconds=3)
             assert reader(), "Alpha read was no longer blocked when the Beta panel was opened"
 

@@ -36,7 +36,7 @@ def rows(frame, heading, expected):
 
 def open_list(terminal, title, final_row):
     terminal.wait("session-ready", title)
-    terminal.slash("projman-work")
+    terminal.slash("waystation-work")
     return terminal.wait("work-list", final_row)
 
 
@@ -106,9 +106,9 @@ def alpha_work(host, session_id, beta_id):
         detail = terminal.wait("read-only-details", "Notes for alpha-080.")
         for marker in ("alpha-080", "Still the description.", "Second note line."):
             assert marker in detail, detail
-        status, response = host.rpc("projman", "issue", session_id, host.fixture / "alpha-linked", id="alpha-080")
+        status, response = host.rpc("waystation", "issue", session_id, host.fixture / "alpha-linked", id="alpha-080")
         assert status == 200, response
-        assert response["output"]["description"] == "Description for alpha-080.\n<!-- projman:notes -->\nStill the description."
+        assert response["output"]["description"] == "Description for alpha-080.\n<!-- waystation:notes -->\nStill the description."
         assert response["output"]["notes"] == "  Notes for alpha-080.\n\nSecond note line.  \n"
         assert store_bytes(host) == before, "opening details changed the fixture store"
 
@@ -130,7 +130,7 @@ def other_projects(host, beta_id):
     empty_id = host.session(host.fixture / "empty", empty_title)
     with host.terminal(empty_id, width=70) as terminal:
         terminal.wait("session-ready", empty_title)
-        terminal.slash("projman-work")
+        terminal.slash("waystation-work")
         frame = terminal.wait("empty-work-list", predicate=lambda frame: bool(
             re.search(r"No issues in progress", frame, re.IGNORECASE) and
             re.search(r"No ready issues", frame, re.IGNORECASE)
@@ -143,14 +143,14 @@ def assert_rpc(host, alpha_id, beta_id):
         (alpha_id, "alpha-linked", "alpha", IN_PROGRESS, READY),
         (beta_id, "beta", "beta", [("beta-110",)], [("beta-101",)]),
     ]:
-        status, payload = host.rpc("projman", "work", session, host.fixture / directory)
+        status, payload = host.rpc("waystation", "work", session, host.fixture / directory)
         assert status == 200, (status, payload)
         work = payload["output"]
         assert work["project"] == project, work
         assert [item["id"] for item in work["inProgress"]] == [item[0] for item in progress], work
         assert [item["id"] for item in work["ready"]] == [item[0] for item in ready], work
 
-    status, payload = host.rpc("projman", "work", beta_id, host.fixture / "alpha")
+    status, payload = host.rpc("waystation", "work", beta_id, host.fixture / "alpha")
     response = payload.get("output", payload)
     assert not ({"project", "inProgress", "ready"} & response.keys()), (status, payload)
     error = response.get("error", response)

@@ -8,7 +8,7 @@ import test from "node:test";
 const source = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function fixture(t, checkoutStore, checkoutName = "checkout") {
-  const directory = mkdtempSync("/tmp/opencode/projman-allocator-");
+  const directory = mkdtempSync("/tmp/opencode/waystation-allocator-");
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const checkout = join(directory, checkoutName);
   mkdirSync(checkout);
@@ -17,7 +17,7 @@ function fixture(t, checkoutStore, checkoutName = "checkout") {
   const store = checkoutStore ? join(checkout, "data") : join(directory, "store");
   const env = {
     PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", PROJMAN_STORE: store,
+    GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", WAYSTATION_STORE: store,
   };
   const run = (program, args, input, cwd = checkout) => {
     const result = spawnSync(program, args, { cwd, env, input, encoding: "utf8" });
@@ -35,9 +35,9 @@ function fixture(t, checkoutStore, checkoutName = "checkout") {
   git("config", "user.name", "Allocator Test");
   git("config", "user.email", "allocator@example.invalid");
   ok(run("git", ["init", "-q"], undefined, project));
-  ok(cli("projman.mjs", ["init"]));
-  ok(cli("projman.mjs", ["register", "alpha", project]));
-  const create = (fields = {}, cwd = checkout) => run(process.execPath, [join(source, "bin", "projman-issue.mjs"), "create"], JSON.stringify({
+  ok(cli("waystation.mjs", ["init"]));
+  ok(cli("waystation.mjs", ["register", "alpha", project]));
+  const create = (fields = {}, cwd = checkout) => run(process.execPath, [join(source, "bin", "waystation-issue.mjs"), "create"], JSON.stringify({
     project: "alpha", type: "task", name: "Allocator fixture", ...fields,
   }), cwd);
   return { checkout, store, project, run, ok, git, cli, create };
@@ -56,7 +56,7 @@ test("a rolled-back ledger reservation blocks allocation and checkpoint", (t) =>
   const beforeChild = readFileSync(ledgerPath);
   const child = JSON.parse(f.ok(f.create({ parent: parent.id })));
   assert.equal(child.id, `${parent.id}.1`);
-  f.ok(f.cli("projman-backup.mjs", ["checkpoint"]));
+  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
   const committed = f.git("show", "HEAD:data/issued-ids.md");
   assert.ok(committed.split("\n").includes(`- ${child.id}`), "the checkpoint must commit the child reservation");
   const tip = f.git("rev-parse", "HEAD");
@@ -74,7 +74,7 @@ test("a rolled-back ledger reservation blocks allocation and checkpoint", (t) =>
 
   // The checkpoint refuses too: committed history still carries the reservation,
   // so a checkpoint cannot launder a rolled-back ledger.
-  const freshCheckpoint = f.cli("projman-backup.mjs", ["checkpoint"]);
+  const freshCheckpoint = f.cli("waystation-backup.mjs", ["checkpoint"]);
   assert.notEqual(freshCheckpoint.status, 0);
   assert.match(`${freshCheckpoint.stdout}\n${freshCheckpoint.stderr}`, /ledger|rollback|issued|missing|recover/i);
   assert.deepEqual(image(f.store), before);
@@ -97,7 +97,7 @@ test("checkpoint refuses an issue whose reservation was rolled back out of the l
   const child = JSON.parse(f.ok(f.create({ parent: parent.id })));
   writeFileSync(ledgerPath, beforeChild);
   const before = image(f.store);
-  const result = f.cli("projman-backup.mjs", ["checkpoint"]);
+  const result = f.cli("waystation-backup.mjs", ["checkpoint"]);
   assert.notEqual(result.status, 0, `checkpoint must refuse orphan issue ${child.id}`);
   assert.match(`${result.stdout}\n${result.stderr}`, /ledger|reserv|issued|invalid|recover/i);
   assert.equal(f.git("rev-list", "--all"), "", "a refused checkpoint must not create a commit");
@@ -107,9 +107,9 @@ test("checkpoint refuses an issue whose reservation was rolled back out of the l
 test("allocation and checkpoint work when the checkout directory ends in a space", (t) => {
   const f = fixture(t, true, "checkout ");
   const parent = JSON.parse(f.ok(f.create({}, f.project)));
-  f.ok(f.cli("projman-backup.mjs", ["checkpoint"]));
+  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
   const child = JSON.parse(f.ok(f.create({ parent: parent.id }, f.project)));
   assert.equal(child.id, `${parent.id}.1`);
-  f.ok(f.cli("projman-backup.mjs", ["checkpoint"]));
+  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
   assert.ok(f.git("show", "HEAD:data/issued-ids.md").split("\n").includes(`- ${child.id}`));
 });

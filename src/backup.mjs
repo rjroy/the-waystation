@@ -20,7 +20,7 @@ function git(args, options = {}) {
 
 function storePath() {
   const value = resolveStore();
-  if (!value || !isAbsolute(value)) fail("PROJMAN_STORE must be an absolute data directory");
+  if (!value || !isAbsolute(value)) fail("WAYSTATION_STORE must be an absolute data directory");
   const requested = resolve(value);
   return join(realpathSync(dirname(requested)), basename(requested));
 }
@@ -32,7 +32,7 @@ function verifyCheckout(store) {
   const cwd = realpathSync(dirname(store));
   const top = realpathSync(git(["rev-parse", "--show-toplevel"], { cwd }));
   const rel = relative(top, store);
-  if (rel !== "data" || rel.includes(sep)) fail("PROJMAN_STORE must be the checkout's data directory");
+  if (rel !== "data" || rel.includes(sep)) fail("WAYSTATION_STORE must be the checkout's data directory");
   return cwd;
 }
 
@@ -104,7 +104,7 @@ function checkpoint(store) {
     console.log("No changes to checkpoint");
     return;
   }
-  git(["commit", "-m", `projman data checkpoint ${new Date().toISOString()}`, "--", "data"], { cwd });
+  git(["commit", "-m", `waystation data checkpoint ${new Date().toISOString()}`, "--", "data"], { cwd });
   console.log(`Checkpoint ${git(["rev-parse", "HEAD"], { cwd })}`);
 }
 
@@ -115,7 +115,7 @@ function push(store, remote, branch) {
   git(["check-ref-format", `refs/heads/${branch}`], { cwd });
   const head = spawnSync("git", ["rev-parse", "--verify", "HEAD"], { cwd, encoding: "utf8", env: gitEnv });
   if (head.error) fail(`Cannot run git: ${head.error.message}`);
-  if (head.status !== 0) fail("No checkpoint exists; run projman-backup checkpoint first");
+  if (head.status !== 0) fail("No checkpoint exists; run waystation-backup checkpoint first");
   const result = spawnSync("git", ["push", remote, `HEAD:refs/heads/${branch}`], {
     cwd, encoding: "utf8", env: gitEnv, stdio: ["inherit", "inherit", "pipe"],
   });
@@ -135,5 +135,5 @@ export function run(args) {
     push(storePath(), remote, branch);
     return;
   }
-  fail("Usage: projman-backup checkpoint | push --remote <remote> --branch <branch>");
+  fail("Usage: waystation-backup checkpoint | push --remote <remote> --branch <branch>");
 }

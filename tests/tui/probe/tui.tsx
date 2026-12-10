@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import { createResource, Show } from "solid-js";
 import { contract } from "./rpc.mjs";
 
-const id = "projman-tui-contract-probe";
+const id = "waystation-tui-contract-probe";
 
 export default Plugin.define({
   id,

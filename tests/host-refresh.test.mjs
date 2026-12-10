@@ -83,7 +83,7 @@ function runSession(session, cwd, env) {
 }
 
 test("same host session refreshes current work, issue and knowledge before a revision-checked edit", { timeout: 240_000 }, async (t) => {
-  const dir = mkdtempSync("/tmp/opencode/projman-refresh-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-refresh-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ["project", "stage", "home", "config", "cache", "data", "state"]) mkdirSync(join(dir, name));
   const project = join(dir, "project");
@@ -91,7 +91,7 @@ test("same host session refreshes current work, issue and knowledge before a rev
   const env = {
     HOME: join(dir, "home"), XDG_CONFIG_HOME: join(dir, "config"), XDG_CACHE_HOME: join(dir, "cache"),
     XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PROJMAN_STORE: join(dir, "store"),
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, WAYSTATION_STORE: join(dir, "store"),
     npm_config_userconfig: join(dir, "empty-npmrc"), npm_config_globalconfig: join(dir, "empty-global-npmrc"),
     npm_config_cache: join(dir, "npm-cache"), npm_config_ignore_scripts: "true",
     HOST_TEST_TOOLS: join(dir, "tools.json"), HOST_TEST_CONTEXT: join(dir, "contexts.jsonl"),
@@ -106,7 +106,7 @@ test("same host session refreshes current work, issue and knowledge before a rev
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
   command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
   command("git", ["init", "-q", project], project, env);
-  const admin = join(project, "node_modules", manifest.name, "bin", "projman.mjs");
+  const admin = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
 
@@ -115,11 +115,11 @@ test("same host session refreshes current work, issue and knowledge before a rev
   const fixture = join(project, "fixture");
   mkdirSync(fixture);
   stagePackage(fixture);
-  stageFile(join(root, "bin", "projman-issue.mjs"), join(fixture, "bin", "projman-issue.mjs"));
-  stageFile(join(root, "bin", "projman-knowledge.mjs"), join(fixture, "bin", "projman-knowledge.mjs"));
-  const issueCli = join(fixture, "bin", "projman-issue.mjs");
+  stageFile(join(root, "bin", "waystation-issue.mjs"), join(fixture, "bin", "waystation-issue.mjs"));
+  stageFile(join(root, "bin", "waystation-knowledge.mjs"), join(fixture, "bin", "waystation-knowledge.mjs"));
+  const issueCli = join(fixture, "bin", "waystation-issue.mjs");
   const issue = (operation, input) => JSON.parse(command(process.execPath, [issueCli, operation], project, env, JSON.stringify(input)));
-  const knowledgeCli = join(fixture, "bin", "projman-knowledge.mjs");
+  const knowledgeCli = join(fixture, "bin", "waystation-knowledge.mjs");
   const knowledge = (operation, input) => JSON.parse(command(process.execPath, [knowledgeCli, operation], project, env, JSON.stringify(input)));
   const created = issue("create", { project: "alpha", type: "task", name: "Tracked fixture", notes: "Original notes" });
   const ready = issue("create", { project: "alpha", type: "task", name: "Other ready work", blocked_by: [created.id] });
@@ -127,11 +127,11 @@ test("same host session refreshes current work, issue and knowledge before a rev
   const knowledgePath = "resume-guide.md";
   const initialKnowledge = "# Resume guide\n\nFixture knowledge: review the current handoff.\n";
   const updatedKnowledge = "# Resume guide\n\nFixture knowledge: use the revised handoff.\n";
-  mkdirSync(join(env.PROJMAN_STORE, "knowledge", "alpha"), { recursive: true });
-  writeFileSync(join(env.PROJMAN_STORE, "knowledge", "alpha", knowledgePath), initialKnowledge);
+  mkdirSync(join(env.WAYSTATION_STORE, "knowledge", "alpha"), { recursive: true });
+  writeFileSync(join(env.WAYSTATION_STORE, "knowledge", "alpha", knowledgePath), initialKnowledge);
   const outside = join(dir, "outside.md");
   writeFileSync(outside, "Fixture secret outside knowledge scope");
-  symlinkSync(outside, join(env.PROJMAN_STORE, "knowledge", "alpha", "link.md"));
+  symlinkSync(outside, join(env.WAYSTATION_STORE, "knowledge", "alpha", "link.md"));
 
   mkdirSync(join(project, "observer"));
   copyFileSync(join(root, "tests", "host", "observer.js"), join(project, "observer", "index.js"));
@@ -185,18 +185,18 @@ test("same host session refreshes current work, issue and knowledge before a rev
     return typeof message.content === "string" ? message.content : JSON.stringify(message.content);
   }
 
-  const before = await act(a, call("projman_issue_get", { id: created.id }));
+  const before = await act(a, call("waystation_issue_get", { id: created.id }));
   assert.ok(before.includes(created.id) && before.includes(claimed.revision), "session A must read the issue and its original revision through the host");
   assert.ok(before.includes(a.id), "initial host read must include the actual current claim");
   const firstKnowledge = knowledge("get", { session: b.id, scope: "alpha", path: knowledgePath });
   assert.equal(firstKnowledge.content, initialKnowledge);
-  const initialRefresh = await act(a, call("projman_refresh", { issueIds: [created.id], knowledgePaths: [knowledgePath] }));
+  const initialRefresh = await act(a, call("waystation_refresh", { issueIds: [created.id], knowledgePaths: [knowledgePath] }));
   assert.ok(!initialRefresh.includes(ready.id), "blocked dependent must not initially appear in the work list");
   assert.ok(initialRefresh.includes("Fixture knowledge: review the current handoff."), "initial refresh must show the original knowledge");
   assert.ok(initialRefresh.includes(firstKnowledge.revision), "initial refresh must expose the original knowledge revision");
   const originalContext = api("session.context", "--param", `sessionID=${a.id}`).data;
   assert.ok(Array.isArray(originalContext) && originalContext.length, "session A must have persisted context before resuming");
-  const afterB = await act(b, call("projman_issue_patch", {
+  const afterB = await act(b, call("waystation_issue_patch", {
     id: created.id, revision: claimed.revision, changes: { status: "closed", notes: "Updated by session B" },
   }));
   assert.match(afterB, /Updated by session B/);
@@ -214,7 +214,7 @@ test("same host session refreshes current work, issue and knowledge before a rev
   assert.equal(changedKnowledge.content, updatedKnowledge);
   assert.notEqual(changedKnowledge.revision, firstKnowledge.revision);
 
-  const refreshed = await act(a, call("projman_refresh", { issueIds: [created.id], knowledgePaths: [knowledgePath] }));
+  const refreshed = await act(a, call("waystation_refresh", { issueIds: [created.id], knowledgePaths: [knowledgePath] }));
   assert.ok(refreshed.includes(ready.id) && refreshed.includes("Other ready work"), "refresh must include current ready work");
   assert.ok(refreshed.includes(created.id) && refreshed.includes(current.revision), "refresh must include the tracked issue and its current revision");
   assert.match(refreshed, /Updated by session B/);
@@ -227,17 +227,17 @@ test("same host session refreshes current work, issue and knowledge before a rev
   assert.ok(Array.isArray(resumedContext) && resumedContext.length > originalContext.length, "refresh must remain in the existing chat");
   assert.deepEqual(resumedContext.slice(0, originalContext.length), originalContext, "refresh must not rewrite prior transcript messages");
   for (const path of [outside, "../outside.md", "link.md"]) {
-    const rejected = await act(a, call("projman_refresh", { issueIds: [created.id], knowledgePaths: [path] }));
+    const rejected = await act(a, call("waystation_refresh", { issueIds: [created.id], knowledgePaths: [path] }));
     assert.match(rejected, /invalid|refus|outside|denied|path|symlink|scope/i, `unsafe knowledge path must be refused: ${path}`);
     assert.doesNotMatch(rejected, /Fixture secret outside knowledge scope/);
   }
 
-  const stale = await act(a, call("projman_issue_patch", {
+  const stale = await act(a, call("waystation_issue_patch", {
     id: created.id, revision: claimed.revision, changes: { notes: "Stale overwrite" },
   }));
   assert.match(stale, /conflict|stale|revision/i, "stale write must be refused with a revision conflict");
   assert.deepEqual(issue("get", { id: created.id }), current, "stale attempt must not change the issue");
-  const fresh = await act(a, call("projman_issue_patch", {
+  const fresh = await act(a, call("waystation_issue_patch", {
     id: created.id, revision: current.revision, changes: { notes: "Fresh edit by session A" },
   }));
   assert.match(fresh, /Fresh edit by session A/);

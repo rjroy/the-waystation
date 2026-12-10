@@ -7,13 +7,13 @@ import { withStoreLock } from "../src/store-init.mjs";
 import { storePath } from "../src/work-query.mjs";
 
 function pauseAfterFirstWrite(index) {
-  if (index !== 0 || process.env.PROJMAN_TEST_PAUSE_AT !== "knowledge-accept-after-first-write") return;
-  process.stderr.write("PROJMAN_TEST_PAUSED knowledge-accept-after-first-write\n");
+  if (index !== 0 || process.env.WAYSTATION_TEST_PAUSE_AT !== "knowledge-accept-after-first-write") return;
+  process.stderr.write("WAYSTATION_TEST_PAUSED knowledge-accept-after-first-write\n");
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
 
 try {
-  if (process.argv.length !== 3) throw new Error("Invalid usage: projman-knowledge <operation>");
+  if (process.argv.length !== 3) throw new Error("Invalid usage: waystation-knowledge <operation>");
   const operation = process.argv[2];
   const request = JSON.parse(readFileSync(0, "utf8"));
   if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Invalid request");
@@ -21,13 +21,13 @@ try {
   let result;
   if (operation === "assign") {
     if (Object.keys(input).some((key) => !["proposal", "role"].includes(key))) throw new Error("Invalid assignment request");
-    const store = storePath(process.env.PROJMAN_STORE);
+    const store = storePath(process.env.WAYSTATION_STORE);
     result = withStoreLock(store, () => assignKnowledgeWorkerLocked(store, input, session));
   } else {
     result = runKnowledgeOperation(operation, input, { sessionID: session, afterAcceptanceWrite: pauseAfterFirstWrite });
   }
   console.log(JSON.stringify(result));
 } catch (error) {
-  console.error(`projman-knowledge: ${error.message}`);
+  console.error(`waystation-knowledge: ${error.message}`);
   process.exitCode = 1;
 }

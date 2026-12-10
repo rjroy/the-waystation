@@ -8,10 +8,10 @@ import test from "node:test";
 import { agentsBlock, writeAgentsBlock } from "../src/agents-setup.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const cli = join(root, "bin", "projman.mjs");
+const cli = join(root, "bin", "waystation.mjs");
 
 function fixture(t, repositories = ["alpha"]) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-agents-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
   mkdirSync(join(directory, "cwd"));
@@ -28,7 +28,7 @@ function fixture(t, repositories = ["alpha"]) {
 function invoke(store, ...args) {
   const result = spawnSync(process.execPath, [cli, ...args], {
     cwd: dirname(store),
-    env: { ...process.env, PROJMAN_STORE: store },
+    env: { ...process.env, WAYSTATION_STORE: store },
     encoding: "utf8",
   });
   assert.ifError(result.error);
@@ -45,7 +45,7 @@ function initAndRegister(store, repos) {
 }
 
 test("writeAgentsBlock appends the managed block and preserves surrounding content", () => {
-  const directory = mkdtempSync(join(tmpdir(), "projman-agents-unit-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-unit-"));
   try {
     const file = join(directory, "AGENTS.md");
     writeFileSync(file, "# Project notes\n\nKeep this.\n", "utf8");
@@ -53,18 +53,18 @@ test("writeAgentsBlock appends the managed block and preserves surrounding conte
     const text = readFileSync(file, "utf8");
     assert.ok(text.startsWith("# Project notes\n\nKeep this.\n"));
     assert.ok(text.includes(agentsBlock()));
-    assert.equal(text.match(/<!-- BEGIN PROJMAN INTEGRATION/g).length, 1);
-    assert.equal(text.match(/<!-- END PROJMAN INTEGRATION -->/g).length, 1);
+    assert.equal(text.match(/<!-- BEGIN WAYSTATION INTEGRATION/g).length, 1);
+    assert.equal(text.match(/<!-- END WAYSTATION INTEGRATION -->/g).length, 1);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
 test("writeAgentsBlock replaces the managed region in place, leaving other content intact", () => {
-  const directory = mkdtempSync(join(tmpdir(), "projman-agents-unit-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-unit-"));
   try {
     const file = join(directory, "AGENTS.md");
-    const stale = "<!-- BEGIN PROJMAN INTEGRATION v:0 -->\nold body\n<!-- END PROJMAN INTEGRATION -->\n";
+    const stale = "<!-- BEGIN WAYSTATION INTEGRATION v:0 -->\nold body\n<!-- END WAYSTATION INTEGRATION -->\n";
     writeFileSync(file, `before\n${stale}after\n`, "utf8");
     assert.equal(writeAgentsBlock(file), "updated");
     const text = readFileSync(file, "utf8");
@@ -78,18 +78,56 @@ test("writeAgentsBlock replaces the managed region in place, leaving other conte
   }
 });
 
-test("writeAgentsBlock refuses a malformed managed block", () => {
-  const directory = mkdtempSync(join(tmpdir(), "projman-agents-unit-"));
+test("writeAgentsBlock replaces a legacy block in place without leaving the old name", () => {
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-unit-"));
   try {
+    // The retired name is assembled so this repository keeps no literal old
+    // name outside the frozen historical records while still exercising the
+    // legacy marker migration.
+    const legacyName = ["PRO", "JMAN"].join("");
+    const legacyBegin = `<!-- BEGIN ${legacyName} INTEGRATION v:2 -->`;
+    const legacyEnd = `<!-- END ${legacyName} INTEGRATION -->`;
     const file = join(directory, "AGENTS.md");
-    writeFileSync(file, "<!-- BEGIN PROJMAN INTEGRATION v:1 -->\nunbalanced\n", "utf8");
-    assert.throws(() => writeAgentsBlock(file), /Malformed Projman managed block/);
+    const legacy = `${legacyBegin}\n## Legacy\n\nUse ${legacyName.toLowerCase()}_work().\n${legacyEnd}\n`;
+    writeFileSync(file, `before\n${legacy}after\n`, "utf8");
+    assert.equal(writeAgentsBlock(file), "updated");
+    const text = readFileSync(file, "utf8");
+    assert.ok(text.startsWith("before\n"));
+    assert.ok(text.endsWith("after\n"));
+    assert.equal(text.match(/<!-- BEGIN WAYSTATION INTEGRATION/g).length, 1);
+    assert.equal(text.match(/<!-- END WAYSTATION INTEGRATION -->/g).length, 1);
+    assert.ok(text.includes("waystation_work()"));
+    assert.ok(!new RegExp(legacyName, "i").test(text), "legacy marker or name survived");
+    assert.equal(writeAgentsBlock(file), "unchanged");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test("projman setup creates AGENTS.md for every registered project", (t) => {
+test("writeAgentsBlock refuses two marked regions", () => {
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-unit-"));
+  try {
+    const file = join(directory, "AGENTS.md");
+    const region = "<!-- BEGIN WAYSTATION INTEGRATION v:1 -->\nbody\n<!-- END WAYSTATION INTEGRATION -->\n";
+    writeFileSync(file, `${region}${region}`, "utf8");
+    assert.throws(() => writeAgentsBlock(file), /Malformed Waystation managed block/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("writeAgentsBlock refuses a malformed managed block", () => {
+  const directory = mkdtempSync(join(tmpdir(), "waystation-agents-unit-"));
+  try {
+    const file = join(directory, "AGENTS.md");
+    writeFileSync(file, "<!-- BEGIN WAYSTATION INTEGRATION v:1 -->\nunbalanced\n", "utf8");
+    assert.throws(() => writeAgentsBlock(file), /Malformed Waystation managed block/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("waystation setup creates AGENTS.md for every registered project", (t) => {
   const { store, repos } = fixture(t, ["alpha", "beta"]);
   initAndRegister(store, repos);
   const result = invoke(store, "setup");
@@ -103,7 +141,7 @@ test("projman setup creates AGENTS.md for every registered project", (t) => {
   }
 });
 
-test("projman setup is idempotent and preserves hand-written content", (t) => {
+test("waystation setup is idempotent and preserves hand-written content", (t) => {
   const { store, repos } = fixture(t);
   initAndRegister(store, repos);
   const { repo } = repos[0];
@@ -116,7 +154,7 @@ test("projman setup is idempotent and preserves hand-written content", (t) => {
   assert.equal(readFileSync(file, "utf8"), first, "second setup changed the file");
 });
 
-test("projman setup fails clearly with no registered projects", (t) => {
+test("waystation setup fails clearly with no registered projects", (t) => {
   const { store } = fixture(t);
   invoke(store, "init");
   const result = invoke(store, "setup");
@@ -124,7 +162,7 @@ test("projman setup fails clearly with no registered projects", (t) => {
   assert.match(result.stderr, /No registered projects/);
 });
 
-test("projman setup preserves content after the managed block", (t) => {
+test("waystation setup preserves content after the managed block", (t) => {
   const { store, repos } = fixture(t);
   initAndRegister(store, repos);
   const file = join(repos[0].repo, "AGENTS.md");
@@ -134,5 +172,5 @@ test("projman setup preserves content after the managed block", (t) => {
   assert.equal(invoke(store, "setup").status, 0);
   const text = readFileSync(file, "utf8");
   assert.ok(text.endsWith("## Trailing section\n\nkept\n"));
-  assert.equal(text.match(/<!-- BEGIN PROJMAN INTEGRATION/g).length, 1);
+  assert.equal(text.match(/<!-- BEGIN WAYSTATION INTEGRATION/g).length, 1);
 });

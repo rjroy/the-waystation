@@ -8,15 +8,15 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const cli = join(root, "bin/projman-issue.mjs");
-const admin = join(root, "bin/projman.mjs");
+const cli = join(root, "bin/waystation-issue.mjs");
+const admin = join(root, "bin/waystation.mjs");
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-completion-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-completion-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
-  const env = { ...process.env, PROJMAN_STORE: store };
-  delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.PROJMAN_TEST_PAUSE_AT;
+  const env = { ...process.env, WAYSTATION_STORE: store };
+  delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.WAYSTATION_TEST_PAUSE_AT;
   const setup = (command, args) => {
     const result = spawnSync(command, args, { cwd: directory, env, encoding: "utf8" });
     assert.ifError(result.error);
@@ -149,7 +149,7 @@ test("interrupted subtree transfer is recovered before a reader sees any member"
   const { rootIssue, child, grandchild } = tree(f);
   const token = preview(f, rootIssue.id).token;
   const childProcess = spawn(process.execPath, [cli, "transfer-confirm"], {
-    cwd: f.directory, env: { ...f.env, PROJMAN_TEST_PAUSE_AT: "transfer-after-first-write" }, stdio: ["pipe", "pipe", "pipe"],
+    cwd: f.directory, env: { ...f.env, WAYSTATION_TEST_PAUSE_AT: "transfer-after-first-write" }, stdio: ["pipe", "pipe", "pipe"],
   });
   t.after(() => childProcess.kill("SIGKILL"));
   let stderr = "";
@@ -159,7 +159,7 @@ test("interrupted subtree transfer is recovered before a reader sees any member"
   });
   const paused = new Promise((resolvePause) => childProcess.stderr.on("data", (data) => {
     stderr += data;
-    if (stderr.includes("PROJMAN_TEST_PAUSED transfer-after-first-write\n")) resolvePause();
+    if (stderr.includes("WAYSTATION_TEST_PAUSED transfer-after-first-write\n")) resolvePause();
   }));
   childProcess.stdin.end(JSON.stringify({ id: rootIssue.id, destination: "beta", token }));
   const controller = new AbortController();
@@ -183,7 +183,7 @@ test("full root namespace fails with exhaustion instead of retrying forever", { 
   const first = join(issues, "alpha-000.md");
   const metadata = { project: "alpha", type: "task", name: "Reserved", parent: null, blocked_by: [], priority: null,
     status: "closed", claim: null, claim_generation: 0, description_bytes: 0, notes_bytes: 0 };
-  writeFileSync(first, `---\n${JSON.stringify(metadata)}\n---\n\n<!-- projman:notes -->\n`);
+  writeFileSync(first, `---\n${JSON.stringify(metadata)}\n---\n\n<!-- waystation:notes -->\n`);
   const ids = Array.from({ length: 36 ** 3 }, (_, i) => `alpha-${i.toString(36).padStart(3, "0")}`);
   for (const id of ids.slice(1)) linkSync(first, join(issues, `${id}.md`));
   const ledger = `# Issued IDs\n${ids.map((id) => `- ${id}\n`).join("")}`;

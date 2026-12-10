@@ -87,14 +87,14 @@ function gitFixtures(fixture, env) {
 }
 
 function seedStore(fixture, installed, env, dependencies) {
-  const cli = join(installed, "bin", "projman.mjs");
-  const projman = (...args) => sandbox(fixture, env, [
+  const cli = join(installed, "bin", "waystation.mjs");
+  const waystation = (...args) => sandbox(fixture, env, [
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--", "/usr/bin/node", cli, ...args,
   ]);
-  projman("init");
+  waystation("init");
   for (const project of ["alpha", "beta", "empty"]) {
-    projman("register", project, join(fixture, project));
+    waystation("register", project, join(fixture, project));
   }
   sandbox(fixture, env, [
     "--ro-bind", dependencies, join(fixture, "node_modules"),
@@ -104,7 +104,7 @@ function seedStore(fixture, installed, env, dependencies) {
 }
 
 export function runFixture(t, mode, { target = "installed", source = "pack", tag } = {}) {
-  const fixture = mkdtempSync("/tmp/opencode/projman-tui-");
+  const fixture = mkdtempSync("/tmp/opencode/waystation-tui-");
   if (process.env.OPENCODE_TUI_KEEP_FIXTURE === "1") t.diagnostic(`TUI fixture and screen captures: ${fixture}`);
   else t.after(() => rmSync(fixture, { recursive: true, force: true }));
   const binary = realpathSync(resolveHostBin());
@@ -122,7 +122,7 @@ export function runFixture(t, mode, { target = "installed", source = "pack", tag
     OPENCODE_CONFIG: join(fixture, "config", "opencode.json"), OPENCODE_DB: join(fixture, "data", "opencode.db"),
     OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_PASSWORD: "disposable-tui-fixture",
-    PROJMAN_STORE: join(fixture, "store"),
+    WAYSTATION_STORE: join(fixture, "store"),
   };
   gitFixtures(fixture, env);
   const installed = mode === "probe" || source === "pack"

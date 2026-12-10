@@ -8,20 +8,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const admin = join(root, "bin", "projman.mjs");
+const admin = join(root, "bin", "waystation.mjs");
 // This CLI is an operator-controlled service fixture, not a host authentication test.
 // Its session field simulates the actual calling session; assign simulates the dispatcher.
-const cli = join(root, "bin", "projman-knowledge.mjs");
+const cli = join(root, "bin", "waystation-knowledge.mjs");
 const cliExists = existsSync(cli);
 const skip = !cliExists && "knowledge fixture CLI not implemented";
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-knowledge-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-knowledge-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
   const repo = join(directory, "repo");
   mkdirSync(repo);
-  const env = { ...process.env, PROJMAN_STORE: store };
+  const env = { ...process.env, WAYSTATION_STORE: store };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   function setup(command, args) {
@@ -233,7 +233,7 @@ test("a killed multi-file acceptance recovers both reviewed files and proposal d
   const review = assign(f, imported.id, "reviewer", reviewer);
   const child = spawn(process.execPath, [cli, "accept"], {
     cwd: f.directory,
-    env: { ...f.env, PROJMAN_TEST_PAUSE_AT: "knowledge-accept-after-first-write" },
+    env: { ...f.env, WAYSTATION_TEST_PAUSE_AT: "knowledge-accept-after-first-write" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let stderr = "";
@@ -244,7 +244,7 @@ test("a killed multi-file acceptance recovers both reviewed files and proposal d
   child.stdout.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
     stderr += chunk;
-    if (stderr.includes("PROJMAN_TEST_PAUSED knowledge-accept-after-first-write\n")) markerResolve();
+    if (stderr.includes("WAYSTATION_TEST_PAUSED knowledge-accept-after-first-write\n")) markerResolve();
   });
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   const done = new Promise((resolvePromise, reject) => {

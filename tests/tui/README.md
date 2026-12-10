@@ -15,7 +15,7 @@ OPENCODE_HOST_BIN=/absolute/path/to/opencode \
 
 To isolate host compatibility from the product regression, add
 `--test-name-pattern='TUI/RPC contract'` before the test path. Use
-`--test-name-pattern='Projman shows'` for the product test alone.
+`--test-name-pattern='Waystation shows'` for the product test alone.
 
 The harness packs only public fixture or manifest-listed source files, extracts
 the package into a disposable `node_modules`, and loads it through `plugins` in
@@ -46,7 +46,7 @@ OPENCODE_HOST_BIN=/absolute/path/to/opencode OPENCODE_TUI_KEEP_FIXTURE=1 \
   node --test tests/tui-switch.test.mjs
 ```
 
-This test preopens Alpha and Beta tabs, holds the fixture's real Projman
+This test preopens Alpha and Beta tabs, holds the fixture's real Waystation
 store lock, and checks `/proc/locks` for a pending read on that inode. It
 switches to Beta before releasing the lock, then checks that only Beta
 issues appear in the final panel and the intervening PTY output. It keeps

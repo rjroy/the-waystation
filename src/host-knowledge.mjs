@@ -6,7 +6,7 @@ import { withStoreLock } from "./store-init.mjs";
 import { readSnapshot, storePath } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
 
-const log = debuglog("projman");
+const log = debuglog("waystation");
 const text = { type: "string" };
 const address = { scope: text, path: text };
 const grantFields = { proposal: text, generation: { type: "integer", minimum: 1 }, revision: text };
@@ -75,7 +75,7 @@ async function dispatch(ctx, caller, proposalID, role) {
   });
   log("creating %s worker for proposal %s", role, proposalID);
   const worker = await ctx.session.create({
-    title: `Projman ${role}: ${proposalID}`,
+    title: `Waystation ${role}: ${proposalID}`,
     location: { directory: location },
     ...(caller.model ? { model: caller.model } : {}),
   });
@@ -113,9 +113,9 @@ async function dispatch(ctx, caller, proposalID, role) {
     throw new Error(`${error.message} ${disposition}`);
   }
   const instruction = role === "curator"
-    ? "Read the proposal with projman_knowledge_proposal_get, then stage a candidate with projman_knowledge_proposal_edit. Do not publish directly."
-    : "Read the proposal with projman_knowledge_proposal_get. Independently review its exact candidate and use projman_knowledge_accept or projman_knowledge_reject. Do not edit the candidate.";
-  const prompt = `Projman ${role} assignment: proposal ${proposalID}, generation ${grant.generation}, revision ${grant.revision}. ${instruction} Compare the exact candidate against the original source material and its meaning. Preserve conflicting claims; do not invent a resolution. Surface contradictions or disagreements to the operator for a decision.`;
+    ? "Read the proposal with waystation_knowledge_proposal_get, then stage a candidate with waystation_knowledge_proposal_edit. Do not publish directly."
+    : "Read the proposal with waystation_knowledge_proposal_get. Independently review its exact candidate and use waystation_knowledge_accept or waystation_knowledge_reject. Do not edit the candidate.";
+  const prompt = `Waystation ${role} assignment: proposal ${proposalID}, generation ${grant.generation}, revision ${grant.revision}. ${instruction} Compare the exact candidate against the original source material and its meaning. Preserve conflicting claims; do not invent a resolution. Surface contradictions or disagreements to the operator for a decision.`;
   log("prompting %s worker %s for proposal %s generation %d", role, worker.id, proposalID, grant.generation);
   try {
     locked(location, (store, project) => {
@@ -150,7 +150,7 @@ export function registerKnowledgeTools(ctx, editor) {
   ];
   for (const [name, description, input] of tools) {
     editor.add({
-      name: `projman_knowledge_${name}`, description, input,
+      name: `waystation_knowledge_${name}`, description, input,
       async execute(args, context) {
         try {
           const caller = await ctx.session.get({ sessionID: context.sessionID });
@@ -165,10 +165,10 @@ export function registerKnowledgeTools(ctx, editor) {
             return { content: JSON.stringify({ ...result, assignment }) };
           } catch (error) {
             log("curator dispatch failed for pending proposal %s: %s", result.id, error.message);
-            return { content: JSON.stringify({ ...result, dispatchError: error.message, guidance: "Proposal remains pending; use projman_knowledge_redispatch to retry." }) };
+            return { content: JSON.stringify({ ...result, dispatchError: error.message, guidance: "Proposal remains pending; use waystation_knowledge_redispatch to retry." }) };
           }
         } catch (error) {
-          return { content: `Projman knowledge ${name} failed: ${error.message}` };
+          return { content: `Waystation knowledge ${name} failed: ${error.message}` };
         }
       },
     });

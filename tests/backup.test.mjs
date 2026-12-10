@@ -24,7 +24,7 @@ function ok(result) {
 }
 
 function fixture(t, { initialCommit = true } = {}) {
-  const dir = mkdtempSync("/tmp/opencode/projman-backup-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-backup-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const checkout = join(dir, "checkout");
   const remote = join(dir, "remote.git");
@@ -43,7 +43,7 @@ function fixture(t, { initialCommit = true } = {}) {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
-    PROJMAN_STORE: store,
+    WAYSTATION_STORE: store,
   };
   const git = (...args) => ok(run("git", args, checkout, env));
   const cli = (command, ...args) => run(process.execPath, [join(checkout, "bin", command), ...args], checkout, env);
@@ -58,7 +58,7 @@ function fixture(t, { initialCommit = true } = {}) {
   }
   ok(run("git", ["init", "--bare", "-q", remote], dir, env));
   git("remote", "add", "origin", remote);
-  ok(cli("projman.mjs", "init"));
+  ok(cli("waystation.mjs", "init"));
   return { checkout, remote, store, env, git, cli };
 }
 
@@ -76,8 +76,8 @@ function showFile(f, spec) {
 }
 
 function createIssue(f) {
-  ok(f.cli("projman.mjs", "register", "alpha", f.checkout));
-  const result = spawnSync(process.execPath, [join(source, "bin", "projman-issue.mjs"), "create"], {
+  ok(f.cli("waystation.mjs", "register", "alpha", f.checkout));
+  const result = spawnSync(process.execPath, [join(source, "bin", "waystation-issue.mjs"), "create"], {
     cwd: f.checkout, env: f.env, encoding: "utf8",
     input: JSON.stringify({ project: "alpha", type: "task", name: "Backup fixture issue" }),
   });
@@ -96,12 +96,12 @@ test("checkpoint commits the live data snapshot on the current branch and preser
   writeFileSync(join(f.checkout, "tracked.txt"), "unstaged unrelated\n");
   writeFileSync(join(f.checkout, "untracked.txt"), "untracked unrelated\n");
   const initial = f.git("rev-parse", "HEAD");
-  const out = ok(f.cli("projman-backup.mjs", "checkpoint"));
+  const out = ok(f.cli("waystation-backup.mjs", "checkpoint"));
   assert.match(out, /^Checkpoint [0-9a-f]{7,40}$/);
   const first = f.git("rev-parse", "HEAD");
   assert.notEqual(first, initial);
   assert.equal(f.git("rev-parse", `${first}^`), initial, "the first checkpoint must build on the checkout branch");
-  assert.match(f.git("log", "-1", "--format=%s", first), /^projman data checkpoint \d{4}-/);
+  assert.match(f.git("log", "-1", "--format=%s", first), /^waystation data checkpoint \d{4}-/);
   const paths = ["data/epoch", "data/issued-ids.md", "data/workers.md", "data/projects/alpha.md",
     `data/issues/${issue.id}.md`, "data/proposals/one.md", "data/proposals/delete.md"].sort();
   for (const path of paths) {
@@ -119,7 +119,7 @@ test("checkpoint commits the live data snapshot on the current branch and preser
   rmSync(join(f.store, "proposals", "delete.md"));
   writeFileSync(join(f.store, "proposals", "one.md"), "second version\n");
   writeFileSync(join(f.store, "proposals", "two.md"), "new file\n");
-  ok(f.cli("projman-backup.mjs", "checkpoint"));
+  ok(f.cli("waystation-backup.mjs", "checkpoint"));
   const second = f.git("rev-parse", "HEAD");
   assert.notEqual(second, first);
   assert.equal(f.git("rev-parse", `${second}^`), first, "checkpoints must chain on the branch");
@@ -131,7 +131,7 @@ test("checkpoint commits the live data snapshot on the current branch and preser
   assert.equal(readFileSync(join(f.checkout, "tracked.txt"), "utf8"), "unstaged unrelated\n");
 
   // An unchanged data directory is a clean no-op.
-  assert.match(ok(f.cli("projman-backup.mjs", "checkpoint")), /^No changes to checkpoint$/);
+  assert.match(ok(f.cli("waystation-backup.mjs", "checkpoint")), /^No changes to checkpoint$/);
   assert.equal(f.git("rev-parse", "HEAD"), second, "a no-op checkpoint must not create a commit");
 });
 
@@ -140,7 +140,7 @@ test("checkpoint tracks all data content, including files outside the managed la
   createIssue(f);
   mkdirSync(join(f.store, "scratch"), { recursive: true });
   writeFileSync(join(f.store, "scratch", "notes.md"), "operator content\n");
-  ok(f.cli("projman-backup.mjs", "checkpoint"));
+  ok(f.cli("waystation-backup.mjs", "checkpoint"));
   const head = f.git("rev-parse", "HEAD");
   assert.ok(tree(f, head).includes("data/scratch/notes.md"), "git-native checkpoints track everything under data/");
   assert.equal(showFile(f, `${head}:data/scratch/notes.md`), "operator content\n");
@@ -151,20 +151,20 @@ test("explicit push publishes HEAD to the named branch and reports rejection wit
   const record = join(f.store, "knowledge", "global", "backup-test.md");
   mkdirSync(dirname(record), { recursive: true });
   writeFileSync(record, "# Backup test\n\nFirst version.\n");
-  ok(f.cli("projman-backup.mjs", "checkpoint"));
+  ok(f.cli("waystation-backup.mjs", "checkpoint"));
   const first = f.git("rev-parse", "HEAD");
-  assert.notEqual(f.cli("projman-backup.mjs", "push").status, 0, "push must require an explicit destination");
-  assert.notEqual(f.cli("projman-backup.mjs", "push", "--remote", "../evil", "--branch", "x").status, 0,
+  assert.notEqual(f.cli("waystation-backup.mjs", "push").status, 0, "push must require an explicit destination");
+  assert.notEqual(f.cli("waystation-backup.mjs", "push", "--remote", "../evil", "--branch", "x").status, 0,
     "push must reject an unsafe remote selector");
   assert.equal(remoteRefs(f.remote, f.checkout, f.env), "");
-  ok(f.cli("projman-backup.mjs", "push", "--remote", "origin", "--branch", "backup-test"));
+  ok(f.cli("waystation-backup.mjs", "push", "--remote", "origin", "--branch", "backup-test"));
   assert.equal(remoteRefs(f.remote, f.checkout, f.env), `refs/heads/backup-test ${first}`);
 
   writeFileSync(record, "# Backup test\n\nSecond version.\n");
   writeFileSync(join(f.checkout, "tracked.txt"), "staged content\n");
   f.git("add", "tracked.txt");
   writeFileSync(join(f.checkout, "tracked.txt"), "unstaged content\n");
-  ok(f.cli("projman-backup.mjs", "checkpoint"));
+  ok(f.cli("waystation-backup.mjs", "checkpoint"));
   const second = f.git("rev-parse", "HEAD");
   assert.notEqual(second, first);
   const head = f.git("rev-parse", "HEAD");
@@ -173,7 +173,7 @@ test("explicit push publishes HEAD to the named branch and reports rejection wit
   const hook = join(f.remote, "hooks", "pre-receive");
   writeFileSync(hook, "#!/bin/sh\necho rejected-by-test >&2\nexit 1\n");
   chmodSync(hook, 0o755);
-  const rejected = f.cli("projman-backup.mjs", "push", "--remote", "origin", "--branch", "backup-test");
+  const rejected = f.cli("waystation-backup.mjs", "push", "--remote", "origin", "--branch", "backup-test");
   assert.notEqual(rejected.status, 0, "remote rejection must be reported as failure");
   assert.match(`${rejected.stdout}\n${rejected.stderr}`, /reject|push|fail/i);
   assert.equal(remoteRefs(f.remote, f.checkout, f.env), `refs/heads/backup-test ${first}`,
@@ -187,7 +187,7 @@ test("explicit push publishes HEAD to the named branch and reports rejection wit
 
 test("push refuses an unborn checkout with an actionable error", (t) => {
   const f = fixture(t, { initialCommit: false });
-  const result = f.cli("projman-backup.mjs", "push", "--remote", "origin", "--branch", "master");
+  const result = f.cli("waystation-backup.mjs", "push", "--remote", "origin", "--branch", "master");
   assert.notEqual(result.status, 0);
   assert.match(`${result.stdout}\n${result.stderr}`, /checkpoint/i);
   assert.equal(remoteRefs(f.remote, f.checkout, f.env), "");
@@ -198,7 +198,7 @@ test("an ignored data directory fails the checkpoint loudly instead of silently 
   createIssue(f);
   writeFileSync(join(f.checkout, ".git", "info", "exclude"), "/data/\n");
   const before = f.git("rev-parse", "HEAD");
-  const result = f.cli("projman-backup.mjs", "checkpoint");
+  const result = f.cli("waystation-backup.mjs", "checkpoint");
   assert.notEqual(result.status, 0, "checkpoint must fail when data/ is ignored");
   assert.match(`${result.stdout}\n${result.stderr}`, /ignor/i);
   assert.equal(f.git("rev-parse", "HEAD"), before, "a failed checkpoint must not create a commit");
@@ -206,12 +206,12 @@ test("an ignored data directory fails the checkpoint loudly instead of silently 
 
 test("checkpoint refuses a corrupt worker roster even when its header is valid", (t) => {
   const f = fixture(t);
-  ok(f.cli("projman-backup.mjs", "checkpoint"));
+  ok(f.cli("waystation-backup.mjs", "checkpoint"));
   const tip = f.git("rev-parse", "HEAD");
   const roster = join(f.store, "workers.md");
   const corrupt = "# Workers\nnot a valid worker record\n";
   writeFileSync(roster, corrupt);
-  assert.notEqual(f.cli("projman-backup.mjs", "checkpoint").status, 0);
+  assert.notEqual(f.cli("waystation-backup.mjs", "checkpoint").status, 0);
   assert.equal(f.git("rev-parse", "HEAD"), tip);
   assert.equal(readFileSync(roster, "utf8"), corrupt);
 });
@@ -227,7 +227,7 @@ test("inherited GIT_DIR cannot redirect checkpoint objects or refs into another 
   const gitDir = join(other, ".git");
   const beforeRefs = ok(run("git", ["for-each-ref", "--format=%(refname) %(objectname)"], other, f.env));
   const beforeHead = readFileSync(join(gitDir, "HEAD"), "utf8");
-  const result = run(process.execPath, [join(f.checkout, "bin", "projman-backup.mjs"), "checkpoint"], f.checkout, { ...f.env, GIT_DIR: gitDir });
+  const result = run(process.execPath, [join(f.checkout, "bin", "waystation-backup.mjs"), "checkpoint"], f.checkout, { ...f.env, GIT_DIR: gitDir });
   assert.match(ok(result), /Checkpoint [0-9a-f]/, "checkpoint must succeed against the configured checkout");
   assert.equal(readFileSync(join(gitDir, "HEAD"), "utf8"), beforeHead);
   assert.equal(ok(run("git", ["for-each-ref", "--format=%(refname) %(objectname)"], other, f.env)), beforeRefs,
@@ -238,7 +238,7 @@ test("inherited GIT_DIR cannot redirect checkpoint objects or refs into another 
 
 test("canonical checkpoint waits for the store lock before committing", async (t) => {
   const f = fixture(t);
-  const lock = join(f.checkout, ".data.projman.lock");
+  const lock = join(f.checkout, ".data.waystation.lock");
   const holder = spawn("flock", ["-x", lock, process.execPath, "-e", "process.stdout.write('locked\\n'); process.stdin.resume()"], {
     cwd: f.checkout, env: f.env, stdio: ["pipe", "pipe", "pipe"],
   });
@@ -246,7 +246,7 @@ test("canonical checkpoint waits for the store lock before committing", async (t
   t.after(() => { holder.stdin.end(); });
   await once(holder.stdout, "data");
   const before = f.git("rev-parse", "HEAD");
-  const child = spawn(process.execPath, [join(f.checkout, "bin", "projman-backup.mjs"), "checkpoint"], {
+  const child = spawn(process.execPath, [join(f.checkout, "bin", "waystation-backup.mjs"), "checkpoint"], {
     cwd: f.checkout, env: f.env, stdio: ["ignore", "pipe", "pipe"],
   });
   let exited = false;
@@ -268,12 +268,12 @@ test("canonical checkpoint waits for the store lock before committing", async (t
 test("ordinary source staging tracks the live store but ignores its control files", (t) => {
   const f = fixture(t);
   createIssue(f);
-  assert.equal(run("git", ["check-ignore", "-q", ".data.projman.lock"], f.checkout, f.env).status, 0,
+  assert.equal(run("git", ["check-ignore", "-q", ".data.waystation.lock"], f.checkout, f.env).status, 0,
     "control files must stay ignored");
   assert.equal(run("git", ["check-ignore", "-q", "data/epoch"], f.checkout, f.env).status, 1,
     "data/ must be trackable");
   f.git("add", "--all");
   const staged = f.git("diff", "--cached", "--name-only");
   assert.ok(staged.split("\n").includes("data/epoch"), `data content must stage: ${staged}`);
-  assert.ok(!staged.split("\n").includes(".data.projman.lock"), "control files must not stage");
+  assert.ok(!staged.split("\n").includes(".data.waystation.lock"), "control files must not stage");
 });

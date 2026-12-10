@@ -8,7 +8,7 @@ const strings = (...keys) => ({
 });
 
 export const contract = Rpc.define({
-  id: "projman-tui-contract-probe",
+  id: "waystation-tui-contract-probe",
   methods: {
     work: {
       input: strings("sessionID"),

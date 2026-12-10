@@ -4,7 +4,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
 // This plugin observes the host, not the plugin implementation. It also supplies
 // a loopback-only model so the real session runner reaches its context hook.
 export default Plugin.define({
-  id: "projman-host-test-observer",
+  id: "waystation-host-test-observer",
   async setup(ctx) {
     const providerID = Provider.ID.make("host-test");
     const model = Model.Info.default(providerID, Model.ID.make("mock"));

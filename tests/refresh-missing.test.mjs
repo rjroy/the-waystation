@@ -7,26 +7,26 @@ import test from "node:test";
 import { sessionOperation } from "../src/refresh.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const admin = join(root, "bin", "projman.mjs");
-const issueCli = join(root, "bin", "projman-issue.mjs");
-const knowledgeCli = join(root, "bin", "projman-knowledge.mjs");
+const admin = join(root, "bin", "waystation.mjs");
+const issueCli = join(root, "bin", "waystation-issue.mjs");
+const knowledgeCli = join(root, "bin", "waystation-knowledge.mjs");
 
 function fixture(t, { storeInCheckout = false } = {}) {
-  const directory = mkdtempSync("/tmp/opencode/projman-refresh-missing-");
+  const directory = mkdtempSync("/tmp/opencode/waystation-refresh-missing-");
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const repo = join(directory, "repo");
   const store = storeInCheckout ? join(repo, "data") : join(directory, "store");
   mkdirSync(repo);
-  const previous = process.env.PROJMAN_STORE;
-  process.env.PROJMAN_STORE = store;
+  const previous = process.env.WAYSTATION_STORE;
+  process.env.WAYSTATION_STORE = store;
   t.after(() => {
-    if (previous === undefined) delete process.env.PROJMAN_STORE;
-    else process.env.PROJMAN_STORE = previous;
+    if (previous === undefined) delete process.env.WAYSTATION_STORE;
+    else process.env.WAYSTATION_STORE = previous;
   });
-  const env = { ...process.env, PROJMAN_STORE: store };
+  const env = { ...process.env, WAYSTATION_STORE: store };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
-  delete env.PROJMAN_TEST_PAUSE_AT;
+  delete env.WAYSTATION_TEST_PAUSE_AT;
   function command(program, args, input) {
     const result = spawnSync(program, args, {
       cwd: directory, env, input: input === undefined ? undefined : JSON.stringify(input), encoding: "utf8",
@@ -233,7 +233,7 @@ test("refresh treats a lost issue record as a ledger hole, and git checkout rest
     return result.stdout;
   }
   const git = (...args) => run("git", args);
-  const cli = (name, ...args) => run(process.execPath, [join(root, "bin", `projman-${name}.mjs`), ...args]);
+  const cli = (name, ...args) => run(process.execPath, [join(root, "bin", `waystation-${name}.mjs`), ...args]);
   git("config", "user.name", "Restore Test");
   git("config", "user.email", "restore@example.invalid");
   writeFileSync(join(f.repo, "tracked.txt"), "fixture\n");

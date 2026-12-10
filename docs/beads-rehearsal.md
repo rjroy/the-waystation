@@ -4,10 +4,10 @@
 
 This is a disposable acceptance rehearsal, not a cutover procedure. It creates a
 new Beads database and a Git repository under `/tmp/opencode`, exports the
-fixture, previews the migration, and writes a new isolated Projman candidate.
-It never points at a live Beads database or Projman store. Do not substitute an
+fixture, previews the migration, and writes a new isolated Waystation candidate.
+It never points at a live Beads database or Waystation store. Do not substitute an
 existing checkout, source, repository, or stage. The reproduction runs in a
-clean environment, excluding inherited Beads, Git, and Projman routing overrides.
+clean environment, excluding inherited Beads, Git, and Waystation routing overrides.
 
 Verified with `bd version 1.2.2 (6c124203e)` and Node.js v26. The export is
 JSONL, not a full Beads database backup: it omits history and non-issue tables.
@@ -31,7 +31,7 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME=Rehearsal GIT_AUTHOR_EMAIL=rehearsal@example.invalid
 export GIT_COMMITTER_NAME=Rehearsal GIT_COMMITTER_EMAIL=rehearsal@example.invalid
 export USER=Rehearsal BEADS_ACTOR=Rehearsal
-export PROJMAN_STORE="$REHEARSAL/live"
+export WAYSTATION_STORE="$REHEARSAL/live"
 git init -q "$REHEARSAL/repository"
 cd "$REHEARSAL/source"
 bd version
@@ -59,10 +59,10 @@ bd export > "$REHEARSAL/source/export.jsonl"
 sha256sum "$REHEARSAL/source/export.jsonl" > "$REHEARSAL/export.sha256"
 cat "$REHEARSAL/export.sha256"
 cd "$CHECKOUT"
-node bin/projman-migrate.mjs --project alpha "$REHEARSAL/source/export.jsonl" > "$REHEARSAL/preview.json"
+node bin/waystation-migrate.mjs --project alpha "$REHEARSAL/source/export.jsonl" > "$REHEARSAL/preview.json"
 echo 'preview exit=0'
 test ! -e "$REHEARSAL/stage"
-node bin/projman-migrate.mjs --project alpha --stage "$REHEARSAL/stage" --repository "$REHEARSAL/repository" "$REHEARSAL/source/export.jsonl" > "$REHEARSAL/stage.json"
+node bin/waystation-migrate.mjs --project alpha --stage "$REHEARSAL/stage" --repository "$REHEARSAL/repository" "$REHEARSAL/source/export.jsonl" > "$REHEARSAL/stage.json"
 echo 'stage exit=0'
 node - "$CHECKOUT" "$REHEARSAL" "$ROOT" "$CHILD" "$BLOCKER" <<'NODE'
 const assert = require('node:assert/strict');
@@ -85,8 +85,8 @@ for (const [id, fields] of expected) {
   const s = source.get(id).value;
   assert.deepEqual([s.title, s.description, s.notes, s.status, s.priority, s.issue_type], fields);
   const record = records.get(id);
-  const result = spawnSync(process.execPath, [`${checkout}/bin/projman-issue.mjs`, 'get'], {
-    env: { ...process.env, PROJMAN_STORE: `${dir}/stage` }, input: JSON.stringify({ id: record.id }), encoding: 'utf8'
+  const result = spawnSync(process.execPath, [`${checkout}/bin/waystation-issue.mjs`, 'get'], {
+    env: { ...process.env, WAYSTATION_STORE: `${dir}/stage` }, input: JSON.stringify({ id: record.id }), encoding: 'utf8'
   });
   assert.equal(result.status, 0, result.stderr);
   const got = JSON.parse(result.stdout);

@@ -23,7 +23,7 @@ const errors = {
 };
 
 export const workRpc = Rpc.define({
-  id: "projman",
+  id: "waystation",
   methods: {
     work: {
       input: shape({ sessionID: key }),

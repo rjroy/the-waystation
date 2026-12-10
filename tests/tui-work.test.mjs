@@ -5,6 +5,6 @@ test("OpenCode TUI/RPC contract renders a real session panel and narrow fallback
   runFixture(t, "probe");
 });
 
-test("Projman shows only the selected project's work and details do not change issues", { timeout: 120_000 }, (t) => {
+test("Waystation shows only the selected project's work and details do not change issues", { timeout: 120_000 }, (t) => {
   runFixture(t, "work");
 });

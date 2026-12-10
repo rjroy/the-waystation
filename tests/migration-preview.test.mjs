@@ -5,7 +5,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/projman-migrate.mjs");
+const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/waystation-migrate.mjs");
 
 // Shape captured from bd 1.2.2 `bd --sandbox export`, using a disposable,
 // isolated `bd init` repository. parent-child and blocks are outgoing edges.
@@ -34,7 +34,7 @@ const source = [
 ];
 
 function fixture(t) {
-  const dir = mkdtempSync("/tmp/opencode/projman-migration-test-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-migration-test-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "export.jsonl");
   const lines = source.map((record) => JSON.stringify(record).replace('"UNSAFE_INTEGER_TOKEN"', "9007199254740993"));
@@ -58,7 +58,7 @@ if (existsSync(cli)) {
     XDG_CONFIG_HOME: join(dir, "config"),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
-    PROJMAN_STORE: join(dir, "store"),
+    WAYSTATION_STORE: join(dir, "store"),
   };
   return { dir, file, dispatcher, env };
 }

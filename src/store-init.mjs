@@ -12,7 +12,7 @@ import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
 const epochHeader = "# Store epoch\n\n";
 const issuedHeader = "# Issued IDs\n";
 const workersHeader = "# Workers\n";
-const log = debuglog("projman");
+const log = debuglog("waystation");
 
 function fail(message) {
   throw new Error(message);
@@ -96,7 +96,7 @@ export function validateControlRecords(store) {
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const isDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const journalPath = (store) => join(dirname(store), `.${basename(store)}.projman-journal`);
+const journalPath = (store) => join(dirname(store), `.${basename(store)}.waystation-journal`);
 
 function currentBytes(path) {
   try { regularFile(path); return readFileSync(path); }
@@ -145,7 +145,7 @@ function applyJournal(store, entries, pauseAt) {
   // A writer may have died in writeNew before syncing the complete stage.
   // Only a regular single-link prefix of this journal's image is recoverable.
   for (const entry of entries) {
-    const temp = join(dirname(entry.full), `.projman-txn-${entry.after}.tmp`);
+    const temp = join(dirname(entry.full), `.waystation-txn-${entry.after}.tmp`);
     const staged = currentBytes(temp);
     if (staged !== null && (lstatSync(temp).nlink !== 1 ||
         staged.length > entry.bytes.length || !entry.bytes.subarray(0, staged.length).equals(staged))) {
@@ -156,7 +156,7 @@ function applyJournal(store, entries, pauseAt) {
   syncDirectory(dirname(store));
   for (const [index, entry] of entries.entries()) {
     const hash = targetHash(entry);
-    const temp = join(dirname(entry.full), `.projman-txn-${entry.after}.tmp`);
+    const temp = join(dirname(entry.full), `.waystation-txn-${entry.after}.tmp`);
     const staged = currentBytes(temp);
     if (hash !== entry.after) {
       if (staged !== null && staged.length !== entry.bytes.length) unlinkSync(temp);
@@ -171,8 +171,8 @@ function applyJournal(store, entries, pauseAt) {
       unlinkSync(temp);
       syncDirectory(dirname(entry.full));
     }
-    if (pauseAt && index === 0 && process.env.PROJMAN_TEST_PAUSE_AT === pauseAt) {
-      process.stderr.write(`PROJMAN_TEST_PAUSED ${pauseAt}\n`);
+    if (pauseAt && index === 0 && process.env.WAYSTATION_TEST_PAUSE_AT === pauseAt) {
+      process.stderr.write(`WAYSTATION_TEST_PAUSED ${pauseAt}\n`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     }
   }
@@ -281,7 +281,7 @@ function recoverRegistrationTemps(store) {
     throw error;
   }
   const names = readdirSync(projects);
-  const temporary = names.filter((name) => /^\.projman-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(name));
+  const temporary = names.filter((name) => /^\.waystation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(name));
   if (!temporary.length) return;
   validateControlRecords(store);
   const published = names.filter((name) => !temporary.includes(name));
@@ -324,7 +324,7 @@ function register(store, slugInput, repo) {
   if (seenSlugs.has(slug)) fail(`Project slug already registered: ${slug}`);
   if (seenRoots.has(common)) fail(`Git common directory already registered: ${common}`);
   const target = join(projects, `${slug}.md`);
-  const temp = join(projects, `.projman-${randomUUID()}.tmp`);
+  const temp = join(projects, `.waystation-${randomUUID()}.tmp`);
   try {
     writeNew(temp, registration(slug, common));
     // Link without replacement, including against non-cooperating creators.
@@ -342,15 +342,15 @@ function register(store, slugInput, repo) {
 import { setupProjects } from "./agents-setup.mjs";
 
 function parseArgs(args) {
-  const configured = process.env.PROJMAN_STORE;
-  if (!configured || !isAbsolute(configured)) fail("PROJMAN_STORE must be an absolute data directory");
+  const configured = process.env.WAYSTATION_STORE;
+  if (!configured || !isAbsolute(configured)) fail("WAYSTATION_STORE must be an absolute data directory");
   const requested = resolve(configured);
   const parent = realpathSync(dirname(requested));
   const store = join(parent, basename(requested));
   const [command, ...rest] = args;
   if (!((command === "init" && rest.length === 0) || (command === "register" && rest.length === 2) ||
       (command === "setup" && rest.length === 0))) {
-    fail("Usage: projman init | projman register <slug> <repository> | projman setup");
+    fail("Usage: waystation init | waystation register <slug> <repository> | waystation setup");
   }
   return { store, parent, command, rest };
 }
@@ -368,7 +368,7 @@ function acquireStoreLock(store, action, inheritedFd) {
   const parent = dirname(store);
   // A persistent sibling lock allows initialization and registration to share
   // the same inode even before the data directory exists.
-  const lockPath = join(parent, `.${basename(store)}.projman.lock`);
+  const lockPath = join(parent, `.${basename(store)}.waystation.lock`);
   const fd = inheritedFd ?? openSync(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   try {
     const stat = fstatSync(fd);

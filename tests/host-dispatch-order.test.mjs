@@ -13,27 +13,27 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ordinary = "fixture-ordinary";
 
 function fixture(t) {
-  const directory = mkdtempSync("/tmp/opencode/projman-dispatch-order-");
+  const directory = mkdtempSync("/tmp/opencode/waystation-dispatch-order-");
   const project = join(directory, "project");
   const store = join(directory, "store");
   const home = join(directory, "home");
   mkdirSync(project);
   mkdirSync(home);
-  const oldStore = process.env.PROJMAN_STORE;
-  process.env.PROJMAN_STORE = store;
+  const oldStore = process.env.WAYSTATION_STORE;
+  process.env.WAYSTATION_STORE = store;
   t.after(() => {
-    if (oldStore === undefined) delete process.env.PROJMAN_STORE;
-    else process.env.PROJMAN_STORE = oldStore;
+    if (oldStore === undefined) delete process.env.WAYSTATION_STORE;
+    else process.env.WAYSTATION_STORE = oldStore;
     rmSync(directory, { recursive: true, force: true });
   });
-  const env = { HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PROJMAN_STORE: store };
+  const env = { HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, WAYSTATION_STORE: store };
   function run(program, args) {
     const result = spawnSync(program, args, { cwd: project, env: { ...env, PWD: project }, encoding: "utf8" });
     assert.ifError(result.error);
     assert.equal(result.status, 0, `fixture setup failed:\n${result.stdout}\n${result.stderr}`);
   }
   run("git", ["init", "-q", project]);
-  const cli = join(root, "bin", "projman.mjs");
+  const cli = join(root, "bin", "waystation.mjs");
   run(process.execPath, [cli, "init"]);
   run(process.execPath, [cli, "register", "alpha", project]);
   return { project, store };
@@ -62,7 +62,7 @@ function dispatcher(project, create) {
     prompt: async (input) => { prompts.push(input); },
   } };
   registerKnowledgeTools(ctx, { add: (tool) => tools.set(tool.name, tool) });
-  const call = (name, input, sessionID = ordinary) => tools.get(`projman_knowledge_${name}`).execute(input, { sessionID });
+  const call = (name, input, sessionID = ordinary) => tools.get(`waystation_knowledge_${name}`).execute(input, { sessionID });
   const invoke = (input) => call("redispatch", input);
   return { invoke, call, prompts };
 }

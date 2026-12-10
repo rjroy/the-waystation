@@ -16,7 +16,7 @@ function argumentsForPreview(args) {
   if (args.length !== 3 || args[0] !== "--project" || !args[1] || !args[2] ||
       !/^[A-Za-z0-9]+$/.test(args[1]) ||
       args[1].toLowerCase() === "global") {
-    throw new Error("Usage: projman-migrate --project <project-slug> <export.jsonl>");
+    throw new Error("Usage: waystation-migrate --project <project-slug> <export.jsonl>");
   }
   return { project: args[1].toLowerCase(), file: args[2] };
 }
@@ -249,7 +249,7 @@ export function run(args) {
     if (args.length !== 7 || args[0] !== "--project" || !/^[A-Za-z0-9]+$/.test(args[1] ?? "") ||
         args[1].toLowerCase() === "global" || args[2] !== "--stage" || !args[3] ||
         args[4] !== "--repository" || !args[5] || !args[6]) {
-      throw new Error("Usage: projman-migrate --project <project-slug> --stage <absolute-new-dir> --repository <git-repo> <export.jsonl>");
+      throw new Error("Usage: waystation-migrate --project <project-slug> --stage <absolute-new-dir> --repository <git-repo> <export.jsonl>");
     }
     const project = args[1].toLowerCase();
     const source = parseExport(readExport(args[6]));

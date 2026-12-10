@@ -4,7 +4,7 @@ import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { workRpc } from "./work-rpc.mjs";
 
-const panelName = "projman.work";
+const panelName = "waystation.work";
 const refreshMs = 5_000;
 const requestTimeoutMs = 8_000;
 type Scope = { key: string; sessionID: string; location: { directory: string } };
@@ -28,7 +28,7 @@ function messageFor(cause: unknown) {
   if (cause && typeof cause === "object" && "message" in cause && typeof cause.message === "string") {
     return cause.message;
   }
-  return "Could not reach Projman. Try refreshing.";
+  return "Could not reach Waystation. Try refreshing.";
 }
 
 function scopedRead<S extends { key: string }, T>(
@@ -148,7 +148,7 @@ function WorkGroup(props: {
             const selected = () => row.id === props.currentID;
             return (
               <text
-                id={`projman-row-${row.id}`}
+                id={`waystation-row-${row.id}`}
                 height={1}
                 wrapMode="none"
                 truncate
@@ -230,7 +230,7 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
     if (detailScope()) {
       scroll?.scrollTo(0);
     } else if (id) {
-      scroll?.scrollChildIntoView(`projman-row-${id}`);
+      scroll?.scrollChildIntoView(`waystation-row-${id}`);
     }
   });
 
@@ -259,11 +259,11 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
     priority: 10,
     enabled: () => panel.focused,
     commands: [
-      { id: "projman.work.down", title: "Next issue or line", bind: "down", run: () => move(1) },
-      { id: "projman.work.up", title: "Previous issue or line", bind: "up", run: () => move(-1) },
-      { id: "projman.work.inspect", title: "Read issue details", bind: "enter", run: () => { if (!detailScope()) inspect(currentID()); } },
-      { id: "projman.work.refresh", title: "Refresh project work", bind: "r", run: () => { if (detailScope()) detail.refresh(); else work.refresh(); } },
-      { id: "projman.work.back", title: "Back or close project work", bind: "escape", run: () => { if (detailScope()) setOpened(); else panel.close(); } },
+      { id: "waystation.work.down", title: "Next issue or line", bind: "down", run: () => move(1) },
+      { id: "waystation.work.up", title: "Previous issue or line", bind: "up", run: () => move(-1) },
+      { id: "waystation.work.inspect", title: "Read issue details", bind: "enter", run: () => { if (!detailScope()) inspect(currentID()); } },
+      { id: "waystation.work.refresh", title: "Refresh project work", bind: "r", run: () => { if (detailScope()) detail.refresh(); else work.refresh(); } },
+      { id: "waystation.work.back", title: "Back or close project work", bind: "escape", run: () => { if (detailScope()) setOpened(); else panel.close(); } },
     ],
   }));
 
@@ -304,7 +304,7 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
 }
 
 export default Plugin.define({
-  id: "projman",
+  id: "waystation",
   setup(context) {
     function open() {
       if (!context.ui.panel.open(panelName)) {
@@ -314,12 +314,12 @@ export default Plugin.define({
     context.keymap.layer(() => ({
       mode: "global",
       commands: [{
-        id: "projman.work.open",
+        id: "waystation.work.open",
         title: "Open project work",
-        group: "Projman",
+        group: "Waystation",
         description: "See in-progress and ready issues for the active project",
         palette: true,
-        slash: { name: "projman-work" },
+        slash: { name: "waystation-work" },
         run: open,
       }],
     }));

@@ -44,11 +44,11 @@ yarn-error.log*
 *.tsbuildinfo
 
 # local
-/.data.projman.lock
-/.data.projman-journal
-/.data.projman-journal.*.tmp
-/.data.projman-knowledge-journal
-/.data.projman-knowledge-journal.*.tmp
+/.data.waystation.lock
+/.data.waystation-journal
+/.data.waystation-journal.*.tmp
+/.data.waystation-knowledge-journal
+/.data.waystation-knowledge-journal.*.tmp
 *.local.json
 *.local.md
 .env

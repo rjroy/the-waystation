@@ -74,7 +74,7 @@ function runSession(session, cwd, env) {
 
 export async function runIssueLifecycle(t, options = {}) {
   const { target = "installed", source = "pack", tag } = options;
-  const dir = mkdtempSync("/tmp/opencode/projman-issue-host-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-issue-host-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ["project", "other", "stage", "home", "config", "cache", "data", "state"]) mkdirSync(join(dir, name));
   const project = join(dir, "project");
@@ -83,7 +83,7 @@ export async function runIssueLifecycle(t, options = {}) {
   const env = {
     HOME: join(dir, "home"), XDG_CONFIG_HOME: join(dir, "config"), XDG_CACHE_HOME: join(dir, "cache"),
     XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PROJMAN_STORE: join(dir, "store"),
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, WAYSTATION_STORE: join(dir, "store"),
     npm_config_userconfig: join(dir, "empty-npmrc"), npm_config_globalconfig: join(dir, "empty-global-npmrc"),
     npm_config_cache: join(dir, "npm-cache"), npm_config_ignore_scripts: "true",
     HOST_TEST_TOOLS: join(dir, "tools.json"), HOST_TEST_CONTEXT: join(dir, "contexts.jsonl"),
@@ -110,7 +110,7 @@ export async function runIssueLifecycle(t, options = {}) {
   }
   command("git", ["init", "-q", project], project, env);
   command("git", ["init", "-q", other], other, env);
-  const admin = join(project, "node_modules", installedName, "bin", "projman.mjs");
+  const admin = join(project, "node_modules", installedName, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
   command(process.execPath, [admin, "register", "beta", other], project, env);
@@ -119,8 +119,8 @@ export async function runIssueLifecycle(t, options = {}) {
   const fixture = join(project, "fixture");
   mkdirSync(fixture);
   stagePackage(fixture);
-  stageFile(join(root, "bin", "projman-issue.mjs"), join(fixture, "bin", "projman-issue.mjs"));
-  const issueCli = join(fixture, "bin", "projman-issue.mjs");
+  stageFile(join(root, "bin", "waystation-issue.mjs"), join(fixture, "bin", "waystation-issue.mjs"));
+  const issueCli = join(fixture, "bin", "waystation-issue.mjs");
   const issue = (operation, input) => JSON.parse(command(process.execPath, [issueCli, operation], project, env, JSON.stringify(input)));
 
   mkdirSync(join(project, "observer"));
@@ -202,11 +202,11 @@ export async function runIssueLifecycle(t, options = {}) {
   const closed = issue("patch", { id: closedOpen.id, revision: closedOpen.revision, changes: { status: "closed" } });
   const foreign = issue("create", { project: "beta", type: "task", name: "Needle other project" });
 
-  const help = await act(a, "projman_help", {});
+  const help = await act(a, "waystation_help", {});
   for (const topic of ["issues", "knowledge", "review", "admin"]) {
     assert.match(help, new RegExp(`\\b${topic}\\b`, "i"), `help must advertise the ${topic} topic`);
   }
-  const fallback = await act(a, "projman_help", { topic: "constructor" });
+  const fallback = await act(a, "waystation_help", { topic: "constructor" });
   let fallbackText = fallback;
   for (let depth = 0; depth < 5; depth++) {
     if (typeof fallbackText === "string") {
@@ -225,98 +225,98 @@ export async function runIssueLifecycle(t, options = {}) {
     assert.match(fallbackText, new RegExp(`\\b${topic}\\b`, "i"), `unknown help must list ${topic}`);
   }
 
-  const betaCreated = result(await act(betaSession, "projman_issue_create", { type: "task", name: "Host beta issue" }));
+  const betaCreated = result(await act(betaSession, "waystation_issue_create", { type: "task", name: "Host beta issue" }));
   assert.equal(betaCreated.project, "beta", "create uses host session location, not the alpha launch directory");
   assert.equal(issue("get", { id: betaCreated.id }).project, "beta");
-  const created = result(await act(a, "projman_issue_create", { type: "task", name: "Lifecycle parent", project: "aLpHa" }));
+  const created = result(await act(a, "waystation_issue_create", { type: "task", name: "Lifecycle parent", project: "aLpHa" }));
   assert.equal(created.project, "alpha");
   assert.equal(created.name, "Lifecycle parent");
   assert.equal(issue("get", { id: created.id }).revision, created.revision);
-  const child = result(await act(a, "projman_issue_create", { type: "task", name: "Lifecycle child", parent: created.id }));
+  const child = result(await act(a, "waystation_issue_create", { type: "task", name: "Lifecycle child", parent: created.id }));
   assert.equal(child.parent, created.id);
   assert.equal(child.project, "alpha");
 
   const tools = JSON.parse(readFileSync(env.HOST_TEST_TOOLS, "utf8"));
   for (const name of ["create", "find", "claim", "release", "takeover", "transfer_preview", "transfer_confirm"]) {
-    const entry = tools.find((tool) => tool.id === `projman_issue_${name}`);
-    assert.ok(entry?.hasInput && entry.description?.trim(), `projman_issue_${name} must be a described typed native tool`);
+    const entry = tools.find((tool) => tool.id === `waystation_issue_${name}`);
+    assert.ok(entry?.hasInput && entry.description?.trim(), `waystation_issue_${name} must be a described typed native tool`);
   }
 
-  const work = await act(a, "projman_work", {});
+  const work = await act(a, "waystation_work", {});
   assert.ok(!work.includes(blocked.id) && !work.includes(closed.id), "blocked and closed records are absent from the work list");
-  const all = result(await act(a, "projman_issue_find", {}));
+  const all = result(await act(a, "waystation_issue_find", {}));
   assert.ok(Array.isArray(all.issues), "find without a query returns an issues array");
   for (const id of [blocker.id, blocked.id, closed.id]) {
     assert.ok(all.issues.some((item) => item.id === id), `unfiltered find must include active project issue ${id}`);
   }
   assert.ok(!all.issues.some((item) => item.id === foreign.id), "unfiltered find must not leak another project's issues");
   assert.ok(!all.issues.some((item) => item.id === betaCreated.id), "alpha find must exclude the issue created in the beta host session");
-  const found = result(await act(a, "projman_issue_find", { query: "nEeDlE" }));
+  const found = result(await act(a, "waystation_issue_find", { query: "nEeDlE" }));
   assert.ok(Array.isArray(found.issues), "find returns an issues array");
   assert.ok(found.issues.some((item) => item.id === blocked.id));
   assert.ok(found.issues.some((item) => item.id === closed.id));
   assert.ok(!found.issues.some((item) => item.id === foreign.id), "default find stays in the active project");
-  const explicit = result(await act(a, "projman_issue_find", { query: foreign.id.toUpperCase(), project: "BeTa" }));
+  const explicit = result(await act(a, "waystation_issue_find", { query: foreign.id.toUpperCase(), project: "BeTa" }));
   assert.ok(explicit.issues.some((item) => item.id === foreign.id), "explicit registered-project ID search includes foreign records");
 
   const snapshot = () => ({
-    ledger: readFileSync(join(env.PROJMAN_STORE, "issued-ids.md"), "utf8"),
-    issues: Object.fromEntries(readdirSync(join(env.PROJMAN_STORE, "issues")).sort().map((name) =>
-      [name, readFileSync(join(env.PROJMAN_STORE, "issues", name), "utf8")])),
+    ledger: readFileSync(join(env.WAYSTATION_STORE, "issued-ids.md"), "utf8"),
+    issues: Object.fromEntries(readdirSync(join(env.WAYSTATION_STORE, "issues")).sort().map((name) =>
+      [name, readFileSync(join(env.WAYSTATION_STORE, "issues", name), "utf8")])),
   });
   const beforeSpoof = snapshot();
-  const spoof = await act(a, "projman_issue_create", { type: "task", name: "Spoofed project", project: "beta" });
+  const spoof = await act(a, "waystation_issue_create", { type: "task", name: "Spoofed project", project: "beta" });
   assert.match(spoof, /invalid|additional|unexpected|not allowed|unknown|error|fail/i);
   assert.deepEqual(snapshot(), beforeSpoof, "a rejected project spoof must not allocate or write an issue");
-  const outsideClaim = await act(a, "projman_issue_claim", { id: foreign.id });
+  const outsideClaim = await act(a, "waystation_issue_claim", { id: foreign.id });
   assert.match(outsideClaim, /scope|project|outside|error|fail/i);
   assert.deepEqual(snapshot(), beforeSpoof, "a cross-project claim must not mutate either project");
 
-  const claimed = result(await act(a, "projman_issue_claim", { id: created.id }));
+  const claimed = result(await act(a, "waystation_issue_claim", { id: created.id }));
   assert.equal(claimed.claim?.session, a.id, "claim owner must be the actual host session");
   assert.ok(claimed.claim.epoch && Number.isSafeInteger(claimed.claim.generation));
   assert.equal(issue("get", { id: created.id }).claim.session, a.id);
   const token = { epoch: claimed.claim.epoch, generation: claimed.claim.generation };
   const beforeImpersonation = snapshot();
-  const impersonation = await act(b, "projman_issue_release", { id: created.id, ...token, session: a.id });
+  const impersonation = await act(b, "waystation_issue_release", { id: created.id, ...token, session: a.id });
   assert.match(impersonation, /invalid|additional|unexpected|not allowed|unknown|error|fail/i);
   assert.deepEqual(snapshot(), beforeImpersonation, "supplying another session must not release its claim");
-  const unauthorized = await act(b, "projman_issue_release", { id: created.id, ...token });
+  const unauthorized = await act(b, "waystation_issue_release", { id: created.id, ...token });
   assert.match(unauthorized, /claim|owner|session|conflict|denied|error|fail/i);
   assert.deepEqual(snapshot(), beforeImpersonation, "another session cannot release the claim with its token");
-  const taken = result(await act(b, "projman_issue_takeover", { id: created.id, previousSession: a.id, ...token }));
+  const taken = result(await act(b, "waystation_issue_takeover", { id: created.id, previousSession: a.id, ...token }));
   assert.equal(taken.claim?.session, b.id, "takeover must attribute the new claim to session B");
   assert.ok(taken.claim.generation > claimed.claim.generation);
   const beforeStale = snapshot();
-  const stale = await act(a, "projman_issue_release", { id: created.id, ...token });
+  const stale = await act(a, "waystation_issue_release", { id: created.id, ...token });
   assert.match(stale, /claim|session|stale|conflict|generation|error|fail/i);
   assert.deepEqual(snapshot(), beforeStale, "stale claim tokens cannot partially mutate the issue");
-  const released = result(await act(b, "projman_issue_release", {
+  const released = result(await act(b, "waystation_issue_release", {
     id: created.id, epoch: taken.claim.epoch, generation: taken.claim.generation,
   }));
   assert.equal(released.claim, null);
   assert.equal(issue("get", { id: created.id }).claim, null);
 
-  const secondParent = result(await act(a, "projman_issue_create", { type: "task", name: "Reparent target" }));
-  const moved = result(await act(a, "projman_issue_patch", {
+  const secondParent = result(await act(a, "waystation_issue_create", { type: "task", name: "Reparent target" }));
+  const moved = result(await act(a, "waystation_issue_patch", {
     id: child.id, revision: child.revision, changes: { parent: secondParent.id },
   }));
   assert.equal(moved.parent, secondParent.id);
   assert.equal(issue("get", { id: child.id }).parent, secondParent.id);
 
   const beforePreview = snapshot();
-  const preview = result(await act(a, "projman_issue_transfer_preview", { id: secondParent.id, destination: "BeTa" }));
+  const preview = result(await act(a, "waystation_issue_transfer_preview", { id: secondParent.id, destination: "BeTa" }));
   assert.equal(preview.source, "alpha");
   assert.equal(preview.destination, "beta");
   assert.ok(preview.ids.includes(secondParent.id) && preview.ids.includes(child.id));
   assert.ok(typeof preview.token === "string" && preview.token);
   assert.deepEqual(snapshot(), beforePreview, "preview must not mutate any issue");
-  const badConfirm = await act(a, "projman_issue_transfer_confirm", {
+  const badConfirm = await act(a, "waystation_issue_transfer_confirm", {
     id: secondParent.id, destination: "BeTa", token: `${preview.token}-invalid`,
   });
   assert.match(badConfirm, /token|preview|invalid|stale|conflict|error|fail/i);
   assert.deepEqual(snapshot(), beforePreview, "failed confirmation must not partially transfer the subtree");
-  const transferred = result(await act(a, "projman_issue_transfer_confirm", {
+  const transferred = result(await act(a, "waystation_issue_transfer_confirm", {
     id: secondParent.id, destination: "BeTa", token: preview.token,
   }));
   assert.equal(transferred.source, "alpha");
@@ -326,7 +326,7 @@ export async function runIssueLifecycle(t, options = {}) {
   const transferredChild = issue("get", { id: child.id });
   assert.equal(transferredChild.project, "beta");
   assert.equal(transferredChild.parent, secondParent.id);
-  const scoped = await act(a, "projman_issue_get", { id: child.id });
+  const scoped = await act(a, "waystation_issue_get", { id: child.id });
   assert.match(scoped, /scope|project|outside|error|fail/i, "transferred issue no longer belongs to the active project");
   assert.equal(api("session.get", "--param", `sessionID=${a.id}`).data.id, a.id);
   assert.equal(api("session.get", "--param", `sessionID=${b.id}`).data.id, b.id);

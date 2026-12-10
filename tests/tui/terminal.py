@@ -161,10 +161,10 @@ def probe(host):
             expected = f"RPC OK beta {session_id} setup=beta"
             screen = terminal.wait("rpc-rendered", expected)
             assert f"Probe view: {presentation}" in screen, screen
-    status, result = host.rpc("projman-tui-contract-probe", "work", session_id, beta)
+    status, result = host.rpc("waystation-tui-contract-probe", "work", session_id, beta)
     assert status == 200, (status, result)
     assert result["output"] == {"sessionID": session_id, "directory": str(beta), "setupDirectory": str(beta)}, result
-    wrong_status, wrong_result = host.rpc("projman-tui-contract-probe", "work", session_id, host.origin)
+    wrong_status, wrong_result = host.rpc("waystation-tui-contract-probe", "work", session_id, host.origin)
     assert wrong_status == 400 and wrong_result.get("type") == "location_mismatch", (wrong_status, wrong_result)
     assert "output" not in wrong_result, wrong_result
     (host.fixture / "probe-rpc.json").write_text(json.dumps({

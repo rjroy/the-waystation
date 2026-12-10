@@ -9,15 +9,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/projman.mjs");
+const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/waystation.mjs");
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "projman-recovery-"));
+  const directory = mkdtempSync(join(tmpdir(), "waystation-recovery-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = join(directory, "store");
   const cwd = join(directory, "cwd");
   mkdirSync(cwd);
-  const env = { ...process.env, PROJMAN_STORE: store };
+  const env = { ...process.env, WAYSTATION_STORE: store };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   function repo(name) {
@@ -65,7 +65,7 @@ test("registration recovers a published writer temp left by an interrupted clean
   const projects = join(store, "projects");
   const published = join(projects, "alpha.md");
   const original = readFileSync(published);
-  const temp = join(projects, ".projman-01234567-89ab-4cde-8fab-0123456789ab.tmp");
+  const temp = join(projects, ".waystation-01234567-89ab-4cde-8fab-0123456789ab.tmp");
   // Publication links the temporary file to its final name before unlinking it.
   linkSync(published, temp);
   success(run("register", "beta", second));
@@ -82,7 +82,7 @@ test("retrying the published registration clears its verified abandoned temp", (
   const projects = join(store, "projects");
   const published = join(projects, "alpha.md");
   const original = readFileSync(published);
-  const temp = join(projects, ".projman-01234567-89ab-4cde-8fab-0123456789ab.tmp");
+  const temp = join(projects, ".waystation-01234567-89ab-4cde-8fab-0123456789ab.tmp");
   linkSync(published, temp);
   const result = run("register", "alpha", project);
   if (result.status !== 0) {
@@ -100,7 +100,7 @@ test("identical but independently created temp is not erased", (t) => {
   success(run("register", "alpha", project));
   const projects = join(store, "projects");
   const published = join(projects, "alpha.md");
-  const temp = join(projects, ".projman-01234567-89ab-4cde-8fab-0123456789ab.tmp");
+  const temp = join(projects, ".waystation-01234567-89ab-4cde-8fab-0123456789ab.tmp");
   writeFileSync(temp, readFileSync(published), { flag: "wx" });
   const before = snapshot(store);
   const result = run("register", "alpha", project);

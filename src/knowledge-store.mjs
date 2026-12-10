@@ -9,10 +9,13 @@ import { withStoreLock } from "./store-init.mjs";
 import { projectRecords, storePath } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
 
-const log = debuglog("projman");
-const knowledgeFormat = "projman-knowledge-v1";
-const proposalFormat = "projman-proposal-v1";
-const proposalAuditFormat = "projman-proposal-audit-v1";
+const log = debuglog("waystation");
+const knowledgeFormat = "waystation-knowledge-v1";
+const proposalFormat = "waystation-proposal-v1";
+const proposalAuditFormat = "waystation-proposal-audit-v1";
+// Records written before the rename carry the old format name. The reader
+// accepts both, and the next successful write upgrades a record to the current one.
+const legacyFormat = (format) => format.replace(/^waystation-/, "projman-");
 const maxContentBytes = 32 * 1024;
 const maxKnowledgeFile = maxContentBytes + 4096;
 const maxProposalBytes = 8 * 1024 * 1024;
@@ -57,7 +60,9 @@ function envelope(source, format) {
   if (!match) invalid(`${format} frontmatter`);
   let metadata;
   try { metadata = JSON.parse(match[1]); } catch { invalid(`${format} metadata`); }
-  if (!isObject(metadata) || metadata.format !== format) invalid(`${format} metadata`);
+  if (!isObject(metadata) || (metadata.format !== format && metadata.format !== legacyFormat(format))) {
+    invalid(`${format} metadata`);
+  }
   return { metadata, body: source.slice(match[0].length) };
 }
 
@@ -84,7 +89,7 @@ function readItem(store, target) {
   const source = decode(file.bytes, "knowledge");
   const revision = hashBytes(file.bytes);
   const mtime = file.stat.mtime.toISOString();
-  if (!/^---\r?\n[ \t]*\{[ \t]*"format"[ \t]*:[ \t]*"projman-knowledge-/.test(source)) {
+  if (!/^---\r?\n[ \t]*\{[ \t]*"format"[ \t]*:[ \t]*"(?:waystation|projman)-knowledge-/.test(source)) {
     text(source, maxContentBytes, "knowledge content");
     const createdAt = file.stat.birthtimeMs > 0 ? file.stat.birthtime.toISOString() : mtime;
     return { file, item: { ...target, revision, content: source, createdAt, editedAt: mtime, reviewedAt: null, reviewDigest: null } };

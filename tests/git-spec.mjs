@@ -15,11 +15,11 @@ function latestTag() {
   return listed.stdout.split("\n").map((line) => line.trim()).find(Boolean) ?? null;
 }
 
-// PROJMAN_GIT_TAG wins. Otherwise use the newest release tag in the checkout,
-// falling back to v1.1.0 so the suite skips (not fails) until that release
-// lands.
+// WAYSTATION_GIT_TAG wins. Otherwise use the newest release tag in the checkout,
+// falling back to v2.0.0 so the suite skips (not fails) until a matching
+// release lands.
 export function gitTag() {
-  return process.env.PROJMAN_GIT_TAG ?? latestTag() ?? "v2.0.0";
+  return process.env.WAYSTATION_GIT_TAG ?? latestTag() ?? "v2.0.0";
 }
 
 // Resolve a tag to a commit, or null when the checkout is not a repository or
@@ -30,5 +30,9 @@ export function gitSpec(tag = gitTag()) {
   const shown = git("show", `${tag}:package.json`);
   if (shown.status !== 0) return null;
   const manifest = JSON.parse(shown.stdout);
+  // The fixtures drive the package through its current bin layout. A tag cut
+  // before the internal Waystation rename still ships the old bin names, so it
+  // cannot exercise the current checkout; treat it as not yet released.
+  if (!Object.hasOwn(manifest.bin ?? {}, "waystation")) return null;
   return { tag, commit: resolved.stdout.trim(), name: manifest.name, spec: `git+file://${root}#${tag}` };
 }

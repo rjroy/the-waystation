@@ -6,28 +6,33 @@ import { projectRecords } from "./work-query.mjs";
 // The managed block is generated from this single content constant, never
 // hand-edited per project. Bump the version in beginMarker when the content
 // changes so stale blocks are replaced in place.
-const beginMarker = "<!-- BEGIN PROJMAN INTEGRATION v:2 -->";
-const endMarker = "<!-- END PROJMAN INTEGRATION -->";
+const beginMarker = "<!-- BEGIN WAYSTATION INTEGRATION v:2 -->";
+const endMarker = "<!-- END WAYSTATION INTEGRATION -->";
+// Projects may still carry a block written under the tool's former name. The
+// region detector accepts both generations so an existing legacy block is
+// replaced in place instead of being appended to.
+const beginPattern = /^<!-- BEGIN (?:WAYSTATION|PROJMAN) INTEGRATION/;
+const endMarkers = new Set([endMarker, "<!-- END PROJMAN INTEGRATION -->"]);
 
 const quickReference = [
-  "- `projman_work()` — ready and in-progress work for the active project",
-  "- `projman_refresh()` — current issues and knowledge",
-  "- `projman_issue_find({query?, project?})` — find issues by ID or title, including blocked and closed ones",
-  "- `projman_issue_get({id})` then `projman_issue_patch({id, revision, changes})` — read an issue, then edit or reparent it",
-  "- `projman_issue_claim` — claim ready work atomically; release with its epoch and generation, or take over with `previousSession` and that token",
-  "- `projman_issue_create` — create an issue in the active project",
-  "- `projman_knowledge_get/add/patch/remove` — explicitly scoped project knowledge; patch and remove require the current revision",
-  "- `projman_knowledge_import` — import source as a pending proposal for an assigned curator and independent reviewer; use `projman_knowledge_redispatch` if dispatch needs retrying",
+  "- `waystation_work()` — ready and in-progress work for the active project",
+  "- `waystation_refresh()` — current issues and knowledge",
+  "- `waystation_issue_find({query?, project?})` — find issues by ID or title, including blocked and closed ones",
+  "- `waystation_issue_get({id})` then `waystation_issue_patch({id, revision, changes})` — read an issue, then edit or reparent it",
+  "- `waystation_issue_claim` — claim ready work atomically; release with its epoch and generation, or take over with `previousSession` and that token",
+  "- `waystation_issue_create` — create an issue in the active project",
+  "- `waystation_knowledge_get/add/patch/remove` — explicitly scoped project knowledge; patch and remove require the current revision",
+  "- `waystation_knowledge_import` — import source as a pending proposal for an assigned curator and independent reviewer; use `waystation_knowledge_redispatch` if dispatch needs retrying",
 ];
 
 export function agentsBlock() {
   return [
     beginMarker,
-    "## Projman",
+    "## Waystation",
     "",
-    "Project work for this repository is tracked in Projman. Mutations are",
+    "Project work for this repository is tracked in Waystation. Mutations are",
     "scoped to the active project, and model inputs cannot override mutation",
-    "authority. Use Projman for all durable task tracking; do not duplicate or",
+    "authority. Use Waystation for all durable task tracking; do not duplicate or",
     "drop work by tracking it in a parallel system.",
     "",
     "### Quick Reference",
@@ -57,15 +62,19 @@ export function writeAgentsBlock(filePath) {
   const begins = [];
   const ends = [];
   lines.forEach((line, index) => {
-    if (line.startsWith("<!-- BEGIN PROJMAN INTEGRATION")) begins.push(index);
-    if (line.trim() === endMarker) ends.push(index);
+    if (beginPattern.test(line)) begins.push(index);
+    if (endMarkers.has(line.trim())) ends.push(index);
   });
   let next;
   if (begins.length > 0 || ends.length > 0) {
-    if (begins.length !== 1 || ends.length !== 1 || ends[0] <= begins[0]) {
-      throw new Error(`Malformed Projman managed block in ${filePath}`);
-    }
-    next = [...lines.slice(0, begins[0]), ...blockLines, ...lines.slice(ends[0] + 1)].join("\n");
+    // Exactly one region is allowed: one begin and the first end marker after
+    // it. A stray end, a second begin or a begin without a following end is a
+    // malformed block rather than something to guess at.
+    if (begins.length !== 1) throw new Error(`Malformed Waystation managed block in ${filePath}`);
+    const begin = begins[0];
+    const end = ends.find((index) => index > begin);
+    if (end === undefined) throw new Error(`Malformed Waystation managed block in ${filePath}`);
+    next = [...lines.slice(0, begin), ...blockLines, ...lines.slice(end + 1)].join("\n");
   } else {
     const body = existing === "" ? "" : `${existing.replace(/\n+$/, "")}\n\n`;
     next = `${body}${block}`;
@@ -73,7 +82,7 @@ export function writeAgentsBlock(filePath) {
   // Collapse trailing newlines so repeated runs are byte-stable.
   next = next.replace(/\n+$/, "\n");
   if (next === existing) return "unchanged";
-  const temporary = `${filePath}.projman-setup-${randomUUID()}.tmp`;
+  const temporary = `${filePath}.waystation-setup-${randomUUID()}.tmp`;
   writeFileSync(temporary, next, { mode: 0o644 });
   try {
     renameSync(temporary, filePath);
@@ -87,7 +96,7 @@ export function writeAgentsBlock(filePath) {
 // Install the managed block in every registered project's AGENTS.md.
 export function setupProjects(store) {
   const projects = projectRecords(store);
-  if (!projects.length) throw new Error("No registered projects; run projman register <slug> <repository> first");
+  if (!projects.length) throw new Error("No registered projects; run waystation register <slug> <repository> first");
   for (const record of projects) {
     // A normal repository records <root>/.git as its common directory; a bare
     // repository or worktree records the Git directory itself, which has no

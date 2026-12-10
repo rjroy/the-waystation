@@ -40,9 +40,9 @@ function safeStagePath(stage, repository, sourceFile) {
     canonical(repository), common, ...worktreePaths(repository),
     dirname(source), canonical(dirname(resolve(sourceFile))),
   ];
-  if (process.env.PROJMAN_STORE) {
-    if (!isAbsolute(process.env.PROJMAN_STORE)) throw new Error("PROJMAN_STORE must be absolute");
-    const configured = resolve(process.env.PROJMAN_STORE);
+  if (process.env.WAYSTATION_STORE) {
+    if (!isAbsolute(process.env.WAYSTATION_STORE)) throw new Error("WAYSTATION_STORE must be absolute");
+    const configured = resolve(process.env.WAYSTATION_STORE);
     const store = join(canonical(dirname(configured)), basename(configured));
     const stores = new Set([store, canonical(configured)]);
     for (const path of stores) {
@@ -51,7 +51,7 @@ function safeStagePath(stage, repository, sourceFile) {
       // as do issue write temps.
       const sibling = relative(dirname(path), target).split(sep)[0];
       const prefix = `.${basename(path)}`;
-      if (sibling.startsWith(`${prefix}.projman`) || sibling.startsWith(`${prefix}.issue-`)) {
+      if (sibling.startsWith(`${prefix}.waystation`) || sibling.startsWith(`${prefix}.issue-`)) {
         throw new Error("Unsafe stage path overlaps the protected store control namespace");
       }
     }

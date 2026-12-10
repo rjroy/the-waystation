@@ -112,14 +112,14 @@ function runSession(session, project, env, base) {
 }
 
 test("host dispatcher binds independent review workers and revokes replaced authority", { timeout: 300_000 }, async (t) => {
-  const dir = mkdtempSync("/tmp/opencode/projman-knowledge-host-");
+  const dir = mkdtempSync("/tmp/opencode/waystation-knowledge-host-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ["project", "stage", "home", "config", "cache", "data", "state"]) mkdirSync(join(dir, name));
   const project = join(dir, "project");
   const env = {
     HOME: join(dir, "home"), XDG_CONFIG_HOME: join(dir, "config"), XDG_CACHE_HOME: join(dir, "cache"),
     XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), TMPDIR: dir,
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PROJMAN_STORE: join(dir, "store"),
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, WAYSTATION_STORE: join(dir, "store"),
     OPENCODE_PASSWORD: randomBytes(24).toString("hex"),
     HOST_TEST_DISPATCH_FAULT: join(dir, "dispatch-fault.json"),
     npm_config_userconfig: join(dir, "empty-npmrc"), npm_config_globalconfig: join(dir, "empty-global-npmrc"),
@@ -135,7 +135,7 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
   command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
   command("git", ["init", "-q", project], project, env);
-  const admin = join(project, "node_modules", manifest.name, "bin", "projman.mjs");
+  const admin = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
   mkdirSync(join(project, "observer"));
@@ -222,15 +222,15 @@ test("host dispatcher binds independent review workers and revokes replaced auth
     assert.ok(Array.isArray(context) && context.length, "worker must have a host-admitted prompt");
   }
   const proposalFile = () => {
-    const files = readdirSync(join(env.PROJMAN_STORE, "proposals"));
+    const files = readdirSync(join(env.WAYSTATION_STORE, "proposals"));
     assert.equal(files.length, 1, "import must create exactly one durable proposal");
-    const text = readFileSync(join(env.PROJMAN_STORE, "proposals", files[0]), "utf8");
+    const text = readFileSync(join(env.WAYSTATION_STORE, "proposals", files[0]), "utf8");
     return { metadata: JSON.parse(text.split("\n")[1]), source: text.split("\n---\n").slice(1).join("\n---\n") };
   };
-  const target = join(env.PROJMAN_STORE, "knowledge", "alpha", "reviewed.md");
+  const target = join(env.WAYSTATION_STORE, "knowledge", "alpha", "reviewed.md");
   const source = "Original import source for independent review.";
   const candidate = "# Reviewed knowledge\n\nExact reviewed fixture bytes.\n";
-  const imported = await act(ordinary.id, tool("projman_knowledge_import", { project: "alpha", data: source }));
+  const imported = await act(ordinary.id, tool("waystation_knowledge_import", { project: "alpha", data: source }));
   const first = proposalFile();
   assert.ok(imported.includes(first.metadata.id), "import result must identify the persisted proposal");
   assert.equal(first.source, source);
@@ -245,18 +245,18 @@ test("host dispatcher binds independent review workers and revokes replaced auth
 
   const changes = [{ operation: "add", scope: "alpha", path: "reviewed.md", content: candidate }];
   const edit = { proposal: first.metadata.id, generation: original.generation, revision: original.revision, changes };
-  const denied = await act(stranger.id, tool("projman_knowledge_proposal_edit", edit));
+  const denied = await act(stranger.id, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(denied, /denied|assignment|authoriz|forbidden|permission|missing from (?:the )?workers roster/i);
   assert.deepEqual(proposalFile(), first, "wrong-role edit must not change the proposal or its candidates");
   assert.equal(existsSync(target), false, "wrong-role edit must not publish knowledge");
-  const selfAccept = await act(original.session, tool("projman_knowledge_accept", {
+  const selfAccept = await act(original.session, tool("waystation_knowledge_accept", {
     proposal: first.metadata.id, generation: original.generation, revision: original.revision,
   }));
   assert.match(selfAccept, /denied|assignment|independent|reviewer|forbidden|permission/i);
-  const direct = await act(original.session, tool("projman_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
+  const direct = await act(original.session, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
   assert.match(direct, /denied|worker|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const staged = await act(original.session, tool("projman_knowledge_proposal_edit", edit));
+  const staged = await act(original.session, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(staged, /pending|candidate|revision/i);
   const pending = proposalFile().metadata;
   assert.equal(pending.status, "pending");
@@ -264,13 +264,13 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   assert.equal(pending.candidates.at(-1).changes[0].content, candidate);
   assert.equal(existsSync(target), false, "candidate bytes must remain unpublished before review");
 
-  await act(ordinary.id, tool("projman_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
+  await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
   const firstReviewer = proposalFile().metadata.assignments.reviewer;
   assert.ok(firstReviewer?.session && firstReviewer.session !== original.session && firstReviewer.session !== ordinary.id);
   assert.ok(firstReviewer.generation > original.generation && firstReviewer.revision);
   assert.equal((await api(`/api/session/${firstReviewer.session}`)).data.id, firstReviewer.session);
   await dispatched(firstReviewer.session);
-  const rejected = await act(firstReviewer.session, tool("projman_knowledge_reject", {
+  const rejected = await act(firstReviewer.session, tool("waystation_knowledge_reject", {
     proposal: pending.id, generation: firstReviewer.generation, revision: firstReviewer.revision,
     reason: "Fixture review requires a revised candidate.",
   }));
@@ -278,41 +278,41 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   assert.equal(proposalFile().metadata.status, "rejected");
   assert.equal(existsSync(target), false, "rejection must not publish candidate bytes");
 
-  await act(ordinary.id, tool("projman_knowledge_redispatch", { proposal: pending.id, role: "curator" }));
+  await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "curator" }));
   const replaced = proposalFile().metadata.assignments.curator;
   assert.ok(replaced?.session && replaced.session !== original.session && replaced.generation > original.generation, "redispatch must create a replacement curator");
   assert.equal((await api(`/api/session/${replaced.session}`)).data.id, replaced.session);
   await dispatched(replaced.session);
   await stopHost(server);
   server = await startHost(project, env, hostPort);
-  const obsolete = await act(original.session, tool("projman_knowledge_proposal_edit", edit));
+  const obsolete = await act(original.session, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(obsolete, /denied|assignment|stale|revok|authoriz|forbidden|permission/i, "old curator must remain revoked after restart");
-  const obsoleteDirect = await act(original.session, tool("projman_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
+  const obsoleteDirect = await act(original.session, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
   assert.match(obsoleteDirect, /denied|worker|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
 
-  const revised = await act(replaced.session, tool("projman_knowledge_proposal_edit", {
+  const revised = await act(replaced.session, tool("waystation_knowledge_proposal_edit", {
     proposal: pending.id, generation: replaced.generation, revision: replaced.revision, changes,
   }));
   assert.match(revised, /pending|candidate|revision/i);
   assert.equal(proposalFile().metadata.status, "pending");
   assert.equal(existsSync(target), false);
-  await act(ordinary.id, tool("projman_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
+  await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
   const reviewer = proposalFile().metadata.assignments.reviewer;
   assert.ok(reviewer?.session && reviewer.session !== original.session && reviewer.session !== replaced.session &&
     reviewer.session !== ordinary.id && reviewer.session !== firstReviewer.session);
   assert.ok(reviewer.generation > replaced.generation && reviewer.revision);
   assert.equal((await api(`/api/session/${reviewer.session}`)).data.id, reviewer.session);
   await dispatched(reviewer.session);
-  const oldReview = await act(firstReviewer.session, tool("projman_knowledge_accept", {
+  const oldReview = await act(firstReviewer.session, tool("waystation_knowledge_accept", {
     proposal: pending.id, generation: firstReviewer.generation, revision: firstReviewer.revision,
   }));
   assert.match(oldReview, /denied|assignment|stale|revok|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const wrongRole = await act(reviewer.session, tool("projman_knowledge_proposal_edit", edit));
+  const wrongRole = await act(reviewer.session, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(wrongRole, /denied|assignment|curator|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const accepted = await act(reviewer.session, tool("projman_knowledge_accept", {
+  const accepted = await act(reviewer.session, tool("waystation_knowledge_accept", {
     proposal: pending.id, generation: reviewer.generation, revision: reviewer.revision,
   }));
   assert.match(accepted, /accepted/i);
@@ -333,10 +333,10 @@ test("host dispatcher binds independent review workers and revokes replaced auth
     });
     const timeout = setTimeout(() => { watcher.close(); fail(new Error("test fault never rejected a worker prompt")); }, 30_000);
   });
-  await act(ordinary.id, tool("projman_knowledge_import", { project: "alpha", data: failedSource }));
+  await act(ordinary.id, tool("waystation_knowledge_import", { project: "alpha", data: failedSource }));
   await faultObserved;
-  const proposals = readdirSync(join(env.PROJMAN_STORE, "proposals")).map((name) =>
-    readFileSync(join(env.PROJMAN_STORE, "proposals", name), "utf8"));
+  const proposals = readdirSync(join(env.WAYSTATION_STORE, "proposals")).map((name) =>
+    readFileSync(join(env.WAYSTATION_STORE, "proposals", name), "utf8"));
   const retained = proposals.find((text) => text.endsWith(failedSource));
   assert.ok(retained, "failed dispatch must retain the original source");
   assert.equal(JSON.parse(retained.split("\n")[1]).status, "pending", "failed dispatch must leave resumable pending work");

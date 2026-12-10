@@ -1,5 +1,5 @@
 {
-  "name": "projman-tui-contract-probe",
+  "name": "waystation-tui-contract-probe",
   "private": true,
   "type": "module",
   "exports": {
