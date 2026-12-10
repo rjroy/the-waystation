@@ -12,32 +12,15 @@ opencode plugin add github:rjroy/the-waystation#v1.0.0
 
 The command shims `waystation`, `waystation-backup` and `waystation-migrate` ship with the same release. [docs/ai-install.md](docs/ai-install.md) is the full runbook: the shared store, the configuration entry, and the development channel.
 
-## Development channel
+## Development
 
-Two ways to work on the plugin without releasing it.
-
-**Test the working copy.** The suite loads the working tree itself, drives a real OpenCode host and a real terminal, and keeps its own store. Nothing is released, nothing deployed, nothing shared:
+Develop against the suite. It loads the working tree itself, drives a real OpenCode host and a real terminal, and keeps its own store. Nothing is released, nothing deployed, nothing shared:
 
 ```sh
 node --test tests/*.test.mjs
 ```
 
-**Run the working copy in a session.** OpenCode keeps the first plugin it loads under a given id, and it reads the global configuration before the project's. A project-local entry therefore cannot displace a released plugin: both load, the released one stays active, and the local one is reported as a duplicate. To run the working copy instead, give OpenCode a separate configuration scope whose plugin entry names the checkout:
-
-```sh
-XDG_CONFIG_HOME=~/.local/share/waystation/dev-config opencode
-```
-
-That scope is a separate configuration directory, and the host looks for `opencode/opencode.json` inside it, so the layout is:
-
-```text
-~/.local/share/waystation/dev-config/
-└── opencode/
-    ├── opencode.json      a copy of the global configuration
-    └── plugins -> ~/.config/opencode/plugins
-```
-
-The copy differs from the global configuration in one entry: the plugin names the checkout and a disposable copy of the store, so a change to the plugin cannot reach the shared store. Refresh the copy when the global configuration changes.
+The released plugin stays installed and untouched while you work, so a change in progress cannot reach the shared store. OpenCode keeps the first plugin it loads under a given id and reads the global configuration before the project's, so a project-local entry cannot displace the release: a second entry loads alongside it and is reported as a duplicate. Running the working copy in an interactive session would take a separate configuration directory, which is a copy of the global configuration and goes stale. The suite is the development channel.
 
 ## Disposable local install
 
