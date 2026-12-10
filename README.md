@@ -28,7 +28,16 @@ node --test tests/*.test.mjs
 XDG_CONFIG_HOME=~/.local/share/waystation/dev-config opencode
 ```
 
-That scope is a copy of the global configuration with one change: the plugin entry names the checkout and a disposable copy of the store, so a change to the plugin cannot reach the shared store. Refresh the copy when the global configuration changes.
+That scope is a separate configuration directory, and the host looks for `opencode/opencode.json` inside it, so the layout is:
+
+```text
+~/.local/share/waystation/dev-config/
+└── opencode/
+    ├── opencode.json      a copy of the global configuration
+    └── plugins -> ~/.config/opencode/plugins
+```
+
+The copy differs from the global configuration in one entry: the plugin names the checkout and a disposable copy of the store, so a change to the plugin cannot reach the shared store. Refresh the copy when the global configuration changes.
 
 ## Disposable local install
 
