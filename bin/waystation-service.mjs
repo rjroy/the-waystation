@@ -21,20 +21,17 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 try {
   if (process.argv.length !== 2) throw new Error("Usage: waystation-service (configure WAYSTATION_STORE and WAYSTATION_SOCKET)");
   const mode = process.env.WAYSTATION_INGRESS;
-  const login = process.env.WAYSTATION_TAILSCALE_LOGIN;
-  const devices = process.env.WAYSTATION_TAILSCALE_DEVICES;
-  let ingress;
-  if (mode === "local") {
-    if (login !== undefined || devices !== undefined) throw new Error("Tailnet identity requires WAYSTATION_INGRESS=tailscale");
-    ingress = { mode };
-  } else if (mode === "tailscale") {
-    if (login === undefined || devices === undefined) throw new Error("Tailscale ingress requires login and device IDs");
-    ingress = { mode, login, devices: devices.split(",").map((device) => device.trim()) };
-  } else {
-    throw new Error("WAYSTATION_INGRESS must be local or tailscale");
+  for (const name of ["WAYSTATION_TAILSCALE_LOGIN", "WAYSTATION_TAILSCALE_DEVICES"]) {
+    if (process.env[name] !== undefined) throw new Error(`${name} is obsolete and must be removed`);
+  }
+  if (mode !== "local" && mode !== "tailscale") throw new Error("WAYSTATION_INGRESS must be local or tailscale");
+  if (process.env.WAYSTATION_SELECTION !== undefined && process.env.WAYSTATION_SELECTION !== "1") {
+    throw new Error("WAYSTATION_SELECTION must be 1 when set");
   }
   server = await startService({
-    store: process.env.WAYSTATION_STORE, socket: process.env.WAYSTATION_SOCKET, signal: controller.signal, ingress,
+    store: process.env.WAYSTATION_STORE, socket: process.env.WAYSTATION_SOCKET, signal: controller.signal,
+    ingress: { mode },
+    ...(process.env.WAYSTATION_SELECTION === "1" ? { selection: {} } : {}),
   });
   server.on("error", (error) => {
     console.error(`waystation-service: ${error.message}`);

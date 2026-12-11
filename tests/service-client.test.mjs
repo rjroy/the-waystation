@@ -6,6 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import plugin from "../src/server.mjs";
+import { serviceEnvironment, serviceMode } from "../src/service-client.mjs";
+import { workRpc } from "../src/work-rpc.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -101,10 +103,14 @@ test("plugin service mode uses the configured authority and refuses local mutati
   process.env.WAYSTATION_PROJECT = "alpha";
   const tools = new Map();
   const accesses = [];
+  const registrations = [];
   const ctx = {
-    get options() { accesses.push("options"); return { store: decoyStore }; },
+    get options() {
+      accesses.push("options");
+      return { get store() { accesses.push("options.store"); return decoyStore; } };
+    },
     location: { directory: decoyRepo },
-    rpc: { async register() { accesses.push("rpc"); } },
+    rpc: { async register(contract, handlers) { accesses.push("rpc"); registrations.push({ contract, handlers }); } },
     tool: { async transform(register) { register({ add(tool) { tools.set(tool.name, tool); } }); } },
     session: {
       async get({ sessionID }) { accesses.push("session.get"); return { id: sessionID, location: { directory: decoyRepo } }; },
@@ -117,9 +123,14 @@ test("plugin service mode uses the configured authority and refuses local mutati
   const claim = tools.get("waystation_issue_claim");
   assert.ok(work && claim, "real plugin must register work and claim tools");
 
-  await t.test("service setup registers only supported tools without touching local integration", () => {
+  await t.test("service setup registers supported tools and read-only work RPC without local integration", () => {
     assert.deepEqual([...tools.keys()].sort(), ["waystation_issue_claim", "waystation_work"]);
-    assert.deepEqual(accesses, [], "service setup must not access store options, RPC, or session hooks");
+    assert.ok(accesses.includes("options"), "service setup must read plugin configuration");
+    assert.deepEqual(accesses.filter((access) => access !== "options"), ["rpc"],
+      "service setup may only register the work RPC, not access local store options or session hooks");
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].contract, workRpc);
+    assert.deepEqual(Object.keys(registrations[0].handlers).sort(), ["issue", "work"]);
   });
 
   await t.test("work posts the explicit project and returns service work, not session-path work", async () => {
@@ -134,9 +145,11 @@ test("plugin service mode uses the configured authority and refuses local mutati
   await t.test("unavailable socket refuses instead of reading the writable decoy", async () => {
     process.env.WAYSTATION_SOCKET = join(dir, "missing-socket");
     try {
+      const count = requests.length;
       const result = await work.execute({}, context);
       assert.match(result.content, /cannot read work|unavailable|failed|error/i);
-      assert.doesNotMatch(result.content, /Decoy-only work|Project: beta/);
+      assert.doesNotMatch(result.content, /Authority-only work|Decoy-only work|Project: beta/);
+      assert.equal(requests.length, count, "must not continue reading from the previously configured authority");
     } finally {
       process.env.WAYSTATION_SOCKET = socket;
     }
@@ -177,7 +190,8 @@ test("plugin service mode uses the configured authority and refuses local mutati
         assert.match(result.content, /cannot read work|unavailable|failed|error/i);
         assert.doesNotMatch(result.content, /Authority-only work|Decoy-only work|Project: beta/);
         assert.deepEqual(readFileSync(issuePath), before, "failed service request must not mutate the decoy");
-        assert.deepEqual(accesses, [], "service tools must not access local integration");
+        assert.deepEqual(accesses.filter((access) => access !== "options"), ["rpc"],
+          "service tools must not access local integration or register additional RPCs");
       } finally {
         replyMode = "work";
       }
@@ -192,20 +206,25 @@ test("plugin service mode uses the configured authority and refuses local mutati
       { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "relative.sock", WAYSTATION_PROJECT: "alpha" },
       { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "global" },
       { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "" },
+      { WAYSTATION_MODE: "service", WAYSTATION_URL: "http://example.invalid", WAYSTATION_PROJECT: "alpha" },
+      { WAYSTATION_MODE: "service", WAYSTATION_URL: "https://user:secret@example.invalid", WAYSTATION_PROJECT: "alpha" },
     ];
-    const saved = Object.fromEntries(["WAYSTATION_MODE", "WAYSTATION_SOCKET", "WAYSTATION_PROJECT"]
+    const keys = ["WAYSTATION_MODE", "WAYSTATION_SOCKET", "WAYSTATION_URL", "WAYSTATION_PROJECT"];
+    const saved = Object.fromEntries(keys
       .map((key) => [key, process.env[key]]));
     try {
       for (const config of cases) {
+        for (const key of keys) delete process.env[key];
         Object.assign(process.env, config);
         const calls = [];
         const guarded = new Proxy({}, {
           get(_target, property) {
+            if (property === "options") return {};
             calls.push(String(property));
             throw new Error(`unexpected context access: ${String(property)}`);
           },
         });
-        await assert.rejects(() => plugin.setup(guarded), /WAYSTATION_MODE|WAYSTATION_SOCKET|WAYSTATION_PROJECT/);
+        await assert.rejects(() => plugin.setup(guarded), /WAYSTATION_MODE|WAYSTATION_SOCKET|WAYSTATION_URL|WAYSTATION_PROJECT/);
         assert.deepEqual(calls, [], `invalid config accessed host integration: ${JSON.stringify(config)}`);
       }
     } finally {
@@ -215,4 +234,15 @@ test("plugin service mode uses the configured authority and refuses local mutati
       }
     }
   });
+});
+
+test("service options override matching environment fields without silently replacing another transport", () => {
+  const env = { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/env.sock", WAYSTATION_PROJECT: "alpha" };
+  const options = { serviceSocket: "/tmp/options.sock", project: "beta" };
+  const result = serviceEnvironment(options, env);
+  assert.deepEqual(result, { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/options.sock", WAYSTATION_PROJECT: "beta" });
+  assert.deepEqual(env, { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/env.sock", WAYSTATION_PROJECT: "alpha" });
+  assert.deepEqual(serviceEnvironment({}, env), env);
+  const conflict = serviceEnvironment({ serviceUrl: "https://example.invalid" }, env);
+  assert.throws(() => serviceMode(conflict), /WAYSTATION_SOCKET.*WAYSTATION_URL/);
 });

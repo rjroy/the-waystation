@@ -1,7 +1,11 @@
 import { Plugin } from "@opencode/plugin/tui";
 import type { Context, PanelInput } from "@opencode/plugin/tui/context";
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core";
+import { randomUUID } from "node:crypto";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
+import { resolveHerdrTerminal } from "./herdr-identity.mjs";
+import { createSelectionObserver } from "./selection-observer.mjs";
+import { requireServiceConfig, serviceEnvironment, serviceReportSelection } from "./service-client.mjs";
 import { workRpc } from "./work-rpc.mjs";
 
 const panelName = "waystation.work";
@@ -9,7 +13,7 @@ const refreshMs = 5_000;
 const requestTimeoutMs = 8_000;
 type Scope = { key: string; sessionID: string; location: { directory: string } };
 type Row = { id: string; name: string; priority: "P1" | "P2" | "P3" | "P4" | null; blocked: boolean };
-type Work = { project: string; inProgress: Row[]; ready: Row[] };
+type Work = { project: string | null; inProgress: Row[]; ready: Row[] };
 type Issue = Row & { status: "open" | "in-progress"; description: string; notes: string };
 type ReadState<T> =
   | { kind: "loading" }
@@ -82,8 +86,8 @@ function scopedRead<S extends { key: string }, T>(
 }
 
 function projectWork(context: Context, scope: Accessor<Scope | undefined>) {
-  return scopedRead(scope, ({ sessionID, location }, signal) =>
-    context.client.rpc(workRpc).work({ sessionID }, { location, signal }) as Promise<Work>, refreshMs);
+  return scopedRead(scope, (selected, signal): Promise<Work> =>
+    context.client.rpc(workRpc).work({ sessionID: selected.sessionID }, { location: selected.location, signal }) as Promise<Work>, refreshMs);
 }
 
 function oneLine(value: string) {
@@ -112,7 +116,7 @@ function Sidebar(props: { context: Context; sessionID: string; open: () => void 
         {(current) => (
           <box flexDirection="column">
             <text fg={context.theme.text.muted} wrapMode="none">
-              {current().project}
+              {current().project ?? "No linked Waystation project"}
             </text>
             <text fg={context.theme.text.base}>
               In progress {current().inProgress.length}    Ready {current().ready.length}
@@ -206,7 +210,7 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
     return current ? [...current.inProgress, ...current.ready] : [];
   });
   const [cursor, setCursor] = createSignal<{ scope: string; id: string }>();
-  const [opened, setOpened] = createSignal<{ scope: string; id: string }>();
+  const [opened, setOpened] = createSignal<{ scope: string; id: string; project: string }>();
   let scroll: ScrollBoxRenderable | undefined;
   const currentID = createMemo(() => {
     const selected = cursor();
@@ -216,14 +220,17 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
   const detailScope = createMemo(() => {
     const selected = opened();
     const current = scope();
-    if (!selected || !current || selected.scope !== current.key) return undefined;
-    return { ...current, id: selected.id, key: `${current.key}\0${selected.id}` };
-  });
-  const detail = scopedRead(detailScope, ({ sessionID, location, id }, signal) =>
-    context.client.rpc(workRpc).issue({ sessionID, id }, { location, signal }) as Promise<Issue>, refreshMs);
+    if (!selected || !current || selected.scope !== current.key || work.value()?.project !== selected.project ||
+        !items().some((item) => item.id === selected.id)) return undefined;
+    return { ...current, id: selected.id, project: selected.project, key: `${current.key}\0${selected.project}\0${selected.id}` };
+  }, undefined, { equals: (previous, next) => previous?.key === next?.key });
+  const detail = scopedRead(detailScope, (selected, signal): Promise<Issue> =>
+    context.client.rpc(workRpc).issue({ sessionID: selected.sessionID, id: selected.id, project: selected.project },
+      { location: selected.location, signal }) as Promise<Issue>, refreshMs);
 
   createEffect(() => {
-    if (opened() && !detailScope()) setOpened();
+    const selected = opened();
+    if (selected && (selected.scope !== scope()?.key || (work.state().kind !== "loading" && !detailScope()))) setOpened();
   });
   createEffect(() => {
     const id = currentID();
@@ -236,9 +243,10 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
 
   function inspect(id: string | undefined) {
     const active = scope();
-    if (!active || !id || !items().some((item) => item.id === id)) return;
+    const project = work.value()?.project;
+    if (!active || !project || !id || !items().some((item) => item.id === id)) return;
     setCursor({ scope: active.key, id });
-    setOpened({ scope: active.key, id });
+    setOpened({ scope: active.key, id, project });
     panel.focus();
   }
 
@@ -280,7 +288,9 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
           when={detailScope()}
           fallback={
             <Show when={work.value()} fallback={<ReadMessage context={context} state={work.state()} loading="Loading work…" />}>
-              {(current) => (
+              {(current) => current().project === null ? (
+                <text fg={context.theme.text.muted}>No linked Waystation project for this session.</text>
+              ) : (
                 <box flexDirection="column" gap={1} flexShrink={0}>
                   <WorkGroup context={context} heading="In progress" empty="No issues in progress"
                     items={current().inProgress} currentID={currentID()} select={inspect} />
@@ -306,9 +316,35 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
 export default Plugin.define({
   id: "waystation",
   setup(context) {
+    let disposeObserver = () => {};
+    const readEnv = () => serviceEnvironment();
+    const env = readEnv();
+    if (env.WAYSTATION_SELECTION === "1" && env.WAYSTATION_PROJECT) {
+      requireServiceConfig(env);
+      const project = env.WAYSTATION_PROJECT;
+      const observer = createSelectionObserver({
+          readRoute: () => context.ui.router.current(),
+          resolveTerminal: resolveHerdrTerminal,
+          publish: (selection: Parameters<typeof serviceReportSelection>[0]) => {
+            const current = readEnv();
+            if (current.WAYSTATION_SELECTION !== "1" || current.WAYSTATION_PROJECT !== project) return Promise.resolve();
+            return serviceReportSelection(selection, current);
+          },
+          publisherId: randomUUID(),
+          renewMs: 10_000,
+      });
+      const poll = () => { void observer.poll().catch(() => {}); };
+      poll();
+      const timer = setInterval(poll, 500);
+      disposeObserver = () => {
+        clearInterval(timer);
+        observer.dispose();
+      };
+    }
+
     function open() {
       if (!context.ui.panel.open(panelName)) {
-        context.ui.toast.show({ message: "Open a session to see its project work." });
+        void context.ui.dialog.alert({ title: "Project work", message: "No linked Waystation project. Open a session in a registered repository." });
       }
     }
     context.keymap.layer(() => ({
@@ -336,6 +372,7 @@ export default Plugin.define({
       ),
     });
     return () => {
+      disposeObserver();
       context.ui.panel.close();
       removePanel();
       removeSidebar();

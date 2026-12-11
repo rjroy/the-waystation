@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
 import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
+import { isCanonicalGitHubRepository, repositoryForGitDirectory } from "./github-repository.mjs";
 
 const epochHeader = "# Store epoch\n\n";
 const issuedHeader = "# Issued IDs\n";
@@ -106,11 +107,12 @@ function currentBytes(path) {
 function journalEntries(store, journal) {
   const transfer = journal?.version === 2 && journal.kind === "issue-transfer";
   const reservation = journal?.version === 1 && journal.kind === undefined;
-  if (!(transfer || reservation) || !Array.isArray(journal.entries) ||
-      (reservation ? journal.entries.length !== 2 : journal.entries.length === 0)) fail("Invalid transaction journal");
+  const repository = journal?.version === 3 && journal.kind === "repository-refresh";
+  if (!(transfer || reservation || repository) || !Array.isArray(journal.entries) ||
+      (reservation ? journal.entries.length !== 2 : repository ? journal.entries.length !== 1 : journal.entries.length === 0)) fail("Invalid transaction journal");
   directory(store);
-  directory(join(store, "issues"));
-  if (transfer && journal.epoch !== readStoreEpoch(store)) fail("Transfer transaction epoch conflict; operator recovery required");
+  directory(join(store, repository ? "projects" : "issues"));
+  if ((transfer || repository) && journal.epoch !== readStoreEpoch(store)) fail("Transaction epoch conflict; operator recovery required");
   const paths = new Set();
   const entries = journal.entries.map((entry) => {
     if (!entry || typeof entry.path !== "string" || paths.has(entry.path) || typeof entry.data !== "string") {
@@ -119,12 +121,19 @@ function journalEntries(store, journal) {
     const ledger = entry.path === "issued-ids.md";
     const issue = entry.path.startsWith("issues/") && entry.path.endsWith(".md") &&
       issueIdPattern.test(entry.path.slice("issues/".length, -".md".length));
-    if ((transfer && !issue) || (!ledger && !issue) ||
-        ((transfer || ledger) ? !isDigest(entry.before) : entry.before !== null) ||
+    const project = /^projects\/([a-z0-9]+)\.md$/.exec(entry.path);
+    if ((repository ? !project || project[1] === "global" : (transfer && !issue) || (!ledger && !issue)) ||
+        ((transfer || ledger || repository) ? !isDigest(entry.before) : entry.before !== null) ||
         entry.before === entry.after) fail("Invalid transaction journal entry");
     paths.add(entry.path);
     const bytes = Buffer.from(entry.data, "base64");
     if (bytes.toString("base64") !== entry.data || digest(bytes) !== entry.after) fail("Invalid transaction journal hash or encoding");
+    if (repository) {
+      const record = parseRegistration(bytes.toString("utf8"), entry.path, `${project[1]}.md`);
+      if (!record.github) fail("Invalid repository refresh journal");
+      const existing = readRegistration(join(store, entry.path), `${project[1]}.md`);
+      if (existing.common !== record.common || existing.slug !== record.slug) fail("Invalid repository refresh journal");
+    }
     return { ...entry, bytes, full: join(store, entry.path) };
   });
   if (reservation && !paths.has("issued-ids.md")) fail("Invalid transaction journal paths");
@@ -254,21 +263,24 @@ export function gitCommonDirectory(repo) {
   return realpathSync(common);
 }
 
-function registration(slug, common) {
+function registration(slug, common, github) {
   // JSON strings are valid YAML double-quoted scalars and safely encode paths.
-  return `---\nslug: ${JSON.stringify(slug)}\ncommon_dir: ${JSON.stringify(common)}\n---\n`;
+  return `---\nslug: ${JSON.stringify(slug)}\ncommon_dir: ${JSON.stringify(common)}\n${github ? `github_repo: ${JSON.stringify(github)}\n` : ""}---\n`;
+}
+
+function parseRegistration(text, path, filename) {
+  const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n(?:github_repo: ("(?:[^"\\]|\\.)*")\n)?---\n$/.exec(text);
+  if (!match) fail(`Invalid project record: ${path}`);
+  let slug, common, github;
+  try { slug = JSON.parse(match[1]); common = JSON.parse(match[2]); github = match[3] === undefined ? undefined : JSON.parse(match[3]); } catch { fail(`Invalid project record: ${path}`); }
+  if (typeof slug !== "string" || normalizeSlug(slug) !== slug || filename !== `${slug}.md` ||
+      typeof common !== "string" || !isAbsolute(common) || (github !== undefined && !isCanonicalGitHubRepository(github))) fail(`Invalid project record: ${path}`);
+  return { slug, common, github };
 }
 
 function readRegistration(path, filename) {
   regularFile(path);
-  const text = readFileSync(path, "utf8");
-  const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n---\n$/.exec(text);
-  if (!match) fail(`Invalid project record: ${path}`);
-  let slug, common;
-  try { slug = JSON.parse(match[1]); common = JSON.parse(match[2]); } catch { fail(`Invalid project record: ${path}`); }
-  if (typeof slug !== "string" || normalizeSlug(slug) !== slug || filename !== `${slug}.md` ||
-      typeof common !== "string" || !isAbsolute(common)) fail(`Invalid project record: ${path}`);
-  return { slug, common };
+  return parseRegistration(readFileSync(path, "utf8"), path, filename);
 }
 
 function recoverRegistrationTemps(store) {
@@ -312,21 +324,25 @@ function register(store, slugInput, repo) {
   validateControlRecords(store);
   const slug = normalizeSlug(slugInput);
   const common = gitCommonDirectory(repo);
+  const github = repositoryForGitDirectory(common);
   const projects = join(store, "projects");
   const seenSlugs = new Set();
   const seenRoots = new Set();
+  const seenRepositories = new Set();
   for (const name of readdirSync(projects)) {
     const record = readRegistration(join(projects, name), name);
     if (seenSlugs.has(record.slug) || seenRoots.has(record.common)) fail(`Conflicting project metadata: ${name}`);
     seenSlugs.add(record.slug);
     seenRoots.add(record.common);
+    if (record.github) seenRepositories.add(record.github);
   }
   if (seenSlugs.has(slug)) fail(`Project slug already registered: ${slug}`);
   if (seenRoots.has(common)) fail(`Git common directory already registered: ${common}`);
+  if (github && seenRepositories.has(github)) fail("GitHub repository already registered");
   const target = join(projects, `${slug}.md`);
   const temp = join(projects, `.waystation-${randomUUID()}.tmp`);
   try {
-    writeNew(temp, registration(slug, common));
+    writeNew(temp, registration(slug, common, github));
     // Link without replacement, including against non-cooperating creators.
     linkSync(temp, target);
     syncDirectory(projects);
@@ -339,6 +355,27 @@ function register(store, slugInput, repo) {
   console.log(`Registered ${slug}: ${common}`);
 }
 
+function refreshRepository(store, slugInput) {
+  validateControlRecords(store);
+  const slug = normalizeSlug(slugInput);
+  const projects = join(store, "projects");
+  const records = readdirSync(projects).map((name) => readRegistration(join(projects, name), name));
+  const record = records.find((item) => item.slug === slug);
+  if (!record) fail("Project is not registered");
+  const github = repositoryForGitDirectory(record.common);
+  if (!github) fail("Registered repository has no valid GitHub origin");
+  if (records.some((item) => item.slug !== slug && item.github === github)) fail("GitHub repository is already registered");
+  const target = join(projects, `${slug}.md`);
+  const before = readFileSync(target);
+  const after = Buffer.from(registration(slug, record.common, github));
+  if (!before.equals(after)) {
+    const entry = journalEntry(`projects/${slug}.md`, digest(before), after);
+    commitStoreJournal(store, { version: 3, kind: "repository-refresh", epoch: readStoreEpoch(store), entries: [entry] },
+      "repository-refresh-after-first-write");
+  }
+  console.log(`Refreshed GitHub identity for ${slug}`);
+}
+
 import { setupProjects } from "./agents-setup.mjs";
 
 function parseArgs(args) {
@@ -349,8 +386,8 @@ function parseArgs(args) {
   const store = join(parent, basename(requested));
   const [command, ...rest] = args;
   if (!((command === "init" && rest.length === 0) || (command === "register" && rest.length === 2) ||
-      (command === "setup" && rest.length === 0))) {
-    fail("Usage: waystation init | waystation register <slug> <repository> | waystation setup");
+      (command === "setup" && rest.length === 0) || (command === "refresh-repository" && rest.length === 1))) {
+    fail("Usage: waystation init | waystation register <slug> <repository> | waystation refresh-repository <slug> | waystation setup");
   }
   return { store, parent, command, rest };
 }
@@ -359,6 +396,7 @@ export function runLocked(args) {
   const { store, command, rest } = parseArgs(args);
   if (command === "init") init(store);
   else if (command === "setup") setupProjects(store);
+  else if (command === "refresh-repository") refreshRepository(store, rest[0]);
   else register(store, rest[0], rest[1]);
 }
 

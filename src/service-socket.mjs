@@ -1,69 +1,15 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { createServer } from "node:http";
-import { isIP } from "node:net";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withStoreLockTimeout } from "./store-init.mjs";
 import { orderWork, projectRecords, readIssues, storePath } from "./work-query.mjs";
+import { workIssue, workRow } from "./work-view.mjs";
+import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 
 const maxBody = 16 * 1024;
 const workerFile = fileURLToPath(import.meta.url);
-
-function identityValue(value) {
-  return typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\s,\x00-\x1f\x7f]/.test(value);
-}
-
-function tailscalePeer(ip) {
-  return new Promise((resolvePromise, reject) => {
-    execFile("tailscale", ["whois", "--json", "--proto=tcp", ip], {
-      timeout: 3000, maxBuffer: 64 * 1024, killSignal: "SIGKILL", windowsHide: true,
-    }, (error, stdout) => {
-      if (error) { reject(error); return; }
-      try {
-        const result = JSON.parse(stdout);
-        resolvePromise({ login: result?.UserProfile?.LoginName, deviceId: result?.Node?.StableID });
-      } catch (parseError) { reject(parseError); }
-    });
-  });
-}
-
-function admission(ingress) {
-  if (ingress === undefined) return null;
-  if (!ingress || typeof ingress !== "object" || Array.isArray(ingress)) throw new Error("Invalid ingress configuration");
-  if (ingress.mode === "local") {
-    if (Object.keys(ingress).some((key) => key !== "mode")) throw new Error("Local ingress cannot configure tailnet identity");
-    return null;
-  }
-  if (ingress.mode !== "tailscale" || !identityValue(ingress.login) ||
-      !Array.isArray(ingress.devices) || ingress.devices.length === 0 ||
-      ingress.devices.some((device) => !identityValue(device)) ||
-      (ingress.resolvePeer !== undefined && typeof ingress.resolvePeer !== "function") ||
-      Object.keys(ingress).some((key) => !["mode", "login", "devices", "resolvePeer"].includes(key))) {
-    throw new Error("Invalid tailscale ingress configuration");
-  }
-  const expectedLogin = ingress.login;
-  const devices = new Set(ingress.devices);
-  const resolvePeer = ingress.resolvePeer ?? tailscalePeer;
-  let active = 0;
-  return async (req) => {
-    const addresses = req.headersDistinct["x-forwarded-for"];
-    const logins = req.headersDistinct["tailscale-user-login"];
-    if (addresses?.length !== 1 || logins?.length !== 1) return false;
-    const ip = addresses[0];
-    if (!isIP(ip) || ip.includes("%") || !identityValue(logins[0]) || active >= 4) return false;
-    active++;
-    try {
-      const peer = await resolvePeer(ip);
-      return logins[0] === expectedLogin && peer?.login === expectedLogin &&
-        typeof peer.deviceId === "string" && devices.has(peer.deviceId);
-    } catch {
-      return false;
-    } finally {
-      active--;
-    }
-  };
-}
 
 function validateSocketPath(socket) {
   if (typeof socket !== "string" || !isAbsolute(socket) || socket.includes("\0") || resolve(socket) !== socket) {
@@ -129,14 +75,91 @@ function readBody(req, res, callback) {
   });
 }
 
-function work(store, project) {
+function resolveProject(projects, scope) {
+  if (scope.project) return projects.some(({ slug }) => slug === scope.project) ? scope.project : null;
+  const matches = projects.filter(({ github }) => github === scope.repository);
+  return matches.length > 1 ? false : matches[0]?.slug ?? null;
+}
+
+function work(store, scope) {
   return withStoreLockTimeout(store, () => {
     const projects = projectRecords(store);
-    if (!projects.some(({ slug }) => slug === project)) return null;
+    const project = resolveProject(projects, scope);
+    if (project === false) return { error: "repository_ambiguous" };
+    if (!project) return scope.repository ? { project: null, inProgress: [], ready: [] } : null;
     const result = orderWork(readIssues(store, projects), project);
-    const row = ({ id, name, priority, blocked }) => ({ id, name, priority, blocked });
-    return { project: result.project, inProgress: result.inProgress.map(row), ready: result.ready.map(row) };
+    return { project: result.project, inProgress: result.inProgress.map(workRow), ready: result.ready.map(workRow) };
   }, 3);
+}
+
+function issueWork(store, scope, id) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, scope);
+    if (project === false) return { error: "repository_ambiguous" };
+    if (!project) return { error: "project_unregistered" };
+    if (scope.repository && project !== scope.expectedProject) return { error: "issue_unavailable" };
+    const snapshot = orderWork(readIssues(store, projects), project);
+    const issue = workIssue(snapshot, store, id);
+    return issue ? { issue } : { error: "issue_unavailable" };
+  }, 3);
+}
+
+function selectionRegistry(options, projects) {
+  const { now = Date.now, ttlMs = 30_000, maxEntries = 512 } = options;
+  const entries = new Map();
+  const identifiers = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+  const validScope = (body) => typeof body.project === "string" &&
+    /^[a-z0-9]+$/.test(body.project) && body.project !== "global" &&
+    identifiers(body.coreId) && identifiers(body.terminalId);
+  const prune = (time) => {
+    for (const [key, entry] of entries) if (time >= entry.expiresAt) entries.delete(key);
+  };
+  return (route, body) => {
+    const report = route === "/v1/selection/report";
+    const keys = report
+      ? ["project", "coreId", "terminalId", "sessionId", "publisherId", "sequence"]
+      : ["project", "coreId", "terminalId"];
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).length !== keys.length || keys.some((key) => !Object.hasOwn(body, key)) ||
+        !validScope(body) || (report && (!identifiers(body.publisherId) ||
+          !(body.sessionId === null || identifiers(body.sessionId)) ||
+          !Number.isSafeInteger(body.sequence) || body.sequence < 0))) {
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+    if (!projects.has(body.project)) return { status: 404, body: { error: "project_unregistered" } };
+    const time = now();
+    if (!Number.isFinite(time)) return { status: 503, body: { error: "selection_unavailable" } };
+    prune(time);
+    const key = JSON.stringify([body.coreId, body.terminalId]);
+    const current = entries.get(key);
+    if (!report) {
+      const selection = current?.project === body.project && current.sessionId !== null
+        ? { project: current.project, coreId: body.coreId, terminalId: body.terminalId, sessionId: current.sessionId }
+        : null;
+      return { status: 200, body: { selection } };
+    }
+    if (current?.publisherId === body.publisherId && body.sequence <= current.sequence) {
+      return { status: 409, body: { error: "stale_sequence" } };
+    }
+    if (!current && entries.size >= maxEntries) return { status: 503, body: { error: "selection_capacity" } };
+    entries.set(key, {
+      project: body.project, sessionId: body.sessionId, publisherId: body.publisherId,
+      sequence: body.sequence, expiresAt: time + ttlMs,
+    });
+    return { status: 200, body: { ok: true } };
+  };
+}
+
+function validateSelection(options) {
+  if (options === undefined) return;
+  if (!options || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).some((key) => !["now", "ttlMs", "maxEntries"].includes(key)) ||
+      (options.now !== undefined && typeof options.now !== "function") ||
+      (options.ttlMs !== undefined && (!Number.isSafeInteger(options.ttlMs) || options.ttlMs < 1 || options.ttlMs > 86_400_000)) ||
+      (options.maxEntries !== undefined && (!Number.isSafeInteger(options.maxEntries) || options.maxEntries < 1 || options.maxEntries > 4096))) {
+    throw new Error("Invalid selection configuration");
+  }
 }
 
 // Each bounded worker uses the same lock and recovery path as local callers.
@@ -144,7 +167,7 @@ function work(store, project) {
 function workers(store) {
   const active = new Set();
   let stopping = false;
-  function run(operation, project) {
+  function run(operation, scope, id) {
     if (stopping || active.size >= 4) return { promise: Promise.reject(new Error("worker unavailable")), cancel() {} };
     const child = spawn(process.execPath, [workerFile, "--service-worker"], {
       detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
@@ -166,7 +189,7 @@ function workers(store) {
       child.stdio[4].on("error", (error) => { failure = error; cancel(); });
       child.on("message", (message) => {
         if (message?.type === "ready") {
-          child.send({ store, operation, project }, (error) => { if (error) { failure = error; cancel(); } });
+          child.send({ store, operation, scope, id }, (error) => { if (error) { failure = error; cancel(); } });
         } else if (message?.type === "result") {
           result = message;
           // Disarm only after all locked work has completed.
@@ -193,8 +216,12 @@ function workers(store) {
   };
 }
 
-export async function startService({ store: configuredStore, socket, signal, ingress }) {
-  const authorize = admission(ingress);
+export async function startService({ store: configuredStore, socket, signal, ingress, selection }) {
+  if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
+      !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
+    throw new Error("Invalid ingress configuration");
+  }
+  validateSelection(selection);
   const store = storePath(configuredStore);
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
@@ -208,33 +235,49 @@ export async function startService({ store: configuredStore, socket, signal, ing
   try {
     if (signal?.aborted) throw new Error("Service startup cancelled");
     ensureAbsent(socket);
-    await pool.run("startup").promise;
+    const projects = await pool.run("startup").promise;
+    const handleSelection = selection === undefined ? null : selectionRegistry(selection, new Set(projects));
     if (signal?.aborted) throw new Error("Service startup cancelled");
     server = createServer({ connectionsCheckingInterval: 1000 }, (req, res) => {
       if (req.method !== "POST") { reply(res, 405, { error: "method_not_allowed" }); return; }
       if (req.url === "/v1/issue/claim") { reply(res, 403, { error: "session_unassociated" }); return; }
-      if (req.url !== "/v1/work") { reply(res, 404, { error: "not_found" }); return; }
+      const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
+      const issueRoute = req.url === "/v1/work/issue";
+      if (req.url !== "/v1/work" && !issueRoute && !(selectionRoute && handleSelection)) {
+        reply(res, 404, { error: "not_found" }); return;
+      }
       if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
         reply(res, 415, { error: "json_required" }); return;
       }
       readBody(req, res, async (body) => {
+        if (selectionRoute) {
+          const result = handleSelection(req.url, body);
+          reply(res, result.status, result.body);
+          return;
+        }
+        const project = typeof body?.project === "string" && /^[a-z0-9]+$/.test(body.project) && body.project !== "global";
+        const repository = isCanonicalGitHubRepository(body?.repository);
+        const expectedProject = typeof body?.expectedProject === "string" &&
+          /^[a-z0-9]+$/.test(body.expectedProject) && body.expectedProject !== "global";
+        const expectedKeys = issueRoute && repository ? 3 : issueRoute ? 2 : 1;
         if (!body || typeof body !== "object" || Array.isArray(body) ||
-            Object.keys(body).length !== 1 || typeof body.project !== "string" ||
-            !/^[a-z0-9]+$/.test(body.project) || body.project === "global") {
+            Object.keys(body).length !== expectedKeys || project === repository ||
+            (issueRoute && repository && !expectedProject) ||
+            (issueRoute && (typeof body.id !== "string" || !/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(body.id)))) {
           reply(res, 400, { error: "invalid_request" }); return;
         }
-        if (authorize) {
-          const allowed = await authorize(req);
-          if (res.destroyed) return;
-          if (!allowed) { reply(res, 403, { error: "ingress_denied" }); return; }
-        }
-        const task = pool.run("work", body.project);
+        const scope = project ? { project: body.project } :
+          issueRoute ? { repository: body.repository, expectedProject: body.expectedProject } : { repository: body.repository };
+        const task = pool.run(issueRoute ? "issue" : "work", scope, body.id);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
         try {
           const result = await task.promise;
           if (res.destroyed) return;
-          if (!result) reply(res, 404, { error: "project_unregistered" });
+          if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
+          else if (issueRoute && result.error) reply(res, 404, { error: result.error });
+          else if (issueRoute) reply(res, 200, result.issue);
+          else if (!result) reply(res, 404, { error: "project_unregistered" });
           else reply(res, 200, result);
         } catch {
           if (!res.destroyed) reply(res, 503, { error: "read_failed" });
@@ -289,12 +332,13 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
   watchdog.stdout.once("data", () => {
     if (process.connected) process.send({ type: "ready" });
   });
-  process.once("message", ({ store, operation, project }) => {
+  process.once("message", ({ store, operation, scope, id }) => {
     let message;
     try {
       const value = operation === "startup"
-        ? withStoreLockTimeout(store, () => { projectRecords(store); return true; }, 3)
-        : operation === "work" ? work(store, project) : (() => { throw new Error("Invalid operation"); })();
+        ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug }) => slug), 3)
+        : operation === "work" ? work(store, scope)
+          : operation === "issue" ? issueWork(store, scope, id) : (() => { throw new Error("Invalid operation"); })();
       message = { type: "result", ok: true, value };
     } catch {
       message = { type: "result", ok: false };

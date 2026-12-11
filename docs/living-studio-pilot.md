@@ -6,12 +6,8 @@ boundary: HTTPS clients may read registered project work; session claims and
 mutations are not available in service mode. It does not implement or prove
 native Herdr attention delivery, Windows Herdr/OpenCode integration, or a
 complete Living Studio MVP.
-
-> **Compatibility blocker:** the current service launcher still enforces an
-> application-level login/device allowlist for tailnet ingress. The desired
-> pilot uses Tailscale Serve and tailnet policy as its sole access policy; that
-> requires a separate code change before this simplified recipe can run.
-> Do not work around this requirement by selecting local ingress.
+The Tailscale-only ingress policy is verified against disposable Unix-socket
+fixtures. No live Tailscale Serve or Windows verification has been performed.
 
 The Linux service and service-owned checkout are separate from this repository.
 Host-specific unit files and persistent Tailscale Serve configuration belong
@@ -28,16 +24,18 @@ of this rehearsal.
   `0600`. Tailscale's daemon runs with the privilege needed to dial the socket.
 - **Never point Tailscale Serve at a local-only service.** The private socket
   is not an authorization boundary against the privileged Tailscale daemon.
-  The service process must explicitly have `WAYSTATION_INGRESS=tailscale`
-  before any Serve mapping is enabled.
-  The launcher rejects omitted ingress; explicit
-  `WAYSTATION_INGRESS=local` is never an approved Serve target.
+  Explicit `WAYSTATION_INGRESS=tailscale` declares the service deployment
+  role; it does not create a second identity policy. The private socket is the
+  same either way. Reachability must be controlled by the approved Tailscale
+  Serve/tailnet policy. Explicit `WAYSTATION_INGRESS=local` is never an
+  approved Serve target.
 - Keep the HTTP service on that private Unix socket. Do not bind to a LAN or
   wildcard address, expose Funnel, grant clients filesystem access, broaden
   tailnet ACLs for convenience, or disable TLS verification.
-- Restrict reachability through the approved Tailscale Serve/tailnet policy.
-  Do not expose Funnel, broaden ACLs for convenience, or inject identity
-  headers.
+- Before exposing the endpoint, review the actual effective Tailscale Serve
+  configuration and tailnet policy for the intended clients. Do not collect
+  special per-user/device identity data or broaden policy to make the smoke
+  pass. This guide does not authorize live setup.
 - Before any live deployment, obtain user approval for the host, service
   identity, store, port, Tailscale Serve mapping, expected clients, and rollback
   window. Have a second operator review the target values.
@@ -59,7 +57,8 @@ The same dedicated service UID owns the scratch checkout and its sibling
 lock/journal files.
 `bin/waystation-service.mjs` requires `WAYSTATION_STORE` and
 `WAYSTATION_SOCKET`; ingress must be `local` or `tailscale`, and Tailscale
-ingress is required for a Serve target.
+ingress declares the deployment role. Tailscale policy is the sole client
+reachability check.
 
 For an approved pilot, start the service under its dedicated UID with explicit
 tailnet ingress. Substitute reviewed absolute paths and approved values; do
@@ -73,9 +72,10 @@ sudo -u waystation env \
   node '/path/to/the-waystation/bin/waystation-service.mjs'
 ```
 
-This launch block is **not runnable with the current launcher** until the
-compatibility blocker above is resolved separately. Do not add local ingress
-or otherwise bypass the current requirement.
+When upgrading from an older allowlist-based trial, first confirm the effective
+Tailscale policy is correct. Only then remove the discontinued application
+identity settings from the service environment/unit. The new launcher rejects
+those legacy settings rather than silently relaxing them.
 
 Record one exact unique port and socket target after approval. Then, in the
 authorized Tailscale admin context, expose that socket over HTTPS in the
@@ -111,7 +111,8 @@ Invoke-RestMethod -Method Post -Uri "$ServiceUrl/v1/work" `
   -ContentType 'application/json' -Body $Body
 ```
 
-Expected result for an authorized peer and registered fixture project:
+Expected result for a peer allowed by the effective Tailscale policy and a
+registered fixture project:
 
 ```json
 {
@@ -126,12 +127,6 @@ Fixture issues will populate the arrays with `{ "id", "name", "priority",
 the response contains only fixture work. A wrong project slug should return
 HTTP 404 (`project_unregistered`); HTTPS/certificate, DNS, or connection
 failures are connectivity/configuration failures, not authorization results.
-
-If useful, optionally verify the effective Tailscale policy from a client that
-is already excluded by the approved policy. Do not require a second user or
-device, alter ACLs, or spoof headers. The expected outcome is that the client
-cannot reach the endpoint; this is a network-policy check, not an application
-HTTP 403 expectation. Skip it if no already-excluded client is available.
 
 ## Optional OpenCode client check
 
@@ -150,23 +145,56 @@ opencode
 ```
 
 The explicit service mode and HTTPS URL prevent accidental local mode; do not
-set `WAYSTATION_SOCKET`. The plugin requires an HTTPS origin, explicit
-registered project slug, and trusted TLS certificate. In service mode,
-`waystation_work` is exposed as an OpenCode tool; the `/waystation-work` slash
-command and TUI sidebar/RPC path are unsupported because service-mode setup
-skips RPC registration. The HTTP smoke above needs no model calls; calling the
-tool through an OpenCode model would require a normal model turn, which is not
-part of the network smoke. Windows OpenCode plugin behavior is unverified.
+set `WAYSTATION_SOCKET`. The plugin requires an HTTPS origin, an explicit
+registered project slug, and a trusted TLS certificate. With the Waystation TUI
+plugin loaded, open **Project work** from the sidebar or command palette
+(`/waystation-work`). Select a ready or in-progress issue and press Enter to
+read its description and notes. The panel is read-only: it uses the configured
+service project, not the active terminal's repository, and shows an error
+instead of falling back to local work if the service is unreachable.
+
+The HTTP smoke and TUI work panel need no model calls. Invoking the separate
+`waystation_work` tool through a model is not part of this smoke. The
+service-backed work panel has been tested in an isolated Linux TUI; the panel
+itself has not been exercised on Windows.
+
+## Optional session-selection rehearsal
+
+The work-read pilot does not enable selection reporting. For a separate
+disposable rehearsal, set `WAYSTATION_SELECTION=1` on both the service and the
+service-mode OpenCode TUI launched inside Herdr. Keep the explicit
+`WAYSTATION_PROJECT` setting. This declares the report's project scope; it does
+not verify repository membership or authorize writes.
+
+From a client with the same service transport and project configured:
+
+```sh
+waystation selection --core "$CORE_ID" --terminal "$TERMINAL_ID"
+```
+
+Use the remote core's `id` from `hc machine ls` and the unprefixed terminal ID
+from its address in `hc ls` (for example, `t1` from `box/t1`). The command
+returns JSON with a selection or `null` for no fresh report; connection errors
+exit nonzero. There is one current selection per terminal, even across project
+switches. Reports expire after about 30 seconds without renewal. Restart the
+disposable service after registering additional fixture projects.
+
+The selection is advisory and kept in memory. It contains no transcript,
+grants no claim or issue authority, and does not relay or replay Herdr
+attention. Enabling it behind Serve allows any peer permitted to reach the
+endpoint to read and submit these identifiers. Obtain approval for that use
+separately; the Windows work-read pilot did not authorize it.
 
 ## Scope and rollback
 
-Current code has one HTTPS client read operation: `POST /v1/work`. URL mode
-requires an HTTPS origin and explicit project slug; it rejects non-HTTPS,
-conflicting socket transport, missing project, and untrusted TLS certificates.
-The current server still applies application-level identity allowlisting for
-tailnet ingress; removing that requirement is a separate code change needed for
-this pilot's desired policy model. Claim is rejected as unassociated, and issue
-claim/update routes are not service mutations. Thus a successful smoke is
+The HTTPS work API lists work with `POST /v1/work` and reads an issue's
+description and notes with `POST /v1/work/issue`. Detail is available only for
+issues currently in that registered project's work list. Keep the pilot store
+disposable: peers that can reach the endpoint can read those fixture details.
+URL mode requires an HTTPS origin and explicit project slug; it rejects
+non-HTTPS, conflicting socket transport, missing project, and untrusted TLS
+certificates. Claim is rejected as unassociated, and issue claim/update routes
+are not service mutations. Thus a successful smoke is
 not evidence of write support, OpenCode session association, native Herdr
 attention, reliable event delivery/reconnect, or end-to-end Windows agent
 support.
@@ -197,11 +225,10 @@ startup, or current test run is claimed by this document.
 
 - `bin/waystation-service.mjs` — environment parsing and service startup.
 - `src/service-socket.mjs` — private socket validation, `/v1/work`, Tailscale
-  peer lookup, login/device authorization, and rejection behavior.
+  ingress mode, and request behavior.
 - `src/service-client.mjs` — HTTPS-only URL validation, explicit project
   request, verified TLS, and response validation.
-- `tests/service-ingress.test.mjs` — identity denial and mutation rejection
-  fixtures.
+- `tests/service-ingress.test.mjs` — ingress and mutation behavior fixtures.
 - `tests/service-client-https.test.mjs` — HTTPS client, explicit project,
   invalid transport, and certificate verification fixtures.
 - Tailscale official CLI docs: <https://tailscale.com/docs/reference/tailscale-cli/serve>
