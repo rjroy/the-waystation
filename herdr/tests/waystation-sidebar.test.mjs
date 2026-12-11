@@ -143,7 +143,7 @@ async function host(state, target = mod) {
     shared: key => state.shared?.[key] ?? null,
     window: () => state.window === undefined ? { platform: "linux", active: true, visible: true } : state.window,
     run: (command, args) => calls.push({ command, args }),
-    setAgentOrder: () => null,
+    setAgentOrder: order => state.onAgentOrder?.([...order]),
     setShared: () => null,
     closeOverlay: () => null,
     openOverlay: args => calls.push({ command: "overlay", args }),
@@ -795,7 +795,8 @@ test("live rows classify native status, use titles, and focus the exact address"
     assert.ok(!working.includes(title), output);
   }
   assert.equal(working.split("Explore the garden").length - 1, 1, output);
-  assert.ok(!output.includes("Idle is not done"), output);
+  assert.doesNotMatch(attention, /Idle is not done/);
+  assert.match(working, /Idle is not done.*Idle/);
   assert.match(attention, /blocked|question/i);
   assert.match(attention, /unread/i);
   const row = clickable(tree, "Finished the draft");
@@ -842,7 +843,8 @@ test("activity sections fold independently, keep counts, and restore from the ra
   await toggle(h, "Collapse Possibilities");
   tree = h.view.render();
   assert.ok(!clickable(tree, "Explore the garden"));
-  assert.match(text(clickable(tree, "Expand Possibilities")), /\b1\b/);
+  assert.match(text(clickable(tree, "Expand Possibilities")), /\b2\b/);
+  assert.ok(clickable(tree, "Idle pinned"), "folding Possibilities keeps its pinned idle row");
   assert.deepEqual(h.calls, [], "folding must not acknowledge or focus anything");
 
   const rail = structuredClone(layout);
@@ -851,7 +853,7 @@ test("activity sections fold independently, keep counts, and restore from the ra
   const remounted = await host(state);
   tree = remounted.view.render();
   assert.ok(!clickable(tree, "Finished the draft") && !clickable(tree, "Explore the garden"));
-  assert.ok(clickable(tree, "Idle pinned"), "idle rail controls do not belong to either fold");
+  assert.ok(clickable(tree, "Idle pinned"), "the pinned idle row survives a folded-rail remount");
   await toggle(remounted, "Expand Ready for you");
   tree = remounted.view.render();
   assert.ok(!clickable(tree, "Explore the garden"));
@@ -886,6 +888,64 @@ test("pane-less live helpers peek at their exact address", { skip: !custom }, as
   assert.equal(calls.length, count);
 });
 
+test("a pinned live helper stays visible after parking and uses its exact peek and unpin address", { skip: !custom }, async () => {
+  const address = "remote/t2";
+  const owner = agent("remote/t1", "working", "Parent work");
+  const parked = {
+    address, parent: owner.address, state: "live", status: "idle", labels: { "herdr.pinned": "1" },
+    title: "Parked reviewer", program, app: "opencode",
+  };
+  const state = {
+    agents: [owner, { ...agent(address, "idle", parked.title), pinned: true }],
+    terminals: [parked], spaces: [],
+    machines: [{ name: "remote", layout: "ready" }],
+  };
+  const { view, calls, cx } = await host(state);
+  for (const section of ["Ready for you", "Possibilities"]) {
+    await clickable(view.render(), `Collapse ${section}`).click({}, cx);
+  }
+  assert.equal(actionableRows(view.render(), "Parked reviewer · Idle").length, 1);
+  state.agents = [owner]; // terminal.park removed the pane, not the terminal or its pin.
+
+  for (const [reported, displayed, ready] of [["idle", "Idle", false], ["error", "Blocked", true],
+    ["working", "Working", false], ["done", "Idle", false]]) {
+    parked.status = reported;
+    const tree = view.render();
+    const output = text(tree);
+    const split = output.indexOf("Possibilities");
+    assert.match(ready ? output.slice(0, split) : output.slice(split), /Parked reviewer/);
+    assert.equal(actionableRows(tree, `Parked reviewer · ${displayed}`).length, 1);
+    assert.doesNotMatch(output, /Unread/, "a raw done helper is not a native unread completion");
+  }
+
+  const expanded = view.render();
+  await clickable(expanded, "Unpin: Parked reviewer").click({}, cx);
+  assert.deepEqual(calls.map(({ command, args }) => [command, args?.terminal, args?.pinned]),
+    [["terminal.pin", address, false]]);
+
+  const rail = structuredClone(layout);
+  find(rail, "sidebar").size.px = 44;
+  state.layout = rail;
+  const tree = view.render();
+  const peek = actionableRows(tree, "Parked reviewer · Idle");
+  assert.equal(peek.length, 1);
+  await peek[0].click({}, cx);
+  await clickable(tree, "Unpin: Parked reviewer").click({}, cx);
+  assert.deepEqual(calls.slice(1).map(({ command, args }) => [command, args?.terminal, args?.pinned]),
+    [["terminal.peek", address, undefined], ["terminal.pin", address, false]]);
+
+  const count = calls.length;
+  for (const [live, parent, machine] of [[true, [], "ready"], [true, [owner], "unavailable"], [false, [owner], "ready"]]) {
+    state.terminals = live ? [parked] : [];
+    state.agents = parent;
+    state.machines[0].layout = machine;
+    assert.equal(actionableRows(view.render(), "Parked reviewer · Idle").length, 0);
+    await peek[0].click({}, cx);
+    await clickable(tree, "Unpin: Parked reviewer").click({}, cx);
+    assert.equal(calls.length, count, "stale actions cannot reach an unknown, unavailable, or gone helper");
+  }
+});
+
 test("raw helper error is blocked attention, while raw helper done stays hidden", { skip: !custom }, async () => {
   const state = {
     agents: [agent("remote/t1", "working", "Parent work", "Remote studio")],
@@ -916,7 +976,7 @@ test("raw helper error is blocked attention, while raw helper done stays hidden"
   assert.equal(calls.at(-1)?.args?.terminal, "remote/t2");
 });
 
-test("idle pane agents stay out of expanded sections but remain actionable on the rail", { skip: !custom }, async () => {
+test("pinned idle pane agents appear in Possibilities and idle rail actions stay available", { skip: !custom }, async () => {
   const rail = structuredClone(layout);
   find(rail, "sidebar").size.px = 44;
   const state = {
@@ -929,7 +989,8 @@ test("idle pane agents stay out of expanded sections but remain actionable on th
   };
   const { view, calls } = await host(state);
   const expanded = text(view.render());
-  assert.ok(!expanded.includes("Idle pinned") && !expanded.includes("Idle unpinned"), expanded);
+  assert.match(expanded, /Possibilities.*Idle pinned.*Idle/);
+  assert.doesNotMatch(expanded, /Idle unpinned/);
   state.layout = rail;
   const tree = view.render();
   const pinned = clickable(tree, "Idle pinned");
@@ -948,6 +1009,49 @@ test("idle pane agents stay out of expanded sections but remain actionable on th
   assert.equal(calls.at(-1)?.command, "terminal.pin");
   assert.equal(calls.at(-1)?.args?.terminal, "remote/t1");
   assert.equal(calls.at(-1)?.args?.pinned, false);
+});
+
+test("pinned agents stay visible across activity statuses with both sections folded", { skip: !custom }, async () => {
+  let order;
+  const pinned = { ...agent("remote/t7", "working", "Pinned routine"), pinned: true };
+  const state = {
+    agents: [agent("t1", "blocked", "Other alert"), agent("t2", "working", "Other work"), pinned],
+    terminals: [], spaces: [],
+    machines: [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }],
+    onAgentOrder: addresses => { order = addresses; },
+  };
+  const { view, cx, calls } = await host(state);
+  for (const title of ["Ready for you", "Possibilities"]) {
+    await clickable(view.render(), `Collapse ${title}`).click({}, cx);
+  }
+  let tree;
+  for (const [status, reason, inReady] of [["working", "Working", false], ["blocked", "Blocked", true],
+    ["done", "Unread", true], ["idle", "Idle", false]]) {
+    pinned.status = status;
+    tree = view.render();
+    const output = text(tree);
+    const split = output.indexOf("Possibilities");
+    const visibleSection = inReady ? output.slice(0, split) : output.slice(split);
+    assert.match(visibleSection, /Pinned routine/);
+    assert.equal(actionableRows(tree, `Pinned routine · ${reason}`).length, 1);
+    assert.doesNotMatch(output, /Other alert|Other work/);
+    assert.deepEqual(order.filter(address => address !== pinned.address), ["t1", "t2"]);
+  }
+
+  const rail = structuredClone(layout);
+  find(rail, "sidebar").size.px = 44;
+  state.layout = rail;
+  tree = view.render();
+  const idle = actionableRows(tree, "Pinned routine · Idle");
+  assert.equal(idle.length, 1);
+  await idle[0].click({}, cx);
+  await clickable(tree, "Unpin: Pinned routine").click({}, cx);
+  assert.deepEqual(calls.map(({ command, args }) => [command, args?.terminal, args?.pinned]),
+    [["pane.focus", "remote/t7", undefined], ["terminal.pin", "remote/t7", false]]);
+  pinned.pinned = false;
+  assert.equal(actionableRows(view.render(), "Pinned routine · Idle").length, 1, "ordinary idle rail row remains");
+  state.layout = layout;
+  assert.equal(actionableRows(view.render(), "Pinned routine · Idle").length, 0, "unpinned idle is no longer shown in expanded sections");
 });
 
 test("collapsed sidebar can restore its saved width", { skip: !custom }, async () => {

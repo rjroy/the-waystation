@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { agents, focused, layout, machines, run, setAgentOrder, shared, spaces, terminals, theme } from "herdr";
-import { activityRows } from "./activity.js";
+import { activityRows, inPossibilities } from "./activity.js";
 
 const SIDEBAR = "sidebar";
 const RAIL_LIMIT = 160;
@@ -45,14 +45,15 @@ function activate(address, pinned) {
   const current = snapshot(sidebarWidth() < RAIL_LIMIT).find(row => row.address === address);
   if (!current) return;
   if (pinned !== undefined) {
-    if (current.pane && current.pinned !== pinned) run("terminal.pin", { terminal: address, pinned });
+    if ((current.pane || current.pinned) && current.pinned !== pinned) run("terminal.pin", { terminal: address, pinned });
     return;
   }
   run(current.pane ? "pane.focus" : "terminal.peek", { terminal: address });
 }
 
 function statusColor(t, status) {
-  return (status === "blocked" ? t.blocked : status === "done" ? t.done : t.working) ?? t.accent;
+  return (status === "blocked" ? t.blocked : status === "done" ? t.done :
+    status === "idle" ? t.idle ?? t.muted : t.working) ?? t.accent;
 }
 
 function marker(t, status, compact = false) {
@@ -94,7 +95,7 @@ function expandedRow(t, row, narrow) {
     .child(v_flex().flex_1().min_w(0).child(title).child(subtitle));
 
   const line = h_flex().w_full().h(40).gap(1).flex_none().items_center().child(open);
-  if (row.pane) {
+  if (row.pane || row.pinned) {
     const label = row.pinned ? "Unpin" : "Pin";
     line.child(button(t, `waystation-pin-${row.address}`, `${label}: ${row.title}`, () => activate(row.address, !row.pinned))
       .w(narrow ? 22 : 25).h(28).flex_none().justify_center()
@@ -144,15 +145,17 @@ function sectionControl(t, group, collapsed, toggle, rail, narrow) {
     .child(chevron);
 }
 
+function sectionRows(rows, collapsed, renderRow) {
+  return rows.flatMap((row, index) => collapsed && !row.pinned ? [] : [renderRow(row, index)]);
+}
+
 function section(t, group, collapsed, toggle, narrow) {
-  const head = sectionControl(t, group, collapsed, toggle, false, narrow);
-  if (collapsed) return head;
   const { rows, empty } = group;
   return v_flex().flex_none()
-    .child(head)
-    .when(rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(5)
+    .child(sectionControl(t, group, collapsed, toggle, false, narrow))
+    .when(!collapsed && rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(5)
       .text_size(11.5).line_height("16px").text_color(t.muted).child(empty)))
-    .children(rows.map(row => expandedRow(t, row, narrow)));
+    .children(sectionRows(rows, collapsed, row => expandedRow(t, row, narrow)));
 }
 
 export default class WaystationActivity extends View {
@@ -183,10 +186,11 @@ export default class WaystationActivity extends View {
     setAgentOrder(rows.map(row => row.address));
 
     const ready = rows.filter(row => row.status === "blocked" || row.status === "done");
-    const working = rows.filter(row => row.status === "working");
+    const possibilities = rows.filter(inPossibilities);
     const sections = [
       { id: "ready", title: "Ready for you", rows: ready, status: ready[0]?.status ?? "blocked", empty: "Nothing needs your attention.", start: 0 },
-      { id: "possibilities", title: "Possibilities", rows: working, status: "working", empty: "No agents working.", start: ready.length },
+      { id: "possibilities", title: "Possibilities", rows: possibilities, status: possibilities[0]?.status ?? "working",
+        empty: "No agents working.", start: ready.length },
     ];
     const collapsed = this.sectionFolds();
     const toggle = id => (_e, cx) => this.toggleSection(id, cx);
@@ -198,9 +202,9 @@ export default class WaystationActivity extends View {
         const closed = collapsed.has(group.id);
         if (!group.rows.length && !closed) return [];
         const head = sectionControl(t, group, closed, toggle(group.id), true, true);
-        return closed ? [head] : [head, ...group.rows.map((row, index) => railRow(t, row, group.start + index))];
+        return [head, ...sectionRows(group.rows, closed, (row, index) => railRow(t, row, group.start + index))];
       });
-      const idleStart = ready.length + working.length;
+      const idleStart = ready.length + possibilities.length;
       const idle = rows.slice(idleStart);
       scroll.pt(4).children(activity)
         .when(activity.length > 0 && idle.length > 0,
