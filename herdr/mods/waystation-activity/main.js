@@ -125,17 +125,56 @@ function railRow(t, row, index) {
     .child(marker(t, row.status)));
 }
 
-function section(t, title, rows, empty, narrow) {
+function sectionControl(t, group, collapsed, toggle, rail, narrow) {
+  const { id, title, rows, status } = group;
+  const count = rows.length;
+  const label = `${collapsed ? "Expand" : "Collapse"} ${title} · ${count}`;
+  const chevron = svg(`${ICONS}/chevron-${collapsed ? "right" : "down"}.svg`).size(rail ? 9 : 11)
+    .flex_none().text_color(t.dim);
+  const control = button(t, `waystation-activity-fold-${id}`, label, toggle).flex_none().h(25);
+  if (rail) {
+    return h_flex().flex_none().justify_center().child(control.w(36).p(0).gap(2).justify_center()
+      .child(div().size(4).flex_none().rounded_full().bg(statusColor(t, status)))
+      .child(div().text_size(10).text_color(t.muted).child(count > 99 ? "99+" : String(count)))
+      .child(chevron));
+  }
+  return control.w_full().min_w(0).px(narrow ? 5 : 8).gap(6)
+    .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(title))
+    .child(div().flex_none().text_size(11.5).text_color(t.muted).child(String(count)))
+    .child(chevron);
+}
+
+function section(t, group, collapsed, toggle, narrow) {
+  const head = sectionControl(t, group, collapsed, toggle, false, narrow);
+  if (collapsed) return head;
+  const { rows, empty } = group;
   return v_flex().flex_none()
-    .child(h_flex().h(25).px(narrow ? 5 : 8).items_center().justify_between()
-      .child(div().text_size(12).font_semibold().text_color(t.foreground).child(title))
-      .child(div().text_size(11.5).text_color(t.muted).child(String(rows.length))))
+    .child(head)
     .when(rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(5)
       .text_size(11.5).line_height("16px").text_color(t.muted).child(empty)))
     .children(rows.map(row => expandedRow(t, row, narrow)));
 }
 
 export default class WaystationActivity extends View {
+  sectionFolds() {
+    const key = JSON.stringify(["activity.folded", shared("layout") ?? "waystation"]);
+    if (key !== this.foldKey) {
+      this.foldKey = key;
+      let saved;
+      try { saved = JSON.parse(localStorage.getItem(key) ?? "[]"); } catch {}
+      this.foldedSections = new Set(Array.isArray(saved) ? saved : []);
+    }
+    return this.foldedSections;
+  }
+
+  toggleSection(id, cx) {
+    const sections = this.sectionFolds();
+    if (sections.has(id)) sections.delete(id);
+    else sections.add(id);
+    try { localStorage.setItem(this.foldKey, JSON.stringify([...sections])); } catch {}
+    cx.notify();
+  }
+
   render() {
     const t = theme();
     const width = sidebarWidth();
@@ -145,15 +184,28 @@ export default class WaystationActivity extends View {
 
     const ready = rows.filter(row => row.status === "blocked" || row.status === "done");
     const working = rows.filter(row => row.status === "working");
+    const sections = [
+      { id: "ready", title: "Ready for you", rows: ready, status: ready[0]?.status ?? "blocked", empty: "Nothing needs your attention.", start: 0 },
+      { id: "possibilities", title: "Possibilities", rows: working, status: "working", empty: "No agents working.", start: ready.length },
+    ];
+    const collapsed = this.sectionFolds();
+    const toggle = id => (_e, cx) => this.toggleSection(id, cx);
     const scroll = v_flex().id("waystation-activity-scroll").flex_1().min_h(0)
       .overflow_y_scrollbar().mode("hover");
     const root = v_flex().size_full().min_h(0).bg(t.chrome);
     if (folded) {
-      const background = rows.slice(ready.length);
-      scroll.pt(4).children(ready.map((row, index) => railRow(t, row, index)))
-        .when(ready.length > 0 && background.length > 0,
+      const activity = sections.flatMap(group => {
+        const closed = collapsed.has(group.id);
+        if (!group.rows.length && !closed) return [];
+        const head = sectionControl(t, group, closed, toggle(group.id), true, true);
+        return closed ? [head] : [head, ...group.rows.map((row, index) => railRow(t, row, group.start + index))];
+      });
+      const idleStart = ready.length + working.length;
+      const idle = rows.slice(idleStart);
+      scroll.pt(4).children(activity)
+        .when(activity.length > 0 && idle.length > 0,
           el => el.child(div().h(1).mx(9).my(4).flex_none().bg(t.border)))
-        .children(background.map((row, index) => railRow(t, row, ready.length + index)));
+        .children(idle.map((row, index) => railRow(t, row, idleStart + index)));
       return root.child(scroll).child(h_flex().h(29).flex_none().items_center().justify_center().child(
         button(t, "waystation-expand-sidebar", "Expand sidebar", expandSidebar)
           .size(24).justify_center().text_color(t.muted).child(svg(`${ICONS}/sidebar.svg`).size(14))));
@@ -161,8 +213,7 @@ export default class WaystationActivity extends View {
 
     const narrow = width < 210;
     scroll.px(narrow ? 5 : 8).pt(5).pb(8).gap(7)
-      .child(section(t, "Ready for you", ready, "Nothing needs your attention.", narrow))
-      .child(section(t, "Possibilities", working, "No agents working.", narrow));
+      .children(sections.map(group => section(t, group, collapsed.has(group.id), toggle(group.id), narrow)));
     return root.child(scroll);
   }
 }

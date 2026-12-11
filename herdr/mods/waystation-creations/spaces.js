@@ -76,11 +76,11 @@ const luminance = hex => {
     .map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 };
-const letterMark = (name, fill, size, text) => h_flex().size(size).flex_none().rounded(5).bg(fill)
+const letterMark = (glyph, fill, size, text) => h_flex().size(size).flex_none().rounded(5).bg(fill)
   .items_center().justify_center().text_size(text).font_bold()
   // White on the strong colors; on a custom color, whichever of white or near-black reads better.
   .text_color(/^#[0-9a-f]{6}$/i.test(fill) && !Object.values(STRONG).includes(fill) && luminance(fill) > 0.18 ? "#1b1b1b" : "#ffffff")
-  .child(EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?"));
+  .child(glyph);
 
 const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)
   ? color : t[color ?? DEFAULT_COLOR] ?? t[DEFAULT_COLOR];
@@ -89,6 +89,17 @@ const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.t
 // Newer pictographs such as 🖥 may be drawn as emoji without VS16. A trailing
 // selector, modifier or joiner can signal that we matched only part of a glyph.
 const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
+
+const glyphFor = name => EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?");
+export const validMarkColor = color => typeof color === "string" &&
+  (PALETTE.some(([token]) => token === color) || /^#[0-9a-f]{6}$/i.test(color));
+export const spaceAppearance = (name, color) => ({ glyph: glyphFor(name), color: validMarkColor(color) ? color : DEFAULT_COLOR });
+
+export function closedSpaceMark(t, { glyph, color }) {
+  const fill = markFill(t, color);
+  return lettersOn() ? letterMark(glyph, fill, 18, 10.5) : EMOJI.test(glyph) ? div().text_size(13).child(glyph)
+    : div().size(10).rounded(3).bg(fill);
+}
 
 // A space speaks up only when something in it needs you.
 function glyph(status) {
@@ -105,8 +116,9 @@ export async function coreMachines() {
 }
 
 export class SpaceList {
-  constructor(cx, persist) {
+  constructor(cx, persist, onMachines) {
     this.persist = persist;
+    this.onMachines = onMachines;
     this.git = {}; // location key -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // location key -> when it was last looked at
     this.unsure = new Set(); // locations git couldn't answer for (a machine away)
@@ -209,6 +221,7 @@ export class SpaceList {
         if (known) {
           this.machines = known;
           this.machinesLoaded = true;
+          this.onMachines?.(known);
           // Another version may have re-paired the machine while this store was inactive.
           let repaired = false;
           for (const machine of known) {
@@ -360,12 +373,12 @@ export class SpaceList {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp, ms) {
+  ordered(sp, ms, live) {
     const { locations } = spaceLocations(sp, panes());
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
-      if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
+      if (!this.shown.has(w.id) && (live?.has(w.id) || key in this.git || now - (this.born[w.id] ??= now) > 1500))
         this.shown.add(w.id);
       return { w, i, g: this.git[key] ?? null };
     });
@@ -409,12 +422,13 @@ export class SpaceList {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors) {
-    const rows = this.ordered(sp, ms);
+  grouped(t, collapsed, sp, ms, colors, live) {
+    const rows = this.ordered(sp, ms, live);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
       const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+      const creation = live?.get(r.w.id);
+      return collapsed ? this.compact(r, t, fill, creation) : this.row(r, t, fill, fromIndex, sp, creation);
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -427,11 +441,6 @@ export class SpaceList {
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
-    if (!remote.length) {
-      if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
-    }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
@@ -440,11 +449,15 @@ export class SpaceList {
       const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
+      const waiting = loading(m);
+      // An empty remote still needs its own add action. Local creation has the global button.
+      const canAddRemote = m !== null && connected && ms.some(slot => slot.name === m && slot.layout === "ready");
+      if (!mine.length && !waiting && !rebuilt && !login && !canAddRemote) return [];
       const folded = this.folded.has(m);
       const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
-        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
+        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `Open · ${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "Open · This computer"))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
@@ -487,7 +500,7 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [waiting ? loadingRow(m) : cell(empty)])];
       const first = folded ? -1 : mine.findIndex(r => r.w.active);
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
@@ -524,9 +537,12 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, creation) {
     const on = w.active;
+    const project = creation?.title;
     const emoji = EMOJI.exec(w.name)?.[0];
+    const name = project ?? (emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name);
+    const label = project && project !== w.name ? `${project} · ${w.name}` : w.name;
     const letters = lettersOn();
     return v_flex()
       .relative()
@@ -536,6 +552,7 @@ export class SpaceList {
       .flex_none()
       .justify_center()
       .rounded(7)
+      .when(Boolean(project), (el) => el.accessibility_label(label).tooltip(label))
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
@@ -565,7 +582,7 @@ export class SpaceList {
         if (from !== null && over === w.id && from !== w.id) {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
+        } else if (from === w.id) this.select(w, creation, cx);
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
@@ -574,16 +591,23 @@ export class SpaceList {
           .gap(9)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+          .when(!tree && letters, el => el.child(letterMark(glyphFor(w.name), fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(name))
+          .child(g ? this.gitTail(g, tree, project ?? w.name, t) : div().flex_1()),
       );
   }
 
-  compact({ w }, t, fill) {
+  select(w, creation, cx) {
+    if (creation?.select) creation.select(cx);
+    else run("space.select", { id: w.id });
+  }
+
+  compact({ w }, t, fill, creation) {
+    const project = creation?.title;
     const emoji = EMOJI.exec(w.name)?.[0];
+    const label = project && project !== w.name ? `${project} · ${w.name}` : w.name;
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -594,18 +618,18 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click((_e, cx) => this.select(w, creation, cx))
       .on_mouse_down("right", () => this.menu(w))
-      .tooltip(w.name)
+      .tooltip(label)
+      .when(Boolean(project), (el) => el.accessibility_label(label))
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
+      .child(lettersOn() ? letterMark(glyphFor(w.name), fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  rows(t, collapsed, sp) {
-    const ms = machines();
+  colors(sp, ms) {
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
     // Absent spaces can be on a machine whose layout has not loaded yet.
@@ -629,6 +653,10 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    return colors;
+  }
+
+  rows(t, collapsed, sp, live, ms, colors) {
+    return this.grouped(t, collapsed, sp, ms, colors, live);
   }
 }
