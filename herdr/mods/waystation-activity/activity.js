@@ -1,9 +1,11 @@
 const PRIORITY = { blocked: 3, done: 2, working: 1, idle: 0 };
 const REASON = { blocked: "Blocked", done: "Unread", working: "Working", idle: "Idle" };
+export const inPossibilities = row => row.status === "working" || (row.status === "idle" && row.pinned);
 
 const word = value => typeof value === "string" ? value.trim() : "";
 const parts = values => values.filter(Boolean).join(" · ");
 const terminalId = address => address.slice(address.lastIndexOf("/") + 1);
+const terminalPinned = terminal => Boolean(terminal?.labels?.["herdr.pinned"]);
 
 function machineOf(address) {
   const slash = address.indexOf("/");
@@ -25,7 +27,7 @@ function titleOf(row, terminal, tab) {
 function attachDisambiguators(rows) {
   const groups = new Map();
   for (const row of rows) {
-    const key = JSON.stringify([row.status === "working", row.title, row.spaceName]);
+    const key = JSON.stringify([inPossibilities(row), row.title, row.spaceName]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
@@ -52,7 +54,8 @@ export function activityRows(agents, terminals, spaces, machines, selectedAgent,
 
   function add(agent, owner, terminal, pane, status = agent.status) {
     if (!Object.hasOwn(PRIORITY, status) || rows.has(agent.address)) return;
-    if (status === "idle" && !(includeIdle && pane)) return;
+    const pinned = pane ? Boolean(agent.pinned) : terminalPinned(terminal);
+    if (status === "idle" && !(pinned || (includeIdle && pane))) return;
     const machine = machineOf(agent.address);
     if (!ready.has(machine) || (terminal && terminal.state !== "live")) return;
     const spaceName = word(owner.space_name) || word(spaceById.get(owner.space)?.name);
@@ -61,7 +64,7 @@ export function activityRows(agents, terminals, spaces, machines, selectedAgent,
     const harness = word(agent.program?.name) || word(agent.app);
     rows.set(agent.address, {
       address: agent.address, pane, machine, title, reason, spaceName, harness,
-      status, pinned: Boolean(pane && agent.pinned),
+      status, pinned,
       focused: Boolean(agent.focused || selectedAgent === agent.address),
       program: agent.program, since: agent.since, seq: agent.seq,
       paneName: agent.pane_name, tab: owner.tab, tabIndex: owner.tab_index,
@@ -71,19 +74,22 @@ export function activityRows(agents, terminals, spaces, machines, selectedAgent,
   for (const agent of byAddress.values()) {
     if (agent.pane) add(agent, agent, terminalByAddress.get(agent.address), agent.pane);
   }
-  // The shipped list peeks at pane-less helpers. Their raw "done" is not native
-  // unread, and their status must not turn the parent's row into an attention item.
+  // Parking removes a pane, not the terminal's pin. A helper's raw "done" is
+  // idle rather than native unread, and never changes its owner's status.
   for (const helper of terminalByAddress.values()) {
-    const status = helper.status === "error" ? "blocked" : helper.status;
+    const status = helper.status === "error" ? "blocked" : helper.status === "done" ? "idle" : helper.status;
     if (!helper.parent || byAddress.has(helper.address) || helper.state !== "live"
-      || (status !== "working" && status !== "blocked")) continue;
+      || !Object.hasOwn(PRIORITY, status) || (status === "idle" && !terminalPinned(helper))) continue;
     const seen = new Set([helper.address]);
     let parent = helper.parent;
     while (parent && !seen.has(parent)) {
       seen.add(parent);
       const owner = byAddress.get(parent);
       if (owner?.pane) {
-        add(helper, owner, helper, null, status);
+        const ownerTerminal = terminalByAddress.get(parent);
+        if (ready.has(machineOf(parent)) && (!ownerTerminal || ownerTerminal.state === "live")) {
+          add(helper, owner, helper, null, status);
+        }
         break;
       }
       parent = terminalByAddress.get(parent)?.parent;
