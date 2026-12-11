@@ -6,7 +6,7 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { creationCli } from "./creation-cli.js";
 import { LinkedProjects } from "./linked-projects.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
-import { observationCli } from "./observation-cli.js";
+import { layoutObservationAuthority, observationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
 import { ObservationSidebar } from "./observation-sidebar.js";
 import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
@@ -19,8 +19,14 @@ export default class SheetSide extends View {
     const persist = !checking();
     if (options?.observationDialog === true) {
       this.part = "observations";
-      const cli = persist && window()?.platform === "linux" && observationCli(options.creationCli, options.creationStore);
-      if (cli) this.observations = new Observations(cli, options, cx);
+      const authority = persist && observationAuthority(options, window()?.platform);
+      const current = () => sameObservationAuthority(authority, layoutObservationAuthority());
+      const cli = authority && (!options.observationBound && !authority.observationService || current()) &&
+        observationCli(authority, options.observationBound || authority.observationService ? current : undefined);
+      if (cli) this.observations = new Observations(cli, {
+        ...options, defaultProject: options.defaultProject ?? authority.observationService?.project,
+        authorityCurrent: options.observationBound || authority.observationService ? current : () => true,
+      }, cx);
       return;
     }
     this.part = options?.part ?? "spaces";

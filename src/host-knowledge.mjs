@@ -16,6 +16,20 @@ const change = {
   required: ["operation", "scope", "path"], additionalProperties: false,
 };
 const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
+export const knowledgeGetInput = object(address, ["scope", "path"]);
+export const knowledgePatchInput = object({ ...address, revision: text, content: text }, ["scope", "path", "revision", "content"]);
+export const knowledgeToolDefinitions = [
+  ["get", "Read knowledge at an explicitly named scope and path.", knowledgeGetInput],
+  ["add", "Add knowledge at an explicitly named scope and path.", object({ ...address, content: text }, ["scope", "path", "content"])],
+  ["patch", "Replace knowledge using its current revision.", knowledgePatchInput],
+  ["remove", "Remove knowledge using its current revision.", object({ ...address, revision: text }, ["scope", "path", "revision"])],
+  ["import", "Persist source as a pending project proposal and dispatch a curator.", object({ project: text, data: text }, ["project", "data"])],
+  ["proposal_get", "Read a proposal in the active project.", object({ proposal: text }, ["proposal"])],
+  ["proposal_edit", "Stage a candidate using the calling curator's assignment.", object({ ...grantFields, changes: { type: "array", items: change, minItems: 1, maxItems: 20 } }, ["proposal", "generation", "revision", "changes"])],
+  ["accept", "Accept the assigned exact candidate as an independent reviewer.", object(grantFields, ["proposal", "generation", "revision"])],
+  ["reject", "Reject the assigned exact candidate as an independent reviewer.", object({ ...grantFields, reason: text }, ["proposal", "generation", "revision", "reason"])],
+  ["redispatch", "Create a new host worker for a pending proposal role.", object({ proposal: text, role: { enum: ["curator", "reviewer"] } }, ["proposal", "role"])],
+];
 
 function locked(location, action) {
   const store = storePath(resolveStore());
@@ -136,19 +150,7 @@ async function dispatch(ctx, caller, proposalID, role) {
 }
 
 export function registerKnowledgeTools(ctx, editor) {
-  const tools = [
-    ["get", "Read knowledge at an explicitly named scope and path.", object(address, ["scope", "path"])],
-    ["add", "Add knowledge at an explicitly named scope and path.", object({ ...address, content: text }, ["scope", "path", "content"])],
-    ["patch", "Replace knowledge using its current revision.", object({ ...address, revision: text, content: text }, ["scope", "path", "revision", "content"])],
-    ["remove", "Remove knowledge using its current revision.", object({ ...address, revision: text }, ["scope", "path", "revision"])],
-    ["import", "Persist source as a pending project proposal and dispatch a curator.", object({ project: text, data: text }, ["project", "data"])],
-    ["proposal_get", "Read a proposal in the active project.", object({ proposal: text }, ["proposal"])],
-    ["proposal_edit", "Stage a candidate using the calling curator's assignment.", object({ ...grantFields, changes: { type: "array", items: change, minItems: 1, maxItems: 20 } }, ["proposal", "generation", "revision", "changes"])],
-    ["accept", "Accept the assigned exact candidate as an independent reviewer.", object(grantFields, ["proposal", "generation", "revision"])],
-    ["reject", "Reject the assigned exact candidate as an independent reviewer.", object({ ...grantFields, reason: text }, ["proposal", "generation", "revision", "reason"])],
-    ["redispatch", "Create a new host worker for a pending proposal role.", object({ proposal: text, role: { enum: ["curator", "reviewer"] } }, ["proposal", "role"])],
-  ];
-  for (const [name, description, input] of tools) {
+  for (const [name, description, input] of knowledgeToolDefinitions) {
     editor.add({
       name: `waystation_knowledge_${name}`, description, input,
       async execute(args, context) {

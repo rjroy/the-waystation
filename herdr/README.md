@@ -64,6 +64,37 @@ sandbox. Record the new source version with the copy. Keep the layout and
 the three mods together when rolling back to an earlier revision; use
 [Revert](#revert) to return to stock Herdr.
 
+### Configure Windows observation capture through the service
+
+Windows capture uses the `observationService` prop on the layout’s `spaces`
+block. `command` is the local native Node executable; `args` is the literal
+absolute path to the packaged Waystation CLI script. `url` must be an HTTPS
+origin, and `project` one registered project slug. The adapter runs the CLI
+locally with these values as argv flags; it does not pass `--store` or fall
+back to direct store access. Missing or invalid configuration disables capture.
+The checked-in layout has no service defaults: configure this only in the
+installed layout.
+
+```json
+{
+  "part": "spaces",
+  "observationService": {
+    "command": "C:\\Program Files\\nodejs\\node.exe",
+    "args": ["C:\\ProgramData\\Waystation\\bin\\waystation.mjs"],
+    "url": "https://waystation.example.ts.net",
+    "project": "orchard"
+  }
+}
+```
+
+The daemon must be started with `WAYSTATION_OBSERVATION_WRITE=1` to enable
+observation writes. Without it, existing read-only service deployments remain
+read-only. This setting does not authorize changing a live Serve endpoint, ACL,
+or store; obtain separate approval before any such change. The configuration
+and behavior are covered by
+[`herdr/tests/waystation-sidebar.test.mjs`](tests/waystation-sidebar.test.mjs).
+Separate native Windows acceptance is still outstanding.
+
 ### Enable automatic checkout recognition on the Linux authority
 
 In the **installed copy** of `layouts/waystation.json`, set these props on the

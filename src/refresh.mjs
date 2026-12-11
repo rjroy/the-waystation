@@ -1,17 +1,19 @@
-import { IssueNotFoundError, runIssueOperationLocked } from "./issue-store.mjs";
+import { IssueInputError, IssueNotFoundError, runIssueOperationLocked } from "./issue-store.mjs";
 import { assertOrdinaryWriter } from "./knowledge-authority.mjs";
 import { KnowledgeNotFoundError, readKnowledgeLocked } from "./knowledge-store.mjs";
 import { projectRecords, readSnapshot, storePath } from "./work-query.mjs";
-import { withStoreLock } from "./store-init.mjs";
+import { issueIdPattern, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
 
 const maxItems = 20;
 const maxKnowledgeBytes = 32 * 1024;
 const maxResponseBytes = 1024 * 1024;
 
+export class IssueScopeError extends Error {}
+
 function canonicalSlug(value) {
   if (typeof value !== "string" || !/^[A-Za-z0-9]+$/.test(value)) {
-    throw new Error("Invalid project or scope selector; expected an ASCII alphanumeric slug.");
+    throw new IssueInputError("Invalid project or scope selector; expected an ASCII alphanumeric slug.");
   }
   return value.toLowerCase();
 }
@@ -45,6 +47,13 @@ function knowledge(store, project, path) {
 
 // Session identity and location come only from the host, not tool arguments.
 export function sessionOperation(location, sessionID, operation, input) {
+  const store = storePath(resolveStore());
+  return withStoreLock(store, () =>
+    sessionOperationLocked(store, readSnapshot(store, location), sessionID, operation, input));
+}
+
+// The caller holds the store lock and supplies the already resolved active project.
+export function sessionOperationLocked(store, work, sessionID, operation, input) {
   const allowed = {
     get: ["id"], patch: ["id", "revision", "changes"],
     create: ["type", "name", "parent", "blocked_by", "priority", "status", "description", "notes", "project"],
@@ -57,15 +66,18 @@ export function sessionOperation(location, sessionID, operation, input) {
   };
   if (!allowed[operation] || !input || typeof input !== "object" || Array.isArray(input) ||
       Object.keys(input).some((key) => !allowed[operation].includes(key))) {
-    throw new Error("Invalid or unexpected session operation input.");
+    throw new IssueInputError("Invalid or unexpected session operation input.");
   }
   if (typeof sessionID !== "string" || !sessionID.trim()) throw new Error("Calling session identity unavailable.");
-  const store = storePath(resolveStore());
-  return withStoreLock(store, () => {
-    const work = readSnapshot(store, location);
     const scopedIssue = (id, project = work.project) => {
+      // A well-formed reference that cannot be an allocated ID is still missing
+      // for refresh, without changing issue-operation validation.
+      if (operation === "refresh" && typeof id === "string" &&
+          /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*(?![\s\S])/.test(id) && !issueIdPattern.test(id)) {
+        throw new IssueNotFoundError(id);
+      }
       const issue = runIssueOperationLocked(store, "get", { id });
-      if (issue.project !== project) throw new Error("Issue is outside the specified project scope.");
+      if (issue.project !== project) throw new IssueScopeError("Issue is outside the specified project scope.");
       return issue;
     };
     if (operation === "get") return scopedIssue(input.id);
@@ -85,7 +97,7 @@ export function sessionOperation(location, sessionID, operation, input) {
     }
     if (operation === "create") {
       if (input.project !== undefined && canonicalSlug(input.project) !== work.project) {
-        throw new Error("Create project must match the active project scope.");
+        throw new IssueInputError("Create project must match the active project scope.");
       }
       assertOrdinaryWriter(store, sessionID);
       return runIssueOperationLocked(store, "create", { ...input, project: work.project });
@@ -101,7 +113,7 @@ export function sessionOperation(location, sessionID, operation, input) {
       if (operation.startsWith("transfer-")) {
         const destination = canonicalSlug(input.destination);
         if (!projectRecords(store).some(({ slug }) => slug === destination)) {
-          throw new Error("Transfer requires a registered destination project.");
+          throw new IssueInputError("Transfer requires a registered destination project.");
         }
         return runIssueOperationLocked(store, operation, { ...input, destination });
       }
@@ -162,5 +174,4 @@ export function sessionOperation(location, sessionID, operation, input) {
       throw new Error("Refresh result exceeds the response size limit; request fewer or smaller records.");
     }
     return result;
-  });
 }

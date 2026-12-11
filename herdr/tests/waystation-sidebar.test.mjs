@@ -322,6 +322,232 @@ test("Observation does not grant CLI authority without trusted Linux opt-in", as
   }
 });
 
+const windowsObservationService = {
+  command: "C:\\Program Files\\nodejs\\node.exe",
+  args: ["C:\\Waystation Tools\\waystation.mjs"],
+  url: "https://waystation.example.test",
+  project: "orchard",
+};
+
+test("Windows observation capture uses the configured local service command and literal argv", async () => {
+  const service = windowsObservationService;
+  const configuredLayout = structuredClone(layout);
+  find(configuredLayout, "spaces").content.props = { part: "spaces", observationService: service };
+  const invocations = [];
+  const state = {
+    liveCreations: true, creationProps: { part: "observation-sidebar" }, layout: configuredLayout,
+    window: { platform: "windows", active: true, visible: true },
+    agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    exec: (file, args, options) => {
+      const argv = [...args];
+      invocations.push({ file, args: argv, options });
+      if (argv.includes("overview")) return json({ observations: [], total: 0 });
+      if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
+      if (argv.includes("list")) return json({ observations: [] });
+      if (argv.includes("create")) return json({ id: "obs-1", project: "orchard",
+        name: argv[argv.indexOf("--text") + 1], status: "observation", revision: "rev:created" });
+      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+    },
+  };
+  const sidebar = await host(state, "waystation-creations");
+  await sidebar.settle();
+  const add = clickable(sidebar.view.render(), "+ Observation");
+  assert.ok(add, "configured Windows service enables observation capture");
+  await add.click({}, sidebar.cx);
+  await sidebar.settle();
+  const overlay = sidebar.calls.find(call => call.command === "overlay");
+  assert.ok(overlay, "capture opens the observation dialog");
+  const dialog = await host({ ...state, creationProps: overlay.args.props }, "waystation-creations");
+  await dialog.settle();
+  let tree = dialog.view.render();
+  assert.equal(clickable(tree, "mill"), null, "other service projects cannot be selected");
+  const choice = clickable(tree, "orchard");
+  if (choice) {
+    await choice.click({}, dialog.cx);
+    await dialog.settle();
+    tree = dialog.view.render();
+  }
+  const input = findInput(tree, "Observation text");
+  assert.ok(input, "the configured project can capture an observation");
+  const draft = `  A "literal" $note & $(not a command)  `;
+  input.type(draft);
+  const save = clickable(dialog.view.render(), "Save observation");
+  assert.ok(save);
+  await save.click({}, dialog.cx);
+  await dialog.settle();
+  const create = invocations.find(call => call.args.includes("create"));
+  assert.ok(create, "capture invokes observation create");
+  assertFlag(create.args, "--project", "orchard");
+  assertFlag(create.args, "--text", draft);
+  for (const call of invocations) {
+    assert.equal(call.file, service.command);
+    assert.equal(call.options?.on, null, "service runs on the local Windows host");
+    assert.equal(Object.hasOwn(call.options, "env"), false, "Herdr exec does not support env injection");
+    assert.deepEqual(call.args.slice(0, 2), [...service.args, "observation"]);
+    assertFlag(call.args, "--service-url", service.url);
+    assertFlag(call.args, "--service-project", service.project);
+    assert.ok(!call.args.includes("--store"));
+  }
+  assert.deepEqual([...sidebar.calls, ...dialog.calls].filter(call => call.command !== "overlay"), [],
+    "capture does not use a terminal or launch an agent");
+});
+
+test("Invalid configured observation service never falls back to local authority", async t => {
+  for (const [name, service] of [
+    ["insecure URL", { ...windowsObservationService, url: "http://waystation.example.test" }],
+    ["URL path", { ...windowsObservationService, url: "https://waystation.example.test/base" }],
+    ["URL query", { ...windowsObservationService, url: "https://waystation.example.test?tenant=orchard" }],
+    ["numeric final hostname label", { ...windowsObservationService, url: "https://waystation.123" }],
+    ["missing project", { ...windowsObservationService, project: "" }],
+    ["invalid project", { ...windowsObservationService, project: "global" }],
+    ["invalid args", { ...windowsObservationService, args: "waystation.mjs" }],
+  ]) {
+    for (const platform of ["windows", "linux"]) {
+      await t.test(`${name} on ${platform}`, async () => {
+        const h = await observationHost({ platform, options: {
+          creationCli: "/opt/waystation", creationStore: "/tmp/store", observationService: service,
+        } });
+        await h.tick(1_000);
+        const add = clickable(h.view.render(), "+ Observation");
+        assert.equal(add, null, "invalid service must not expose capture");
+        assert.equal(h.calls.some(call => call.command === "overlay"), false);
+        assert.deepEqual(h.invocations, [], "invalid service config must not invoke local or remote authority");
+      });
+    }
+  }
+});
+
+test("Windows accepts a bracketed IPv6 HTTPS origin with a port", async () => {
+  const service = { ...windowsObservationService, url: "https://[2001:db8::1]:8443" };
+  const h = await observationHost({ platform: "windows", options: { observationService: service } });
+  assert.ok(clickable(h.view.render(), "+ Observation"), "valid IPv6 origin enables capture");
+  const read = h.invocations.find(call => call.args.includes("observation"));
+  assert.ok(read, "valid IPv6 origin reaches the configured service adapter");
+  assert.equal(read.file, service.command);
+  assertFlag(read.args, "--service-url", service.url);
+  assert.equal(read.on, null);
+});
+
+test("A confirmed create is not retried after observation authority changes and returns", async () => {
+  const serviceA = windowsObservationService;
+  const serviceB = { ...serviceA, url: "https://other.example.test" };
+  const configuredLayout = structuredClone(layout);
+  const spacesProps = find(configuredLayout, "spaces").content.props;
+  spacesProps.observationService = serviceA;
+  const draft = "A note saved while changing authority";
+  const previous = { id: "obs-1", project: "orchard", name: "Only in authority A",
+    status: "observation", revision: "rev:previous" };
+  const writes = [];
+  let resolveCreate;
+  const pendingCreate = new Promise(resolve => { resolveCreate = resolve; });
+  const state = {
+    liveCreations: true, creationProps: { observationDialog: true, observationBound: true,
+      observationService: serviceA }, layout: configuredLayout,
+    window: { platform: "windows", active: true, visible: true },
+    agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    exec: (_file, args) => {
+      const argv = [...args];
+      if (argv.includes("projects")) return json({ projects: ["orchard"] });
+      if (argv.includes("list")) return json({ observations: [previous] });
+      if (argv.includes("create")) {
+        writes.push(argv);
+        return writes.length === 1 ? pendingCreate : json({ ...previous, id: "obs-2", name: draft });
+      }
+      throw new Error(`Unexpected exec: ${argv.join(" ")}`);
+    },
+  };
+  const dialog = await host(state, "waystation-creations");
+  await dialog.settle();
+  const choice = clickable(dialog.view.render(), "orchard");
+  if (choice && !findInput(dialog.view.render(), "Observation text")) {
+    await choice.click({}, dialog.cx);
+    await dialog.settle();
+  }
+  assert.match(text(dialog.view.render()), /Only in authority A/);
+  const input = findInput(dialog.view.render(), "Observation text");
+  assert.ok(input);
+  input.type(draft);
+  const save = clickable(dialog.view.render(), "Save observation");
+  assert.ok(save);
+  await save.click({}, dialog.cx);
+  assert.equal(writes.length, 1, "first create was dispatched before the authority change");
+  spacesProps.observationService = serviceB;
+  resolveCreate(json({ ...previous, id: "obs-2", name: draft, revision: "rev:created" }));
+  await dialog.settle();
+  const changedTree = dialog.view.render();
+  const staleRowVisible = text(changedTree).includes("Only in authority A");
+  spacesProps.observationService = serviceA;
+  const restoredTree = dialog.view.render();
+  const confirmedShownAsFailure = /can.t save|failed|retry/i.test(`${text(changedTree)} ${text(restoredTree)}`);
+  const retry = clickable(restoredTree, "Save observation");
+  if (retry) {
+    await retry.click({}, dialog.cx);
+    await dialog.settle();
+  }
+  assert.deepEqual({ writes: writes.length, staleRowVisible, confirmedShownAsFailure },
+    { writes: 1, staleRowVisible: false, confirmedShownAsFailure: false },
+    "confirmed A create must not become a retryable failure or leak A rows while B is current");
+});
+
+test("Unknown create outcome remains visible after the observation authority changes", async () => {
+  const serviceA = windowsObservationService;
+  const serviceB = { ...serviceA, url: "https://other.example.test" };
+  const configuredLayout = structuredClone(layout);
+  const spacesProps = find(configuredLayout, "spaces").content.props;
+  spacesProps.observationService = serviceA;
+  const draft = "Private pending observation";
+  const previous = { id: "obs-1", project: "orchard", name: "Only in authority A",
+    status: "observation", revision: "rev:previous" };
+  let resolveCreate;
+  const pendingCreate = new Promise(resolve => { resolveCreate = resolve; });
+  const writes = [];
+  const state = {
+    liveCreations: true, creationProps: { observationDialog: true, observationBound: true,
+      observationService: serviceA }, layout: configuredLayout,
+    window: { platform: "windows", active: true, visible: true },
+    agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    exec: (_file, args) => {
+      const argv = [...args];
+      if (argv.includes("projects")) return json({ projects: ["orchard"] });
+      if (argv.includes("list")) return json({ observations: [previous] });
+      if (argv.includes("create")) {
+        writes.push(argv);
+        return pendingCreate;
+      }
+      throw new Error(`Unexpected exec: ${argv.join(" ")}`);
+    },
+  };
+  const dialog = await host(state, "waystation-creations");
+  await dialog.settle();
+  const choice = clickable(dialog.view.render(), "orchard");
+  if (choice && !findInput(dialog.view.render(), "Observation text")) {
+    await choice.click({}, dialog.cx);
+    await dialog.settle();
+  }
+  assert.match(text(dialog.view.render()), /Only in authority A/);
+  const input = findInput(dialog.view.render(), "Observation text");
+  assert.ok(input);
+  input.type(draft);
+  const save = clickable(dialog.view.render(), "Save observation");
+  assert.ok(save);
+  await save.click({}, dialog.cx);
+  assert.equal(writes.length, 1, "A create was dispatched before the configuration changed");
+  spacesProps.observationService = serviceB;
+  resolveCreate({ code: 1, stdout: "", stderr: "observation write outcome unknown" });
+  await dialog.settle();
+  await dialog.tick(1_000);
+  const changedTree = dialog.view.render();
+  const message = text(changedTree);
+  assert.equal(writes.length, 1, "unknown outcome must not trigger an automatic second create");
+  assert.doesNotMatch(message, /Only in authority A|Private pending observation|waystation\.example\.test/,
+    "the changed-authority view must not expose old rows or draft");
+  assert.match(message, /unknown|uncertain|may (?:have|not have)/i,
+    "the dialog must disclose the uncertain outcome before closing");
+  assert.match(message, /check|review|verify/i, "tell the user to check before trying again");
+  assert.match(message, /before|again/i, "make the check-before-retry guidance explicit");
+  assert.ok(clickable(changedTree, "Done"), "the warning is visible before the user closes the dialog");
+});
+
 test("Observation dialog obtains registered projects and loads selected observation details through CLI", async () => {
   const h = await observationHost();
   const action = clickable(h.view.render(), "Observation");

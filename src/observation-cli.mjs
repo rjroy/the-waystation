@@ -3,6 +3,7 @@ import { readObservationOverviewLocked, runIssueOperationLocked } from "./issue-
 import { resolveStore } from "./store-config.mjs";
 import { withStoreLock } from "./store-init.mjs";
 import { projectRecords, storePath } from "./work-query.mjs";
+import { serviceEnvironment, serviceMode, serviceObservation } from "./service-client.mjs";
 
 function invalid(message) {
   throw new Error(`Invalid observation ${message}`);
@@ -15,20 +16,40 @@ function text(value) {
   return value;
 }
 
-export function runObservation(args) {
+export async function runObservation(args) {
   let explicitStore;
-  if (args[0] === "--store") {
-    explicitStore = args[1];
-    if (typeof explicitStore !== "string" || !isAbsolute(explicitStore)) invalid("store; expected an absolute path");
-    args = args.slice(2);
-  }
   let summary = false;
-  if (args[0] === "--format") {
-    if (args[1] !== "summary") invalid("format; expected summary");
-    summary = true;
+  const options = new Map();
+  while (["--store", "--format", "--service-url", "--service-project"].includes(args[0])) {
+    const [flag, value] = args;
+    if (options.has(flag) || typeof value !== "string" || value.startsWith("--")) invalid("option");
+    options.set(flag, value);
     args = args.slice(2);
   }
-  const [operation, ...options] = args;
+  if (options.has("--store")) {
+    explicitStore = options.get("--store");
+    if (!isAbsolute(explicitStore)) invalid("store; expected an absolute path");
+  }
+  if (options.has("--format")) {
+    if (options.get("--format") !== "summary") invalid("format; expected summary");
+    summary = true;
+  }
+  const hasUrl = options.has("--service-url");
+  const hasProject = options.has("--service-project");
+  if (hasUrl !== hasProject) invalid("service options; --service-url and --service-project are required together");
+  if (hasUrl && explicitStore !== undefined) invalid("store; service options do not allow a store override");
+  let env = process.env;
+  if (hasUrl) {
+    const serviceUrl = options.get("--service-url");
+    const project = options.get("--service-project");
+    if (env.WAYSTATION_SOCKET !== undefined || env.WAYSTATION_MODE === "local" ||
+        (env.WAYSTATION_URL !== undefined && env.WAYSTATION_URL !== serviceUrl) ||
+        (env.WAYSTATION_PROJECT !== undefined && env.WAYSTATION_PROJECT !== project)) {
+      invalid("service options conflict with the environment");
+    }
+    env = serviceEnvironment({ serviceUrl, project }, env);
+  }
+  const [operation, ...operationOptions] = args;
   const required = {
     projects: [],
     overview: [],
@@ -37,11 +58,11 @@ export function runObservation(args) {
     create: ["--project", "--text"],
     patch: ["--project", "--id", "--revision"],
   };
-  if (!Object.hasOwn(required, operation) || options.length % 2 !== 0) invalid("command or options");
+  if (!Object.hasOwn(required, operation) || operationOptions.length % 2 !== 0) invalid("command or options");
   const allowed = new Set([...required[operation], ...(operation === "patch" ? ["--text", "--status"] : [])]);
   const flags = new Map();
-  for (let i = 0; i < options.length; i += 2) {
-    const [flag, value] = options.slice(i, i + 2);
+  for (let i = 0; i < operationOptions.length; i += 2) {
+    const [flag, value] = operationOptions.slice(i, i + 2);
     if (!allowed.has(flag) || flags.has(flag)) invalid("option");
     flags.set(flag, value);
   }
@@ -52,8 +73,17 @@ export function runObservation(args) {
   if (flags.has("--text")) text(flags.get("--text"));
   if (flags.has("--status") && !["open", "closed"].includes(flags.get("--status"))) invalid("status");
 
-  const store = storePath(explicitStore ?? resolveStore());
-  const result = withStoreLock(store, () => {
+  const remote = serviceMode(env);
+  if (remote && explicitStore !== undefined) invalid("store; service mode does not allow a store override");
+  const result = remote ? await serviceObservation(operation, {
+    ...(flags.has("--project") ? { project: flags.get("--project") } : {}),
+    ...(flags.has("--id") ? { id: flags.get("--id") } : {}),
+    ...(flags.has("--revision") ? { revision: flags.get("--revision") } : {}),
+    ...(flags.has("--text") ? { text: flags.get("--text") } : {}),
+    ...(flags.has("--status") ? { status: flags.get("--status") } : {}),
+  }, env) : (() => {
+    const store = storePath(explicitStore ?? resolveStore());
+    return withStoreLock(store, () => {
     if (operation === "overview") return readObservationOverviewLocked(store);
     const projects = projectRecords(store).map(({ slug }) => slug).sort();
     if (operation === "projects") return { projects };
@@ -77,7 +107,8 @@ export function runObservation(args) {
       ...(flags.has("--status") ? { status: flags.get("--status") } : {}),
     };
     return runIssueOperationLocked(store, "patch", { id, revision: flags.get("--revision"), changes });
-  });
+    });
+  })();
   if (!summary || operation === "projects" || operation === "overview") return result;
   const projectRow = ({ id, project, name, status, revision }) => ({ id, project, name, status, revision });
   return operation === "list"

@@ -4,7 +4,7 @@ import { layout, openOverlay, run, shared, window } from "herdr";
 import { creationCli } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
-import { observationCli } from "./observation-cli.js";
+import { layoutObservationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
 import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
 import { findNode } from "./sidebar.js";
 
@@ -13,17 +13,8 @@ const COLLAPSED_HEIGHT = 32;
 const DEFAULT_HEIGHT = 168;
 const REFRESH_INTERVAL = 30_000;
 
-function authorityFrom(root) {
-  const content = findNode(root, "spaces")?.content;
-  if (content?.mod !== "waystation-creations" || content.props?.part !== "spaces") return null;
-  const { creationCli: command, creationStore } = content.props;
-  if (typeof command !== "string" || (creationStore !== undefined && typeof creationStore !== "string")) return null;
-  return { creationCli: command, ...(creationStore === undefined ? {} : { creationStore }) };
-}
-
-const sameAuthority = (a, b) => a === b || (a && b && a.creationCli === b.creationCli && a.creationStore === b.creationStore);
 const visible = root => !findNode(root, "sidebar")?.hidden && !findNode(root, BLOCK)?.hidden;
-const active = win => win?.platform === "linux" && win.active !== false && win.visible !== false;
+const active = win => ["linux", "windows"].includes(win?.platform) && win.active !== false && win.visible !== false;
 
 function button(t, id, label, handler) {
   return Button.new(id).flex().h(25).flex_none().min_w(0).items_center().rounded(6).border(1)
@@ -47,10 +38,10 @@ export class ObservationSidebar {
     if (!active(window())) { this.wasActive = false; return; }
     const root = layout();
     if (!visible(root)) { this.wasActive = false; return; }
-    const authority = authorityFrom(root);
-    if (!sameAuthority(authority, this.authority)) {
+    const authority = layoutObservationAuthority();
+    if (!sameObservationAuthority(authority, this.authority)) {
       this.authority = authority;
-      const cli = authority && observationCli(authority.creationCli, authority.creationStore);
+      const cli = authority && observationCli(authority, () => sameObservationAuthority(authority, layoutObservationAuthority()));
       this.scope = cli ? { authority, cli } : null;
       this.capture?.deadline.cancel();
       this.capture = null;
@@ -65,7 +56,7 @@ export class ObservationSidebar {
 
   isCurrent(scope, root = layout()) {
     return !this.closed && this.scope === scope && visible(root) &&
-      window()?.platform === "linux" && sameAuthority(scope.authority, authorityFrom(root));
+      sameObservationAuthority(scope.authority, layoutObservationAuthority());
   }
 
   refresh(scope, cx) {
@@ -96,11 +87,12 @@ export class ObservationSidebar {
   open(scope, target = {}) {
     if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
     openOverlay({ mod: "waystation-creations", kind: "dialog", modal: true, width: 560, height: 440,
-      props: { observationDialog: true, ...scope.authority, ...target } });
+      props: { observationDialog: true, observationBound: true, ...scope.authority, ...target } });
   }
 
   add(scope, cx) {
     if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
+    if (scope.authority.observationService) { this.open(scope); return; }
     const choice = focusedCheckout();
     if (!choice) { this.open(scope); return; }
     const request = {};
@@ -156,6 +148,11 @@ export class ObservationSidebar {
   }
 
   render(t, root, narrow) {
+    // Drop cached rows even if the timer has not visited the changed layout.
+    if (this.scope && !sameObservationAuthority(this.scope.authority, layoutObservationAuthority())) {
+      this.scope = null;
+      this.authority = null;
+    }
     const block = findNode(root, BLOCK);
     const collapsed = (block?.size?.px ?? DEFAULT_HEIGHT) <= COLLAPSED_HEIGHT;
     const scope = this.scope && this.isCurrent(this.scope, root) ? this.scope : null;

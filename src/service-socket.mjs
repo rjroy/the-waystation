@@ -1,12 +1,22 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withStoreLockTimeout } from "./store-init.mjs";
+import { issueIdPattern, withStoreLockTimeout } from "./store-init.mjs";
 import { orderWork, projectRecords, readIssues, storePath } from "./work-query.mjs";
 import { workIssue, workRow } from "./work-view.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
+import { observationOperationLocked } from "./observation-operation.mjs";
+import { IssueScopeError, sessionOperationLocked } from "./refresh.mjs";
+import { IssueClaimConflictError, IssueInputError, IssueNotFoundError, IssueRevisionConflictError,
+  IssueTransferConflictError } from "./issue-store.mjs";
+import { assertOrdinaryWriter, OrdinaryWriterDeniedError, ReviewWorkerDeniedError, WorkerAlreadyEnrolledError } from "./knowledge-authority.mjs";
+import { KnowledgeConflictError, KnowledgeGrantDeniedError, KnowledgeNotFoundError, KnowledgeProposalUnavailableError,
+  KnowledgeRevisionConflictError, dispatchKnowledgeLocked, readKnowledgeLocked, runKnowledgeOperationLocked } from "./knowledge-store.mjs";
+import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-host-auth.mjs";
+import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 
 const maxBody = 16 * 1024;
 const workerFile = fileURLToPath(import.meta.url);
@@ -48,7 +58,7 @@ function reply(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function readBody(req, res, callback) {
+function readBody(req, res, callback, limit = maxBody) {
   let size = 0;
   const chunks = [];
   const timer = setTimeout(() => {
@@ -60,7 +70,7 @@ function readBody(req, res, callback) {
   req.on("error", clear);
   req.on("data", (chunk) => {
     size += chunk.length;
-    if (size > maxBody) {
+    if (size > limit) {
       clear();
       reply(res, 413, { error: "body_too_large" });
       req.destroy();
@@ -69,8 +79,16 @@ function readBody(req, res, callback) {
   req.once("end", () => {
     clear();
     let body;
-    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+    let nonfinite = false;
+    try {
+      const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+      body = JSON.parse(source, (_key, value) => {
+        if (typeof value === "number" && !Number.isFinite(value)) nonfinite = true;
+        return value;
+      });
+    }
     catch { reply(res, 400, { error: "invalid_json" }); return; }
+    if (nonfinite) { reply(res, 400, { error: "invalid_request" }); return; }
     callback(body);
   });
 }
@@ -102,6 +120,240 @@ function issueWork(store, scope, id) {
     const snapshot = orderWork(readIssues(store, projects), project);
     const issue = workIssue(snapshot, store, id);
     return issue ? { issue } : { error: "issue_unavailable" };
+  }, 3);
+}
+
+const issueArguments = {
+  get: ["id"], find: ["query", "targetProject"],
+  create: ["type", "name", "parent", "blocked_by", "priority", "status", "description", "notes"],
+  patch: ["id", "revision", "changes"], claim: ["id"],
+  release: ["id", "epoch", "generation"], takeover: ["id", "previousSession", "epoch", "generation"],
+  "transfer-preview": ["id", "destination"], "transfer-confirm": ["id", "destination", "token"],
+};
+const issueRequired = {
+  get: ["id"], find: [], create: ["type", "name"], patch: ["id", "revision", "changes"],
+  claim: ["id"], release: ["id", "epoch", "generation"],
+  takeover: ["id", "previousSession", "epoch", "generation"],
+  "transfer-preview": ["id", "destination"], "transfer-confirm": ["id", "destination", "token"],
+};
+const slug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
+const sessionAssertion = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}(?![\s\S])/.test(value);
+// Historical CLI claims accept any nonblank string as their stored owner.
+const storedSession = (value) => typeof value === "string" && !!value.trim();
+
+const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const referenceId = (value) => typeof value === "string" &&
+  /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*(?![\s\S])/.test(value);
+
+function refreshRequest(body) {
+  if (!plainObject(body)) return null;
+  const project = validKnowledgeScope(body.project) && body.project !== "global";
+  const repository = isCanonicalGitHubRepository(body.repository);
+  const scopeKeys = project ? ["project"] : ["repository", "expectedProject"];
+  const fields = ["issueIds", "knowledgePaths", "issueRefs", "knowledgeRefs"];
+  if (project === repository || (!project && (!validKnowledgeScope(body.expectedProject) || body.expectedProject === "global")) ||
+      Object.keys(body).some((key) => ![...scopeKeys, ...fields].includes(key))) return null;
+  const input = {};
+  let count = 0;
+  for (const field of fields) {
+    if (!Object.hasOwn(body, field)) continue;
+    if (!Array.isArray(body[field])) return null;
+    count += body[field].length;
+    input[field] = body[field];
+  }
+  if (count > 20 ||
+      input.issueIds?.some((id) => !referenceId(id)) ||
+      input.knowledgePaths?.some((path) => !validKnowledgePath(path)) ||
+      input.issueRefs?.some((ref) => !plainObject(ref) || Object.keys(ref).length !== 2 ||
+        !validKnowledgeScope(ref.project) || ref.project === "global" || !referenceId(ref.id)) ||
+      input.knowledgeRefs?.some((ref) => !plainObject(ref) || Object.keys(ref).length !== 2 ||
+        !validKnowledgeScope(ref.scope) || !validKnowledgePath(ref.path))) return null;
+  return { scope: project ? { project: body.project } : { repository: body.repository, expectedProject: body.expectedProject }, input };
+}
+
+function knowledgeRead(store, request) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    if (request.scope !== "global" && !projects.some(({ slug }) => slug === request.scope)) {
+      return { status: 404, body: { error: "project_unregistered" } };
+    }
+    try {
+      return { status: 200, body: readKnowledgeLocked(store, request) };
+    } catch (error) {
+      if (error instanceof KnowledgeNotFoundError) return { status: 404, body: { error: "knowledge_unavailable" } };
+      throw error;
+    }
+  }, 3);
+}
+
+const exactFields = (value, fields) => plainObject(value) && Object.keys(value).length === fields.length &&
+  fields.every((field) => Object.hasOwn(value, field));
+const hostText = (value, limit) => typeof value === "string" && Buffer.byteLength(value) <= limit &&
+  Buffer.from(value).toString("utf8") === value;
+const hostRevision = (value) => typeof value === "string" && /^[a-f0-9]{64}(?![\s\S])/.test(value);
+
+function hostChange(input, operation, proposal = false) {
+  const fields = [...(proposal ? ["operation"] : []), "scope", "path",
+    ...(operation === "add" ? [] : ["revision"]), ...(operation === "remove" ? [] : ["content"])];
+  return exactFields(input, fields) && validKnowledgeScope(input.scope) && validKnowledgePath(input.path) &&
+    (operation === "add" || hostRevision(input.revision)) &&
+    (operation === "remove" || hostText(input.content, 32 * 1024));
+}
+
+function hostKnowledgeRequest(operation, body) {
+  if (!plainObject(body) || Object.keys(body).length !== 2 || !plainObject(body.caller) ||
+      Object.keys(body.caller).length !== 2 || !sessionAssertion(body.caller.session) ||
+      !plainObject(body.caller.scope) || !plainObject(body.input)) return null;
+  const scope = body.caller.scope;
+  const project = validKnowledgeScope(scope.project) && scope.project !== "global";
+  const repository = isCanonicalGitHubRepository(scope.repository);
+  if (project === repository ||
+      (project && (Object.keys(scope).length !== 1 || !Object.hasOwn(scope, "project"))) ||
+      (repository && (Object.keys(scope).length !== 2 || !Object.hasOwn(scope, "expectedProject") ||
+        !validKnowledgeScope(scope.expectedProject) || scope.expectedProject === "global"))) return null;
+  const input = body.input;
+  if (operation === "dispatch-bind") {
+    if (!exactFields(input, ["reservation"]) || typeof input.reservation !== "string" ||
+        !/^[A-Za-z0-9_-]{43}(?![\s\S])/.test(input.reservation)) return null;
+  } else if (["dispatch-prepare", "dispatch-check"].includes(operation)) {
+    const fields = ["proposal", "role", "workerSession", ...(operation === "dispatch-check" ? ["generation", "revision"] : [])];
+    if (!exactFields(input, fields) || typeof input.proposal !== "string" || !uuidPattern.test(input.proposal) ||
+        !["curator", "reviewer"].includes(input.role) || !sessionAssertion(input.workerSession) ||
+        (operation === "dispatch-check" && (!Number.isSafeInteger(input.generation) || input.generation < 1 ||
+          !hostRevision(input.revision)))) return null;
+  } else if (["add", "patch", "remove"].includes(operation)) {
+    if (!hostChange(input, operation)) return null;
+  } else if (operation === "import") {
+    if (!exactFields(input, ["project", "data"]) || !validKnowledgeScope(input.project) ||
+        input.project === "global" || !hostText(input.data, 4 * 1024 * 1024) || !input.data.trim()) return null;
+  } else {
+    const fields = ["proposal", ...(operation === "proposal-get" ? [] : ["generation", "revision"]),
+      ...(operation === "proposal-edit" ? ["changes"] : []), ...(operation === "reject" ? ["reason"] : [])];
+    if (!exactFields(input, fields) || typeof input.proposal !== "string" || !uuidPattern.test(input.proposal) ||
+        (operation !== "proposal-get" && (!Number.isSafeInteger(input.generation) || input.generation < 1 ||
+          !hostRevision(input.revision))) ||
+        (operation === "reject" && (!hostText(input.reason, 4096) || !input.reason.trim()))) return null;
+    if (operation === "proposal-edit" &&
+        (!Array.isArray(input.changes) || !input.changes.length || input.changes.length > 20 ||
+          input.changes.some((change) => !plainObject(change) || !["add", "patch", "remove"].includes(change.operation) ||
+            !hostChange(change, change.operation, true)))) return null;
+    if (operation === "proposal-edit") {
+      const paths = input.changes.map(({ path }) => path).sort();
+      if (paths.some((path, index) => index > 0 && (path === paths[index - 1] || path.startsWith(`${paths[index - 1]}/`)))) return null;
+    }
+  }
+  return { caller: { session: body.caller.session, scope }, input };
+}
+
+function hostKnowledgeOperation(store, operation, request) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, request.caller.scope);
+    if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    if (request.caller.scope.repository && project !== request.caller.scope.expectedProject) {
+      return { status: 404, body: { error: "project_unavailable" } };
+    }
+    if (["add", "patch", "remove"].includes(operation) && request.input.scope !== "global" &&
+        !projects.some(({ slug }) => slug === request.input.scope)) {
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+    if ((operation === "import" && request.input.project !== project) ||
+        (operation === "proposal-edit" && request.input.changes.some((change) => change.scope !== project))) {
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+    try {
+      if (operation.startsWith("dispatch-")) {
+        return { status: 200, body: dispatchKnowledgeLocked(store, operation, {
+          input: request.input, project, caller: request.caller.session, host: request.host, snapshot: request.snapshot,
+        }) };
+      }
+      if (["add", "patch", "remove", "import"].includes(operation)) assertOrdinaryWriter(store, request.caller.session);
+      const sessionID = `host:${request.host}:${request.caller.session}`;
+      return { status: 200, body: runKnowledgeOperationLocked(store, operation, request.input, { sessionID, expectedProject: project }) };
+    } catch (error) {
+      if (error instanceof OrdinaryWriterDeniedError || error instanceof ReviewWorkerDeniedError ||
+          error instanceof KnowledgeGrantDeniedError) return { status: 403, body: { error: "write_forbidden" } };
+      if (error instanceof KnowledgeProposalUnavailableError) return { status: 404, body: { error: "proposal_unavailable" } };
+      if (error instanceof KnowledgeRevisionConflictError) return { status: 409, body: { error: "revision_conflict" } };
+      if (error instanceof KnowledgeConflictError) return { status: 409, body: { error: "knowledge_conflict" } };
+      if (error instanceof WorkerAlreadyEnrolledError) return { status: 409, body: { error: "worker_already_enrolled" } };
+      throw error;
+    }
+  }, 3);
+}
+
+function refreshRead(store, request) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, request.scope);
+    if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    if (request.scope.repository && project !== request.scope.expectedProject) {
+      return { status: 404, body: { error: "project_unavailable" } };
+    }
+    const registered = new Set(projects.map(({ slug }) => slug));
+    if (request.input.issueRefs?.some(({ project: target }) => !registered.has(target)) ||
+        request.input.knowledgeRefs?.some(({ scope }) => scope !== "global" && !registered.has(scope))) {
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+    const snapshot = orderWork(readIssues(store, projects), project);
+    try {
+      return { status: 200, body: sessionOperationLocked(store, snapshot, "service-read", "refresh", request.input) };
+    } catch (error) {
+      if (error instanceof IssueScopeError) return { status: 404, body: { error: "issue_unavailable" } };
+      throw error;
+    }
+  }, 3);
+}
+
+function issueRequest(operation, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const project = slug(body.project);
+  const repository = isCanonicalGitHubRepository(body.repository);
+  const scopeKeys = project ? ["project"] : ["repository", "expectedProject"];
+  const allowed = new Set([...scopeKeys, "session", ...issueArguments[operation]]);
+  if (project === repository || (!project && !slug(body.expectedProject)) ||
+      Object.keys(body).some((key) => !allowed.has(key)) ||
+      issueRequired[operation].some((key) => !Object.hasOwn(body, key)) ||
+      (body.session !== undefined && !sessionAssertion(body.session)) ||
+      (Object.hasOwn(body, "id") && (typeof body.id !== "string" || !issueIdPattern.test(body.id))) ||
+      (Object.hasOwn(body, "targetProject") && !slug(body.targetProject)) ||
+      (Object.hasOwn(body, "destination") && !slug(body.destination)) ||
+      (Object.hasOwn(body, "previousSession") && !storedSession(body.previousSession)) ||
+      (Object.hasOwn(body, "generation") && (!Number.isSafeInteger(body.generation) || body.generation < 1)) ||
+      (Object.hasOwn(body, "changes") && (!body.changes || typeof body.changes !== "object" ||
+        Array.isArray(body.changes) || Object.keys(body.changes).some((key) =>
+          !["name", "type", "parent", "blocked_by", "priority", "status", "description", "notes"].includes(key))))) return null;
+  const scope = project ? { project: body.project } : { repository: body.repository, expectedProject: body.expectedProject };
+  const input = {};
+  for (const key of issueArguments[operation]) {
+    if (Object.hasOwn(body, key)) input[key === "targetProject" ? "project" : key] = body[key];
+  }
+  return { scope, input, session: body.session };
+}
+
+function applicationIssue(store, operation, request) {
+  return withStoreLockTimeout(store, () => {
+    const project = resolveProject(projectRecords(store), request.scope);
+    if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    if (request.scope.repository && project !== request.scope.expectedProject) {
+      return { status: 404, body: { error: "issue_unavailable" } };
+    }
+    try {
+      return { status: 200, body: sessionOperationLocked(store, { project }, request.session ?? "service-read", operation, request.input) };
+    } catch (error) {
+      let status, code;
+      if (error instanceof IssueNotFoundError || error instanceof IssueScopeError) [status, code] = [404, "issue_unavailable"];
+      else if (error instanceof IssueClaimConflictError) [status, code] = [409, "claim_conflict"];
+      else if (error instanceof IssueRevisionConflictError) [status, code] = [409, "revision_conflict"];
+      else if (error instanceof IssueTransferConflictError) [status, code] = [409, "transfer_conflict"];
+      else if (error instanceof OrdinaryWriterDeniedError) [status, code] = [403, "write_forbidden"];
+      else if (error instanceof IssueInputError) [status, code] = [400, "invalid_request"];
+      else throw error;
+      return { status, body: { error: code } };
+    }
   }, 3);
 }
 
@@ -151,6 +403,33 @@ function selectionRegistry(options, projects) {
   };
 }
 
+function dispatchReservations() {
+  const reservations = new Map();
+  const scopeKey = (scope) => JSON.stringify([scope.project ?? null, scope.repository ?? null, scope.expectedProject ?? null]);
+  const prune = () => {
+    const now = Date.now();
+    for (const [key, value] of reservations) if (value.expires <= now) reservations.delete(key);
+  };
+  return {
+    available() { prune(); return reservations.size < 256; },
+    create(host, caller, input, snapshot) {
+      prune();
+      if (reservations.size >= 256) return null;
+      let key;
+      do { key = randomBytes(32).toString("base64url"); } while (reservations.has(key));
+      reservations.set(key, { host, session: caller.session, scope: scopeKey(caller.scope), input, snapshot, expires: Date.now() + 120_000 });
+      return key;
+    },
+    consume(key, host, caller) {
+      prune();
+      const entry = reservations.get(key);
+      if (!entry || entry.host !== host || entry.session !== caller.session || entry.scope !== scopeKey(caller.scope)) return null;
+      reservations.delete(key);
+      return entry;
+    },
+  };
+}
+
 function validateSelection(options) {
   if (options === undefined) return;
   if (!options || typeof options !== "object" || Array.isArray(options) ||
@@ -167,7 +446,7 @@ function validateSelection(options) {
 function workers(store) {
   const active = new Set();
   let stopping = false;
-  function run(operation, scope, id) {
+  function run(operation, scope, id, request) {
     if (stopping || active.size >= 4) return { promise: Promise.reject(new Error("worker unavailable")), cancel() {} };
     const child = spawn(process.execPath, [workerFile, "--service-worker"], {
       detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
@@ -189,7 +468,7 @@ function workers(store) {
       child.stdio[4].on("error", (error) => { failure = error; cancel(); });
       child.on("message", (message) => {
         if (message?.type === "ready") {
-          child.send({ store, operation, scope, id }, (error) => { if (error) { failure = error; cancel(); } });
+          child.send({ store, operation, scope, id, request }, (error) => { if (error) { failure = error; cancel(); } });
         } else if (message?.type === "result") {
           result = message;
           // Disarm only after all locked work has completed.
@@ -216,12 +495,19 @@ function workers(store) {
   };
 }
 
-export async function startService({ store: configuredStore, socket, signal, ingress, selection }) {
+export async function startService({ store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts }) {
   if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
       !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
     throw new Error("Invalid ingress configuration");
   }
   validateSelection(selection);
+  if (observationWrite !== undefined && typeof observationWrite !== "boolean") {
+    throw new Error("Invalid observation write configuration");
+  }
+  if (applicationWrite !== undefined && typeof applicationWrite !== "boolean") {
+    throw new Error("Invalid application write configuration");
+  }
+  const hosts = validateKnowledgeHosts(knowledgeHosts);
   const store = storePath(configuredStore);
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
@@ -237,22 +523,158 @@ export async function startService({ store: configuredStore, socket, signal, ing
     ensureAbsent(socket);
     const projects = await pool.run("startup").promise;
     const handleSelection = selection === undefined ? null : selectionRegistry(selection, new Set(projects));
+    const reservations = dispatchReservations();
+    let heavyKnowledgeRequests = 0;
     if (signal?.aborted) throw new Error("Service startup cancelled");
     server = createServer({ connectionsCheckingInterval: 1000 }, (req, res) => {
       if (req.method !== "POST") { reply(res, 405, { error: "method_not_allowed" }); return; }
-      if (req.url === "/v1/issue/claim") { reply(res, 403, { error: "session_unassociated" }); return; }
+      if (req.url === "/v1/issue/claim" && applicationWrite !== true) { reply(res, 403, { error: "session_unassociated" }); return; }
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
-      if (req.url !== "/v1/work" && !issueRoute && !(selectionRoute && handleSelection)) {
+      const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
+      const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" : null;
+      const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
+      const observation = /^\/v1\/observation\/(overview|list|get|create|patch)$/.exec(req.url)?.[1];
+      if (req.url !== "/v1/work" && !issueRoute && !applicationIssueRoute && !readRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
+      }
+      let host;
+      if (hostOperation) {
+        if (applicationWrite !== true || !hosts?.size) { reply(res, 403, { error: "write_disabled" }); return; }
+        host = authenticateKnowledgeHost(req.headers.authorization, hosts);
+        if (!host) { reply(res, 401, { error: "unauthorized" }); return; }
       }
       if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
         reply(res, 415, { error: "json_required" }); return;
       }
+      if (["import", "proposal-edit", "proposal-get", "accept", "reject"].includes(hostOperation)) {
+        if (heavyKnowledgeRequests >= 2) {
+          res.setHeader("connection", "close");
+          reply(res, 503, { error: "service_busy" });
+          req.resume();
+          return;
+        }
+        heavyKnowledgeRequests++;
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          heavyKnowledgeRequests--;
+        };
+        res.once("finish", release);
+        res.once("close", release);
+      }
       readBody(req, res, async (body) => {
+        if (hostOperation) {
+          const request = hostKnowledgeRequest(hostOperation, body);
+          if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
+          if (hostOperation === "dispatch-prepare" && !reservations.available()) {
+            reply(res, 503, { error: "dispatch_capacity" }); return;
+          }
+          if (hostOperation === "dispatch-bind") {
+            const entry = reservations.consume(request.input.reservation, host, request.caller);
+            if (!entry) { reply(res, 403, { error: "reservation_unavailable" }); return; }
+            request.input = entry.input;
+            request.snapshot = entry.snapshot;
+          }
+          const task = pool.run(`knowledge-host/${hostOperation}`, undefined, undefined, { ...request, host });
+          const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const result = await task.promise;
+            if (hostOperation === "dispatch-prepare" && result.status === 200) {
+              if (res.destroyed) return;
+              const reservation = reservations.create(host, request.caller, request.input, result.body);
+              if (!reservation) { reply(res, 503, { error: "dispatch_capacity" }); return; }
+              reply(res, 200, { reservation });
+              return;
+            }
+            if (!res.destroyed) reply(res, result.status, result.body);
+          } catch {
+            if (!res.destroyed) reply(res, 503, { error: ["proposal-get", "dispatch-check"].includes(hostOperation) ? "read_failed" : "write_outcome_unknown" });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
+          return;
+        }
         if (selectionRoute) {
           const result = handleSelection(req.url, body);
           reply(res, result.status, result.body);
+          return;
+        }
+        if (readRoute) {
+          let request;
+          if (readRoute === "knowledge-get") {
+            if (plainObject(body) && Object.keys(body).length === 2 &&
+                validKnowledgeScope(body.scope) && validKnowledgePath(body.path)) {
+              request = { scope: body.scope, path: body.path };
+            }
+          } else request = refreshRequest(body);
+          if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
+          const task = pool.run(readRoute, undefined, undefined, request);
+          const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const result = await task.promise;
+            if (!res.destroyed) reply(res, result.status, result.body);
+          } catch {
+            if (!res.destroyed) reply(res, 503, { error: "read_failed" });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
+          return;
+        }
+        if (applicationIssueRoute) {
+          const write = !["get", "find", "transfer-preview"].includes(applicationIssueRoute);
+          if (write && applicationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
+          const request = issueRequest(applicationIssueRoute, body);
+          if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
+          if (write && !sessionAssertion(request.session)) { reply(res, 403, { error: "session_unassociated" }); return; }
+          const task = pool.run(`application-issue/${applicationIssueRoute}`, undefined, undefined, request);
+          const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const result = await task.promise;
+            if (!res.destroyed) reply(res, result.status, result.body);
+          } catch {
+            if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
+          return;
+        }
+        if (observation) {
+          const write = observation === "create" || observation === "patch";
+          if (write && observationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
+          const required = ["project", ...(["get", "patch"].includes(observation) ? ["id"] : []),
+            ...(observation === "create" ? ["text"] : []), ...(observation === "patch" ? ["revision"] : [])];
+          const allowed = new Set([...required, ...(observation === "patch" ? ["text", "status"] : []),
+            ...(observation === "list" ? ["after"] : [])]);
+          const validText = (value) => typeof value === "string" && !!value.trim() &&
+            !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value);
+          if (!body || typeof body !== "object" || Array.isArray(body) ||
+              Object.keys(body).some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(body, key)) ||
+              typeof body.project !== "string" || !/^[a-z0-9]+$/.test(body.project) || body.project === "global" ||
+              (Object.hasOwn(body, "id") && (typeof body.id !== "string" || !issueIdPattern.test(body.id))) ||
+              (Object.hasOwn(body, "after") && (typeof body.after !== "string" || !issueIdPattern.test(body.after))) ||
+              (Object.hasOwn(body, "revision") && (typeof body.revision !== "string" || !/^[a-f0-9]{64}$/.test(body.revision))) ||
+              (Object.hasOwn(body, "text") && !validText(body.text)) ||
+              (Object.hasOwn(body, "status") && !["open", "closed"].includes(body.status)) ||
+              (observation === "patch" && !Object.hasOwn(body, "text") && !Object.hasOwn(body, "status"))) {
+            reply(res, 400, { error: "invalid_request" }); return;
+          }
+          const task = pool.run(`observation/${observation}`, undefined, undefined, body);
+          const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const result = await task.promise;
+            if (!res.destroyed) reply(res, result.status, result.body);
+          } catch {
+            // A worker can be interrupted after publishing a recoverable journal.
+            if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
           return;
         }
         const project = typeof body?.project === "string" && /^[a-z0-9]+$/.test(body.project) && body.project !== "global";
@@ -284,7 +706,10 @@ export async function startService({ store: configuredStore, socket, signal, ing
         } finally {
           res.off("close", cancelOnClose);
         }
-      });
+      }, hostOperation === "import" ? 25 * 1024 * 1024 + 64 * 1024 :
+        hostOperation === "proposal-edit" ? 20 * 6 * 32 * 1024 + 64 * 1024 :
+          hostOperation === "reject" ? 6 * 4096 + maxBody :
+          ["add", "patch"].includes(hostOperation) ? 6 * 32 * 1024 + 16 * 1024 : maxBody);
     });
     server.headersTimeout = 5000;
     server.requestTimeout = 10000;
@@ -332,13 +757,22 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
   watchdog.stdout.once("data", () => {
     if (process.connected) process.send({ type: "ready" });
   });
-  process.once("message", ({ store, operation, scope, id }) => {
+  process.once("message", ({ store, operation, scope, id, request }) => {
     let message;
     try {
       const value = operation === "startup"
         ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug }) => slug), 3)
         : operation === "work" ? work(store, scope)
-          : operation === "issue" ? issueWork(store, scope, id) : (() => { throw new Error("Invalid operation"); })();
+          : operation === "issue" ? issueWork(store, scope, id)
+             : operation === "knowledge-get" ? knowledgeRead(store, request)
+             : /^knowledge-host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.test(operation)
+               ? hostKnowledgeOperation(store, operation.slice(15), request)
+            : operation === "refresh" ? refreshRead(store, request)
+            : /^application-issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.test(operation)
+              ? applicationIssue(store, operation.slice(18), request)
+            : /^observation\/(overview|list|get|create|patch)$/.test(operation)
+              ? withStoreLockTimeout(store, () => observationOperationLocked(store, operation.slice(12), request), 3)
+              : (() => { throw new Error("Invalid operation"); })();
       message = { type: "result", ok: true, value };
     } catch {
       message = { type: "result", ok: false };

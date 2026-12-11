@@ -14,7 +14,11 @@ const legacySeparators = ["\n<!-- projman:notes -->\n", "\n<!-- waystation:notes
 const currentDivider = /^\n<!-- waystation:notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const dividerPattern = /^\n<!-- (?:waystation|projman):notes:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n$/;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const invalid = (message) => { throw new Error(`Invalid ${message}`); };
+export class IssueInputError extends Error {}
+export class IssueRevisionConflictError extends Error {}
+export class IssueClaimConflictError extends Error {}
+export class IssueTransferConflictError extends Error {}
+const invalid = (message) => { throw new IssueInputError(`Invalid ${message}`); };
 
 export class IssueNotFoundError extends Error {
   constructor(id) {
@@ -245,7 +249,8 @@ export function readObservationOverviewLocked(store) {
 }
 
 function getIssue(state, id) {
-  if (typeof id !== "string" || !issueIdPattern.test(id)) invalid(`issue ${id}`);
+  if (typeof id !== "string") invalid("issue ID");
+  if (!issueIdPattern.test(id)) invalid(`issue ${id}`);
   if (!state.records.has(id)) throw new IssueNotFoundError(id);
   return state.records.get(id);
 }
@@ -301,6 +306,7 @@ function create(store, state, request) {
   assertAllocatorContinuity(store, state.issued);
   const status = request.status === undefined ? "open" : request.status;
   if (!["open", "observation"].includes(status)) invalid("initial issue status");
+  if (request.parent != null && typeof request.parent !== "string") invalid("parent");
   const issue = {
     id: nextId(state, request.project, request.parent ?? null),
     project: request.project, type: request.type, name: request.name,
@@ -321,7 +327,7 @@ function create(store, state, request) {
 
 function patch(store, state, request) {
   const current = getIssue(state, request.id);
-  if (typeof request.revision !== "string" || request.revision !== current.revision) throw new Error(`Revision conflict: current revision ${current.revision}`);
+  if (typeof request.revision !== "string" || request.revision !== current.revision) throw new IssueRevisionConflictError(`Revision conflict: current revision ${current.revision}`);
   if (!request.changes || typeof request.changes !== "object" || Array.isArray(request.changes)) invalid("changes");
   const allowed = new Set(["name", "type", "parent", "blocked_by", "priority", "status", "description", "notes"]);
   if (Object.keys(request.changes).some((key) => !allowed.has(key))) invalid("immutable or unsupported issue field");
@@ -349,13 +355,13 @@ function changeClaim(store, state, operation, request) {
   log("attempting %s issue=%s session=%j generation=%d epoch=%s", operation, current.id, session, current.claim_generation, epoch);
   if (operation === "claim-if-ready") {
     if (current.claim || !output(current, state.records).ready) {
-      throw new Error(`Claim conflict: ${JSON.stringify(current.claim)}; issue is not unclaimed and ready`);
+      throw new IssueClaimConflictError(`Claim conflict: ${JSON.stringify(current.claim)}; issue is not unclaimed and ready`);
     }
   } else {
     const expectedSession = operation === "takeover" ? request.previousSession : session;
     if (!current.claim || current.claim.session !== expectedSession || current.claim.generation !== request.generation ||
         current.claim.epoch !== request.epoch || request.epoch !== epoch) {
-      throw new Error("Claim conflict: the expected session, generation, or epoch no longer matches; reread the issue");
+      throw new IssueClaimConflictError("Claim conflict: the expected session, generation, or epoch no longer matches; reread the issue");
     }
   }
   const issue = operation === "release"
@@ -411,7 +417,7 @@ function transfer(store, state, operation, request) {
   if (supplied.length !== fingerprints.length + 1 || supplied[0] !== version ||
       supplied.slice(1).some((value) => !/^[0-9a-f]{64}$/.test(value))) invalid("transfer preview token");
   for (const [index, [label, value]] of fingerprints.entries()) {
-    if (supplied[index + 1] !== value) throw new Error(`Transfer preview conflict: ${label} changed; request a fresh preview`);
+    if (supplied[index + 1] !== value) throw new IssueTransferConflictError(`Transfer preview conflict: ${label} changed; request a fresh preview`);
   }
   const changes = preview.ids.map((id) => {
     const current = state.records.get(id);
@@ -430,7 +436,13 @@ function transfer(store, state, operation, request) {
 // Internal service entry point. The caller must hold the canonical store lock.
 export function runIssueOperationLocked(store, operation, request) {
   if (!request || typeof request !== "object" || Array.isArray(request)) invalid("request");
-  const state = readState(store);
+  let state;
+  try { state = readState(store); }
+  catch (error) {
+    // Invalid persisted state is not a client validation error.
+    if (error instanceof IssueInputError) throw new Error(error.message, { cause: error });
+    throw error;
+  }
   switch (operation) {
     case "create": return create(store, state, request);
     case "get": return output(getIssue(state, request.id), state.records);
