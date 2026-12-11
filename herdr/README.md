@@ -1,36 +1,35 @@
-# Living Studio — Herdr sidebar (Slice 1)
+# Living Studio: Herdr sidebar (Slice 1)
 
-A reversible, composition-only Herdr layout that adds the Living Studio
-identity to the sidebar header while reusing Herdr's shipped navigation
-unchanged. Source of truth for direction:
-`.lore/work/notes/the-waystation-design.md` (issue `thewaystation-wud`).
+Living Studio is a reversible Herdr layout. Its `living-studio-chrome` mod
+draws the approved A.5 mark and brand header. Its `living-studio-activity`
+mod replaces the generic Agents list in this layout only. See the
+[design brief](../.lore/work/notes/the-waystation-design.md).
 
-## What this slice is, and is not
+## What this slice does
 
-- Is: a separately named `living-studio` layout plus a small
-  `living-studio-chrome` header mod (A.5 mark, "The Living Studio" heading,
-  "Assume the Possible" supporting line under it).
-- Is not: a fork of any shipped mod. The shipped `sheet-side` (Spaces,
-  Agents, search/palette row, collapse-to-rail toggle, footer),
-  `sheet-tabs`, `sheet-pane`, and panel mods are reused unchanged, with
-  their layout node ids (`sidebar`, `sidebar-top`, `spaces`, `agents`,
-  `sidebar-footer`, `tabs`, `main`, `panel`, ...) preserved so keyboard
-  and agent navigation behave exactly as in `main`.
-- No Creations, Paused, or Observations UI: Herdr-app 0.1.21 Spaces are
-  terminal groupings that close with their last tab and have no persistent
-  Space-to-Creation association or paused state. The native "Spaces"
-  label and behavior stay; no separate local store is introduced.
-- No Waystation service is required, and ordinary terminal use has no
-  dependency on one.
+- **Ready for you** lists blocked agents before unread completions. **Possibilities**
+  lists working agents. Rows lead with the terminal title and open the exact
+  pane or peek at a pane-less helper. A helper's error counts as blocked,
+  but its raw `done` is not an unread completion. Herdr owns acknowledgement.
+- Native Spaces, search, tabs, terminal panes, ordinary shells, and settings
+  stay in place. Native agent shortcuts follow the displayed order. The folded
+  rail still opens idle pane agents and lets you unpin pinned rows.
+- Creations and Observations are planned, not part of this slice. Herdr-app
+  0.1.21 Spaces close with their last tab; there is no persistent
+  Space-to-Creation association or Paused group. No Waystation backend,
+  telemetry, or separate activity store is required.
 
 ## Files (the complete deployment manifest)
 
 ```text
 herdr/
-  README.md
   layouts/
     living-studio.json
   mods/
+    living-studio-activity/
+      activity.js
+      main.js
+      mod.json
     living-studio-chrome/
       main.js
       mod.json
@@ -45,62 +44,81 @@ herdr/
         SourceSans3-SemiBold.ttf
 ```
 
-Nothing outside these `living-studio*` paths is part of the slice. In
-particular, no shipped Herdr file (`layouts/main.json`, `mods/sheet-side/`,
+No shipped Herdr file (`layouts/main.json`, `mods/sheet-side/`,
 `mods/spaces/`, `mods/agents/`, `settings.json`, `keys.json`,
-`installed.json`) is modified. Herdr replaces shipped layouts/mods at
-startup, which is why this slice ships only uniquely named files.
+`installed.json`) needs to be edited. Herdr replaces shipped layouts
+and mods at startup, so this slice uses its own names.
 
-The layout is the shipped `main` layout with three changes: the new
-header block (`living-studio-header`, 72px, `window_drag`) as the first
-sidebar child above the untouched `sidebar-top` search row; a root look
-(dark `graphite` base with The Guide palette overrides, `ui_font`
-"Source Sans 3"); and the `space_marks` option default set to `letter`
-to match the current `main` choice in `settings.json` (layout options
-are saved per layout under `layouts.living-studio` and can be re-picked
-in Settings > Look). The palette is authored dark-first (Night surface,
-Parchment text); the theme picker can still override the base theme on
-this layout, so do not pick a light theme here. The terminal font is
-deliberately not set, so the
-terminal workspace keeps the incumbent monospace. The layout keeps
-`main`'s Settings preview (`mods/sheet-tabs/preview.svg`).
+The layout derives from shipped `main`. It adds `living-studio-header`
+above the native search row and points the existing `agents` block at
+`living-studio-activity`. It keeps the graphite base with The Guide palette,
+Source Sans 3 for the UI, lettered space marks by default, and the existing
+terminal font. Use a dark theme with this layout.
 
-## Deploy to `~/.config/herdr-app/`
+## Install and verify
 
-From the repository root:
+Start in an isolated shell at the repository root. Use a fresh Herdr home
+and core session with scratch XDG directories. Do not connect this sandbox
+to live remote machines.
 
 ```bash
-mkdir -p ~/.config/herdr-app/layouts ~/.config/herdr-app/mods/living-studio-chrome/fonts
+sandbox="$(mktemp -d)" || exit 1
+export HERDR_APP_HOME="$sandbox/herdr-app"
+export HC_SESSION="living-studio-${sandbox##*/}"
+export XDG_CONFIG_HOME="$sandbox/config" XDG_DATA_HOME="$sandbox/data"
+export XDG_STATE_HOME="$sandbox/state" XDG_CACHE_HOME="$sandbox/cache"
+unset HC_SOCKET
+```
 
-cp -f herdr/layouts/living-studio.json ~/.config/herdr-app/layouts/living-studio.json
+Copy the manifest from the repository root. Install both mods before the layout.
+
+```bash
+mkdir -p "$HERDR_APP_HOME/layouts" \
+         "$HERDR_APP_HOME/mods/living-studio-activity" \
+         "$HERDR_APP_HOME/mods/living-studio-chrome/fonts"
+cp -f herdr/mods/living-studio-activity/activity.js \
+      herdr/mods/living-studio-activity/main.js \
+      herdr/mods/living-studio-activity/mod.json \
+      "$HERDR_APP_HOME/mods/living-studio-activity/"
 cp -f herdr/mods/living-studio-chrome/main.js \
       herdr/mods/living-studio-chrome/mod.json \
       herdr/mods/living-studio-chrome/approved-a5.svg \
-      ~/.config/herdr-app/mods/living-studio-chrome/
+      "$HERDR_APP_HOME/mods/living-studio-chrome/"
 cp -f herdr/mods/living-studio-chrome/fonts/*.ttf \
       herdr/mods/living-studio-chrome/fonts/OFL-*.txt \
-      ~/.config/herdr-app/mods/living-studio-chrome/fonts/
+      "$HERDR_APP_HOME/mods/living-studio-chrome/fonts/"
+cp -f herdr/layouts/living-studio.json "$HERDR_APP_HOME/layouts/living-studio.json"
 ```
 
-Then check and switch (validate in an isolated `HERDR_APP_HOME` with a
-separate `HC_SESSION` first — substitute that home for
-`~/.config/herdr-app` in the copy steps above; do not switch the live
-layout until the isolated render has been inspected):
+Run the native checks on the copied mod folders, not on the repo folders.
+`check` writes `gpui-kit.d.ts` and `jsconfig.json` into those folders. Keep
+generated files out of the repo. The check loads a mod but does not prove
+that the layout renders and behaves correctly.
 
 ```bash
-herdr-app check ~/.config/herdr-app/mods/living-studio-chrome
-herdr-app status
-herdr-app do layout.switch '{"name":"living-studio"}'
-herdr-app shot   # inspect expanded sidebar, folded 44px rail, search row
+herdr-app check "$HERDR_APP_HOME/mods/living-studio-activity"
+herdr-app check "$HERDR_APP_HOME/mods/living-studio-chrome"
 ```
 
-Always run `check` against the deployed (or sandbox) copy, never against
-the versioned source in this repository: `check` generates
-`gpui-kit.d.ts` and `jsconfig.json` inside the folder it checks, and
-those app-generated files must not land in `herdr/mods/living-studio-chrome/`
-or be copied back into the repo. `check` validates the mod only; it does
-not validate layout rendering or asset paths, so the screenshot pass
-matters.
+After both checks pass, launch `herdr-app &` from the sandbox shell. Once the
+window opens, run the following in that same shell:
+
+```bash
+herdr-app do layout.switch '{"name":"living-studio"}'
+herdr-app status
+herdr-app shot "$sandbox/living-studio-expanded.png"
+```
+
+Exercise both activity sections with disposable local agents, then fold the
+sidebar and capture a second frame with `herdr-app shot "$sandbox/living-studio-rail.png"`.
+Check that clicks open the exact terminal, viewed completions leave Ready
+for you, and the rail restores the previous width. Confirm Spaces, search,
+the header, and an ordinary shell still work. Local sandbox verification does
+not verify a remote connection.
+
+Only after reviewing the sandbox, open a fresh normal shell and set
+`export HERDR_APP_HOME="$HOME/.config/herdr-app"`. Repeat the copy and
+native check blocks before switching the live window to `living-studio`.
 
 On Herdr-app 0.1.21, a running window may see the copied layout before
 it discovers the new mod. If `status` reports `no mod folder` despite
@@ -115,37 +133,32 @@ herdr-app do layout.switch '{"name":"living-studio"}'
 herdr-app status
 ```
 
-Do not restart `herdr-core` for a layout change. The app-only restart
-resolved the first Linux deployment while the Windows connection and
-its live terminals stayed up.
+Do not restart `herdr-core` for a layout change.
 
 ## Revert
 
-Switch back, then remove only the deployed files above:
+From a normal shell, switch back to `main`. Review the two dedicated mod
+paths and save any local edits before removing them.
 
 ```bash
-herdr-app do layout.switch '{"name":"main"}'
-
-rm -f ~/.config/herdr-app/layouts/living-studio.json
-rm -rf ~/.config/herdr-app/mods/living-studio-chrome
-rm -f ~/.config/herdr-app/layouts/.state/living-studio.json
-if [ -d ~/.config/herdr-app/data/living-studio-chrome ]; then
-  rmdir ~/.config/herdr-app/data/living-studio-chrome
-fi
+app_home="$HOME/.config/herdr-app"
+HERDR_APP_HOME="$app_home" herdr-app do layout.switch '{"name":"main"}'
+ls -ld -- "$app_home/mods/living-studio-activity" "$app_home/mods/living-studio-chrome"
 ```
 
-Herdr may create an empty `data/living-studio-chrome/` directory when
-the mod loads. If it exists, remove it with `rmdir` only: `rmdir`
-refuses a non-empty directory (and surfaces that failure), so any data
-the mod later wrote there is preserved for inspection rather than
-deleted. The `.state` file is written by Herdr
-when the layout is used; remove it only on a full revert. Any
-`layouts.living-studio` entries later written to `settings.json` by
-Settings > Look are inert once the layout is gone and are left untouched
-by this slice.
+```bash
+rm -f -- "$app_home/layouts/living-studio.json" "$app_home/layouts/.state/living-studio.json"
+rm -rf -- "$app_home/mods/living-studio-activity" "$app_home/mods/living-studio-chrome"
+for mod in living-studio-activity living-studio-chrome; do
+  if [ -d "$app_home/data/$mod" ]; then
+    rmdir -- "$app_home/data/$mod"
+  fi
+done
+```
 
-There is intentionally no installer. The copy steps above are the whole
-deploy mechanism, and the file list above is the whole uninstall.
+`rmdir` preserves any nonempty mod data directory. Remove the layout's
+`.state` file only on a full revert. Leave `settings.json` untouched; its
+saved Living Studio choices are inert without the layout.
 
 ## Asset provenance
 
@@ -178,9 +191,9 @@ Rights and licenses:
 
 ## Attribution (Herdr-derived layout/mod source)
 
-`layouts/living-studio.json` is derived from Herdr-app's shipped `main`
-layout, and `mods/living-studio-chrome/` follows the shipped
-`sheet-side` sidebar mod's width/rail pattern (the 160px expanded
-threshold and the 44px rail presentation). Herdr-app:
-https://github.com/herdrdev/herdr-app — licensed under the Apache
-License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+`layouts/living-studio.json` derives from Herdr-app's shipped `main`
+layout. Both Living Studio mods follow the shipped `sheet-side` rail
+conventions: the 160 px threshold, a 44 px folded rail (76 px on macOS),
+and restoration of the saved expanded width.
+[Herdr-app](https://github.com/herdrdev/herdr-app) is licensed under the
+[Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).

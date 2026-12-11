@@ -311,10 +311,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "sheet-side",
-                "props": {
-                  "part": "agents"
-                }
+                "mod": "living-studio-activity"
               }
             }
           ]
