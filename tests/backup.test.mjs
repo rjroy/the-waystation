@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,6 +133,44 @@ test("checkpoint commits the live data snapshot on the current branch and preser
   // An unchanged data directory is a clean no-op.
   assert.match(ok(f.cli("waystation-backup.mjs", "checkpoint")), /^No changes to checkpoint$/);
   assert.equal(f.git("rev-parse", "HEAD"), second, "a no-op checkpoint must not create a commit");
+});
+
+test("published checkpoint refuses service-selected mode before touching local authority", (t) => {
+  const f = fixture(t);
+  const backup = join(f.checkout, "bin", "waystation-backup.mjs");
+  const checkpoint = (env) => run(process.execPath, [backup, "checkpoint"], f.checkout, env);
+  const snapshot = (path) => readdirSync(path, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => [entry.name, entry.isDirectory()
+      ? snapshot(join(path, entry.name))
+      : readFileSync(join(path, entry.name)).toString("base64")]);
+
+  assert.match(ok(checkpoint({ ...f.env, WAYSTATION_MODE: "local" })), /^Checkpoint /);
+  mkdirSync(join(f.store, "proposals"), { recursive: true });
+  writeFileSync(join(f.store, "proposals", "pending.md"), "pending checkpoint\n");
+  const beforeStore = snapshot(f.store);
+  const head = f.git("rev-parse", "HEAD");
+  const index = readFileSync(join(f.checkout, ".git", "index"));
+  const journal = join(f.checkout, ".data.waystation-journal");
+  assert.equal(existsSync(journal), false);
+
+  for (const selection of [
+    { WAYSTATION_URL: "https://service.example.invalid", WAYSTATION_PROJECT: "alpha" },
+    { WAYSTATION_MODE: "service" },
+  ]) {
+    const result = checkpoint({ ...f.env, ...selection });
+    assert.notEqual(result.status, 0, "service-selected checkpoint must fail");
+    assert.match(`${result.stdout}\n${result.stderr}`, /service/i);
+    assert.equal(f.git("rev-parse", "HEAD"), head);
+    assert.deepEqual(readFileSync(join(f.checkout, ".git", "index")), index);
+    assert.deepEqual(snapshot(f.store), beforeStore);
+    assert.equal(existsSync(journal), false);
+  }
+
+  assert.match(ok(checkpoint({ ...f.env, WAYSTATION_MODE: "local" })), /^Checkpoint /,
+    "the identical pending data must form a valid local checkpoint");
+  assert.notEqual(f.git("rev-parse", "HEAD"), head);
+  assert.equal(showFile(f, "HEAD:data/proposals/pending.md"), "pending checkpoint\n");
 });
 
 test("checkpoint tracks all data content, including files outside the managed layout", (t) => {

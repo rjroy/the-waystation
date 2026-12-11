@@ -1,5 +1,5 @@
 # The Waystation
-## Living Studio — revised design brief
+## Revised design brief
 
 Status: exploratory design, ready for technical discovery and incremental implementation. This document records agreed direction and proposed architecture, not a verified implementation specification.
 
@@ -7,7 +7,7 @@ Status: exploratory design, ready for technical discovery and incremental implem
 
 **Repository:** https://github.com/rjroy/the-waystation (formerly `opencode-projman-plugin`). The existing repository is the basis for shared business logic and the OpenCode plugin, not a disposable prototype. Its current emphasis is task management; its longer-term purpose is centralized context associated with agents.
 
-**Naming:** The Waystation is the shared context and communication infrastructure. The Living Studio is the human-facing experience, initially implemented in Herdr. The Keeper is a provisional name for the contextual intelligence agent, not an approved product name.
+**Naming:** The Waystation names both the shared context and communication infrastructure and the human-facing experience, initially presented in Herdr. The Keeper is a provisional name for the contextual intelligence agent, not an approved product name.
 
 This revision supersedes the earlier greenfield Studio Service proposal. Extend the existing system rather than creating a competing context store.
 
@@ -28,14 +28,14 @@ Use the existing Assume the Possible / The Guide personal brand: near-black and 
 
 Herdr's central terminal workspace remains intact, including native OpenCode TUI interaction, local and remote sessions, terminal tabs and ordinary shell terminals. Avoid custom header changes that compete with OS window chrome. Optional right-side panels and footer should earn their space through useful functionality; defer them initially. The first focus is the left sidebar.
 
-## 3. Sidebar: The Living Studio
+## 3. The Waystation sidebar
 
 Four sections form the intended experience. The ordering below prioritizes attention over background activity; it is a proposed default, not a fixed requirement.
 
 ```text
 ┌──────────────────────────────────┐
 │ Assume the Possible              │
-│ THE LIVING STUDIO                │
+│ THE WAYSTATION                   │
 ├──────────────────────────────────┤
 │ Creations                     +  │
 │ ▸ Order of Last Resort           │
@@ -67,7 +67,7 @@ All sample states are illustrative.
 
 ### Creations — where work lives
 
-Evolve Herdr Spaces rather than replace their navigation semantics. A space is a grouping of terminals, not necessarily a repository or project; a terminal is not necessarily an agent. Preserve ordinary terminals and existing space operations. Show active and paused creations, optional cover artwork, manual ordering and subtle activity indicators. A creation should persist independently of running terminals. Determine whether existing Spaces can provide that persistence or whether the service must augment them.
+Evolve Herdr Spaces rather than replace their navigation semantics. A space is a grouping of terminals, not necessarily a repository or project; a terminal is not necessarily an agent. In Slice 1, label the native list “Creations” in the Waystation profile while preserving ordinary terminals and all native Space operations. The profile owns a copy of the shipped sidebar mod at `herdr/mods/waystation-creations/`, so it can change the section's behavior in later slices without editing shipped Herdr files or affecting native layouts. For now the change is only to the label. Herdr-app 0.1.21 closes a Space when its last tab closes; it has no persistent Space-to-Creation association or paused-Space state. Defer independent Creation persistence and Paused state to a later slice. Do not introduce a separate local Creation store.
 
 ### Possibilities — work in motion
 
@@ -85,7 +85,7 @@ Capture ideas, questions, feedback, discoveries and defects. Observations are br
 
 ```mermaid
 flowchart TD
-    U[Creator] <--> H[Herdr Living Studio mod]
+    U[Creator] <--> H[Waystation layout in Herdr]
     H <--> S[Waystation service API and events]
     O1[OpenCode plugin - local] <--> S
     O2[OpenCode plugin - remote] <--> S
@@ -128,7 +128,7 @@ These are candidate domain concepts, not a requirement to implement separate sch
 
 | Section | Source |
 |---|---|
-| Creations | Waystation project registry associated with Herdr Spaces |
+| Creations | Native Herdr Spaces in Slice 1; later, the Waystation project registry associated with Herdr Spaces |
 | Possibilities | Native/harness session activity enriched with Waystation descriptions |
 | Ready for you | Native Herdr attention state and verified Waystation attention events |
 | Observations | Waystation persistent observations |
@@ -157,7 +157,7 @@ Design for stable identities, reconnect/reconciliation, stale/offline indicators
 
 ## 5. Incremental delivery
 
-1. **Living Studio interface:** duplicate existing Herdr layout/mods, apply brand and reorganize native Spaces and Agents. Preserve existing functionality; no service required. Validate visually and in daily use.
+1. **The Waystation interface:** use the separately named `waystation` layout and compact branded sidebar header. Label the native Spaces list “Creations” through the profile-owned sidebar copy. Use the approved A.5 mark, The Guide palette and available brand typography; preserve the terminal workspace, native navigation, attention, and footer controls. No Waystation service is required. Keep versioned source under `herdr/` in this repository and deploy it reversibly to `~/.config/herdr-app/` without editing shipped files. Omit independent Creations, Paused groups, and Observations from Slice 1. Do not add a separate local Creation store. Validate in an isolated Herdr home first, then visually in the installed app and in daily use.
 2. **Service:** inspect existing Waystation module boundaries and expose existing business logic through a minimal network API. Preserve current plugin/CLI behavior and durable data.
 3. **Association:** correlate registered projects, machine identities, OpenCode sessions and Herdr terminals. Prove remote events reach local Herdr and reconnect safely.
 4. **Awareness:** publish verified lifecycle and attention events. Reconcile native Herdr state. Verify explicitly initiated inbound delivery before relying on it.
@@ -186,7 +186,7 @@ Cockpit is useful as an architectural reference for rich agent output and contex
 ## 7. Acceptance criteria for the first slice
 
 - Native terminal interaction, space navigation and agent attention behavior remain functional for local and remote sessions.
-- The sidebar visibly expresses the personal creative studio identity and distinguishes creations, active work and attention.
+- The sidebar visibly expresses the Waystation identity while retaining native Space operations, active work and attention behavior. “Creations” names the Space list in this profile; it does not imply persistent Creations or paused state in Herdr-app 0.1.21.
 - Paused creations are represented if supported without inventing misleading runtime state; otherwise document the limitation and defer persistence.
 - No manual task administration, mandatory creative stages, new orchestration, or dependency on a model/service for ordinary terminal use.
 - Changes are reversible and do not overwrite shipped defaults where avoidable.

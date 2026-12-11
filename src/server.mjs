@@ -4,6 +4,8 @@ import { sessionOperation } from "./refresh.mjs";
 import { registerWorkRpc } from "./work-rpc.mjs";
 import { registerKnowledgeTools } from "./host-knowledge.mjs";
 import { setStoreOverride } from "./store-config.mjs";
+import { requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceMode, serviceWork } from "./service-client.mjs";
+import { repositoryForLocation } from "./github-repository.mjs";
 
 const marker = "[Waystation context]";
 const help = "Use waystation_work() for work, waystation_issue_get({id}) and waystation_issue_patch({id,revision,changes}) for issues, and waystation_refresh({issueIds,knowledgePaths,issueRefs,knowledgeRefs}) for current data. Shorthand uses the active project; issueRefs explicitly name {project,id}, knowledgeRefs name {scope,path}, including global. Knowledge tools provide explicitly scoped get, add, patch and remove; import creates a pending proposal for an assigned curator and independent reviewer. Use waystation_knowledge_redispatch for pending work. Configure an absolute WAYSTATION_STORE, initialize with waystation init, and register a Git repository with waystation register <slug> <repository>.";
@@ -47,6 +49,7 @@ async function location(ctx, sessionID) {
 }
 
 function renderWork(work) {
+  if (work.project === null) return "No linked Waystation project for this session.";
   const line = (item) => `- ${item.id}${item.priority ? ` ${item.priority}` : ""} ${item.name}${item.blocked ? " [Blocked]" : ""}`;
   return `Project: ${work.project}\n\nIn progress:\n${work.inProgress.map(line).join("\n") || "(none)"}\n\nReady:\n${work.ready.map(line).join("\n") || "(none)"}`;
 }
@@ -54,6 +57,54 @@ function renderWork(work) {
 export default Plugin.define({
   id: "waystation",
   async setup(ctx) {
+    const configured = ctx.options ?? {};
+    const options = { serviceUrl: configured.serviceUrl, serviceSocket: configured.serviceSocket, project: configured.project };
+    const env = serviceEnvironment(options);
+    if (serviceMode(env)) {
+      requireServiceConfig(env);
+      await registerWorkRpc(ctx, options);
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: "waystation_work",
+          description: "List the configured service project's in-progress and ready work.",
+          input: { type: "object", properties: {}, additionalProperties: false },
+          async execute(_input, context) {
+            try {
+              const current = serviceEnvironment(options);
+              requireServiceConfig(current);
+              const key = serviceConfigurationKey(current);
+              const ensureCurrent = () => {
+                if (key !== serviceConfigurationKey(serviceEnvironment(options))) throw new Error("Service configuration changed during work read");
+              };
+              const session = current.WAYSTATION_PROJECT ? null : await ctx.session.get({ sessionID: context.sessionID });
+              if (session && session.id !== context.sessionID) throw new Error("Calling session identity unavailable");
+              if (session && (!session.location?.directory || session.location.directory !== ctx.location.directory)) throw new Error("Session location changed");
+              const repository = session ? repositoryForLocation(session.location?.directory) : undefined;
+              ensureCurrent();
+              const work = await serviceWork(current, undefined, repository);
+              ensureCurrent();
+              if (session) {
+                const latest = await ctx.session.get({ sessionID: context.sessionID });
+                if (!latest || latest.id !== session.id || latest.location?.directory !== session.location.directory ||
+                    repositoryForLocation(latest.location.directory) !== repository) throw new Error("Session scope changed during work read");
+                ensureCurrent();
+              }
+              return { content: renderWork(work) };
+            }
+            catch (error) { return { content: `Waystation cannot read work: ${error.message}` }; }
+          },
+        });
+        editor.add({
+          name: "waystation_issue_claim",
+          description: "Claims are unavailable in service mode until session association is supported.",
+          input: { type: "object", properties: { id: string }, required: ["id"], additionalProperties: false },
+          async execute() {
+            return { content: "Waystation claim failed: session mutations are unsupported in service mode." };
+          },
+        });
+      });
+      return;
+    }
     setStoreOverride(ctx.options?.store);
     await registerWorkRpc(ctx);
     await ctx.tool.transform((editor) => {

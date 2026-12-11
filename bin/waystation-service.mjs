@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+import { startService } from "../src/service-socket.mjs";
+
+const controller = new AbortController();
+let server;
+let stopping = false;
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    if (stopping) return;
+    stopping = true;
+    controller.abort();
+    if (!server) return;
+    server.stopWorkers();
+    server.close();
+    server.closeIdleConnections();
+    const timer = setTimeout(() => server.closeAllConnections(), 3000);
+    timer.unref();
+  });
+}
+
+try {
+  if (process.argv.length !== 2) throw new Error("Usage: waystation-service (configure WAYSTATION_STORE and WAYSTATION_SOCKET)");
+  const mode = process.env.WAYSTATION_INGRESS;
+  for (const name of ["WAYSTATION_TAILSCALE_LOGIN", "WAYSTATION_TAILSCALE_DEVICES"]) {
+    if (process.env[name] !== undefined) throw new Error(`${name} is obsolete and must be removed`);
+  }
+  if (mode !== "local" && mode !== "tailscale") throw new Error("WAYSTATION_INGRESS must be local or tailscale");
+  if (process.env.WAYSTATION_SELECTION !== undefined && process.env.WAYSTATION_SELECTION !== "1") {
+    throw new Error("WAYSTATION_SELECTION must be 1 when set");
+  }
+  server = await startService({
+    store: process.env.WAYSTATION_STORE, socket: process.env.WAYSTATION_SOCKET, signal: controller.signal,
+    ingress: { mode },
+    ...(process.env.WAYSTATION_SELECTION === "1" ? { selection: {} } : {}),
+  });
+  server.on("error", (error) => {
+    console.error(`waystation-service: ${error.message}`);
+    process.exitCode = 1;
+    server.stopWorkers();
+    server.close();
+  });
+} catch (error) {
+  console.error(`waystation-service: ${error.message}`);
+  process.exitCode = 1;
+}

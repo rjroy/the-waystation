@@ -1,4 +1,6 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { repositoryForLocation } from "./github-repository.mjs";
+import { requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceWork, serviceWorkIssue } from "./service-client.mjs";
 
 const string = { type: "string" };
 const key = { type: "string", minLength: 1 };
@@ -27,11 +29,11 @@ export const workRpc = Rpc.define({
   methods: {
     work: {
       input: shape({ sessionID: key }),
-      output: shape({ project: string, inProgress: rows, ready: rows }),
+      output: shape({ project: { anyOf: [string, { type: "null" }] }, inProgress: rows, ready: rows }),
       errors,
     },
     issue: {
-      input: shape({ sessionID: key, id: key }),
+      input: { ...shape({ sessionID: key, id: key }), properties: { sessionID: key, id: key, project: string } },
       output: shape({
         ...row,
         status: { enum: ["open", "in-progress"] },
@@ -44,25 +46,20 @@ export const workRpc = Rpc.define({
   events: {},
 });
 
-function workRow({ id, name, priority, blocked }) {
-  return { id, name, priority, blocked };
-}
-
-export async function registerWorkRpc(ctx) {
+export async function registerWorkRpc(ctx, serviceOptions) {
   // Import the store only on the server. The same contract runs in the TUI
   // when it is attached to another machine and has no local store.
   const [
-    { readSnapshot, storePath }, { withStoreLock }, { decodeIssueBody }, { resolveStore },
-    { readFileSync, constants }, { join },
+    { readSnapshot, storePath }, { withStoreLock }, { resolveStore }, { workRow, workIssue },
   ] = await Promise.all([
-    import("./work-query.mjs"), import("./store-init.mjs"), import("./issue-store.mjs"), import("./store-config.mjs"),
-    import("node:fs"), import("node:path"),
+    import("./work-query.mjs"), import("./store-init.mjs"), import("./store-config.mjs"), import("./work-view.mjs"),
   ]);
 
   async function atSession({ sessionID }, { error, signal }, read) {
     let directory;
     try {
       const session = await ctx.session.get({ sessionID });
+      if (!session || session.id !== sessionID) throw new Error("Session identity unavailable");
       directory = session.location?.directory;
     } catch {
       return error("session_unavailable", "Open an active session to see its project work.", {});
@@ -81,8 +78,48 @@ export async function registerWorkRpc(ctx) {
     }
   }
 
+  async function serviceRead(input, context, detail) {
+    const { error, signal } = context;
+    const sessionDirectory = async () => {
+      const session = await ctx.session.get({ sessionID: input.sessionID });
+      if (!session || session.id !== input.sessionID) throw new Error("Session identity unavailable");
+      if (!session.location?.directory || session.location.directory !== ctx.location.directory) throw new Error("Session location changed");
+      return session.location.directory;
+    };
+    try {
+      signal.throwIfAborted();
+      const env = serviceEnvironment(serviceOptions);
+      requireServiceConfig(env);
+      const config = serviceConfigurationKey(env);
+      const directory = await sessionDirectory();
+      const repository = env.WAYSTATION_PROJECT ? null : repositoryForLocation(directory);
+      const unchanged = async () => {
+        signal.throwIfAborted();
+        if (serviceConfigurationKey(serviceEnvironment(serviceOptions)) !== config ||
+            await sessionDirectory() !== directory ||
+            (!env.WAYSTATION_PROJECT && repositoryForLocation(directory) !== repository)) {
+          throw new Error("Session or service scope changed");
+        }
+      };
+      await unchanged();
+      const work = await serviceWork(env, signal, repository);
+      await unchanged();
+      if (!detail) return work;
+      if (!work.project || (input.project !== undefined && input.project !== work.project) ||
+          ![...work.inProgress, ...work.ready].some((item) => item.id === input.id)) {
+        return error("issue_unavailable", "This issue is no longer in the work list.", {});
+      }
+      const issue = await serviceWorkIssue(input.id, env, signal, repository, work.project);
+      await unchanged();
+      return issue;
+    } catch {
+      return error("read_failed", "Could not read the active session's Waystation work.", {});
+    }
+  }
+
   await ctx.rpc.register(workRpc, {
     async work(input, context) {
+      if (serviceOptions) return serviceRead(input, context, false);
       return atSession(input, context, ({ project, inProgress, ready }) => ({
         project,
         inProgress: inProgress.map(workRow),
@@ -90,23 +127,10 @@ export async function registerWorkRpc(ctx) {
       }));
     },
     async issue(input, context) {
-      return atSession(input, context, ({ inProgress, ready }, store) => {
-        const item = inProgress.find(({ id }) => id === input.id) ?? ready.find(({ id }) => id === input.id);
-        if (!item) return context.error("issue_unavailable", "This issue is no longer in the work list.", {});
-        const bytes = readFileSync(join(store, "issues", `${item.id}.md`), { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
-        let body;
-        if (item.description_bytes !== undefined || item.notes_bytes !== undefined) {
-          body = decodeIssueBody(bytes, item);
-        } else {
-          // The work reader also accepts plain Markdown records without byte
-          // framing. Their text after the validated header is the description.
-          const text = bytes.toString("utf8");
-          const header = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(text);
-          if (!header) throw new Error("The issue no longer has a valid header.");
-          body = { description: text.slice(header[0].length).trim(), notes: "" };
-        }
-        return { ...workRow(item), status: item.status, ...body };
-      });
+      if (serviceOptions) return serviceRead(input, context, true);
+      return atSession(input, context, (snapshot, store) =>
+        (input.project === undefined || input.project === snapshot.project ? workIssue(snapshot, store, input.id) : null) ??
+          context.error("issue_unavailable", "This issue is no longer in the work list.", {}));
     },
   });
 }

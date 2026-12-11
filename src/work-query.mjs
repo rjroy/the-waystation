@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { gitCommonDirectory, validateControlRecords, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
+import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 
 function regularFile(path) {
   const stat = lstatSync(path);
@@ -29,15 +30,16 @@ export function projectRecords(store) {
   const roots = new Set();
   for (const name of readdirSync(projects)) {
     const text = regularFile(join(projects, name));
-    const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n---\n$/.exec(text);
-    let slug, common;
-    try { if (match) [slug, common] = [JSON.parse(match[1]), JSON.parse(match[2])]; } catch { /* rejected below */ }
+    const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n(?:github_repo: ("(?:[^"\\]|\\.)*")\n)?---\n$/.exec(text);
+    let slug, common, github;
+    try { if (match) [slug, common, github] = [JSON.parse(match[1]), JSON.parse(match[2]), match[3] === undefined ? undefined : JSON.parse(match[3])]; } catch { /* rejected below */ }
     if (typeof slug !== "string" || !/^[a-z0-9]+$/.test(slug) || slug === "global" ||
-        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) || roots.has(common)) {
+        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) || roots.has(common) ||
+        (github !== undefined && !isCanonicalGitHubRepository(github))) {
       throw new Error(`Invalid or conflicting project record: ${name}`);
     }
     roots.add(common);
-    records.push({ slug, common });
+    records.push(github === undefined ? { slug, common } : { slug, common, github });
   }
   return records;
 }

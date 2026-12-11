@@ -2,6 +2,7 @@
 
 import json
 import re
+from time import monotonic, sleep
 
 
 IN_PROGRESS = [("alpha-100", "P3", "Paused task"), ("alpha-110", "P2", "Ongoing task")]
@@ -117,6 +118,36 @@ def alpha_work(host, session_id, beta_id):
         blocker_refresh(host, terminal, beta_id, frame)
 
 
+def detail_scroll_survives_poll(host, session_id):
+    def visible_lines(frame):
+        return [int(value) for value in re.findall(r"SCROLL-LINE-(\d{3})", frame)]
+
+    with host.terminal(session_id, width=70, height=18) as terminal:
+        open_list(terminal, "Linked Alpha session", "alpha-090")
+        terminal.key("Down", "Down", "Down", "Enter")
+        terminal.wait("scroll-detail-open", "SCROLL-LINE-001")
+        terminal.key(*(["Down"] * 24))
+        terminal.wait("scroll-detail-moved", predicate=lambda frame: (
+            bool(visible_lines(frame)) and visible_lines(frame)[0] >= 10
+        ))
+        # Allow queued arrow keys to drain before measuring the viewport.
+        sleep(0.3)
+        before = terminal.capture("scroll-before-poll")
+        expected = visible_lines(before)
+        assert expected and expected[0] >= 10, before
+        pane = terminal.identity()
+        deadline = monotonic() + 7
+        while monotonic() < deadline:
+            sleep(0.1)
+            frame = terminal.capture()
+            assert visible_lines(frame) == expected, (
+                f"detail scroll changed during automatic list polling: expected {expected}, "
+                f"got {visible_lines(frame)}\n{frame}"
+            )
+            assert terminal.identity() == pane, "the PTY was replaced during automatic polling"
+        terminal.capture("scroll-after-poll")
+
+
 def other_projects(host, beta_id):
     # Keep the TUI launch directory and server origin at Alpha while selecting
     # a different real session. Narrow width must still expose both groups.
@@ -161,6 +192,7 @@ def work(host):
     alpha_id = host.session(host.fixture / "alpha-linked", "Linked Alpha session")
     beta_id = host.session(host.fixture / "beta", "Beta session")
     alpha_work(host, alpha_id, beta_id)
+    detail_scroll_survives_poll(host, alpha_id)
     before = store_bytes(host)
     other_projects(host, beta_id)
     assert_rpc(host, alpha_id, beta_id)

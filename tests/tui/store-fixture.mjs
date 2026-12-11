@@ -11,7 +11,11 @@ async function seed() {
   const { encodeIssueWithDividers, validateIssueImage } = await load("issue-store.mjs");
   // Fixed IDs make ID order disagree with priority order and define a stable P1 tie.
   const rows = [
-    { id: "alpha-090", priority: "P1", name: "First tied task" },
+    {
+      id: "alpha-090", priority: "P1", name: "First tied task",
+      description: Array.from({ length: 100 }, (_, index) =>
+        `SCROLL-LINE-${String(index + 1).padStart(3, "0")}`).join("\n"),
+    },
     {
       id: "alpha-080", priority: "P1", name: "Earlier tied task",
       description: "Description for alpha-080.\n<!-- waystation:notes -->\nStill the description.",
