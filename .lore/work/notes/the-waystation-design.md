@@ -24,7 +24,7 @@ Two complementary conceptual models guide the design:
 
 The initial experience should feel like a personal creative space, not an operations dashboard. A sophisticated engineering layout may be a separate future mode.
 
-Use the existing Assume the Possible / The Guide personal brand: near-black and white, gold, signature blue (#538bd6), keystone arch and lantern imagery. Use existing brand assets where available; do not invent replacement branding. Typography should follow the existing brand where practical (IM Fell English SC for identity, Source Sans 3 for UI, optional Libre Baskerville for titles); preserve readable monospace terminal text.
+Use the existing Assume the Possible / The Guide personal brand. Its approved core palette is Night (#031315), Parchment (#FEF6E1), Lantern (#EFB83F), and Horizon (#5E8BD6); the older #538bd6 value in this draft is superseded by the current brand specification. Use the approved A.5 mark for compact identity placements and existing assets only; do not invent replacement branding. Typography should follow the brand where practical (IM FELL English SC for identity, Source Sans 3 for UI, optional Libre Baskerville for editorial titles); preserve readable monospace terminal text.
 
 Herdr's central terminal workspace remains intact, including native OpenCode TUI interaction, local and remote sessions, terminal tabs and ordinary shell terminals. Avoid custom header changes that compete with OS window chrome. Optional right-side panels and footer should earn their space through useful functionality; defer them initially. The first focus is the left sidebar.
 
@@ -99,7 +99,7 @@ flowchart TD
 
 ### Existing foundation and migration
 
-The repository README and documented workflows indicate project registration, a shared Markdown store, session-based issue ownership, revision/concurrency controls, knowledge curation and review, cross-session refresh, OpenCode integration and Git-backed persistence. These are documented capabilities, not independently verified source-level findings. The README describes a pilot; verify current implementation and any remaining Beads dependency before migration.
+The repository README and documented workflows indicate project registration, a shared Markdown store, session-based issue ownership, revision/concurrency controls, knowledge curation and review, cross-session refresh, OpenCode integration and Git-backed persistence. These are documented capabilities, not independently verified source-level findings. Verify current implementation before service extraction. Beads import or cutover is separate data-migration work, not a dependency of the Herdr UI slice; preserve support for other projects that still use Beads, and do not infer a live cutover from this design.
 
 - **Herdr mod:** presentation, navigation and human interaction; preserve native terminal and agent functionality. Minimal business logic.
 - **OpenCode plugin:** extend the existing plugin with instrumentation, session identity and communication. Preserve current tools and behavior.
@@ -147,13 +147,13 @@ Maintain distinct representations of observed facts (session lifecycle, complete
 
 The Keeper produces ephemeral understanding automatically (evolving session descriptions) and may later propose durable understanding through the existing knowledge curation and acceptance mechanisms. Preserve conflicting claims and original evidence. Intent is discovered through interaction, not a required field the creator maintains.
 
-### Remote-first operation
+### Service-mediated multi-machine access
 
-The Linux development desktop is the proposed service host. Local and remote Herdr clients consume shared state; OpenCode plugins publish from the machines where sessions actually run. Existing SSH terminal transport remains independent of application-level communication. Do not assume remote paths are locally readable or terminal paste is a reliable protocol.
+Keep one canonical writable Waystation checkout and store on the Linux development desktop. While networked mode is enabled, local and remote clients route shared mutations through the service, which is the single authority for that store. Do not allow direct local writes to bypass the service in networked mode or silently fall back to them if the service fails. Preserve existing direct plugin/CLI operation in an explicit local-only mode when no service is configured. Do not maintain independently writable store checkouts or synchronize copies between machines. Bind the service to localhost and expose it through Tailscale Serve as HTTPS on a unique port; do not bind the backend directly to a network interface. Keep the host-specific service unit and Tailscale Serve setup in `~/.dotfiles`, with service code and generic defaults in this repository. Git remains the durable context and backup mechanism, not the live multi-machine coordination transport. Existing SSH terminal transport remains independent of application-level communication. Do not assume remote paths are locally readable or terminal paste is a reliable protocol.
 
-HTTP JSON and SSE over authenticated Tailscale connectivity are proposed transports, not settled requirements. Reuse the repository's existing runtime where practical. Use a replaceable model provider adapter and event-triggered background jobs; avoid message brokers, vector databases and continuous LLM polling unless justified.
+For local-only operation, rely on OS-user/socket permissions and the existing OpenCode host context; do not add a service login or per-project/per-session credentials. For networked operation, use Tailscale's authenticated user/device membership and ACLs as the client trust boundary for the operator's trusted machines. Discovery must verify how the service can validate that identity and bind machine/session/project context to the trusted host; projects and ephemeral sessions are not authentication principals. Add a separate service credential only if the service cannot rely on Tailscale identity/ACLs or the deployment later requires distinct user roles. HTTP JSON and SSE remain candidate transports. Reuse the repository's existing runtime where practical. Use a replaceable model provider adapter and event-triggered background jobs; avoid message brokers, vector databases and continuous LLM polling unless justified.
 
-Design for stable identities, reconnect/reconciliation, stale/offline indicators, idempotent event ingestion and nonblocking plugin failures. Authenticate clients even on a private network. Minimize transcript collection and provider exposure; do not transmit credentials. Future inbound delivery must target the correct session and respect explicit user intent. Keep native terminal interaction functional when the service or Keeper is unavailable.
+Design for stable identities, reconnect/reconciliation, stale/offline indicators, idempotent event ingestion and nonblocking plugin failures. Authorize at the trusted operator/device boundary, then associate requests with OpenCode/Herdr sessions and projects using host context rather than per-project or per-session login. Minimize transcript collection and provider exposure; do not transmit credentials. Future inbound delivery must target the correct session and respect explicit user intent. Keep native terminal interaction functional when the service or Keeper is unavailable.
 
 ## 5. Incremental delivery
 
@@ -168,18 +168,37 @@ Design for stable identities, reconnect/reconciliation, stale/offline indicators
 
 Each slice should deliver standalone value. Do not implement a comprehensive agent memory system before proving live remote session awareness. Do not build all phases at once.
 
-## 6. Technical discovery before implementation
+## 6. Technical discovery by slice
 
-Inspect the installed versions and actual API contracts, not just assumptions from earlier discussion. Relevant starting points:
+The UI-first slice is independent of the Waystation network service. Do not gate it on service extraction or remote OpenCode integration.
+
+### Before Slice 1: Herdr surface
+
+The installed surface has been verified as Herdr-app 0.1.21 with herdr-core 0.1.23. Shipped layouts and mods are replaced on app start, so use uniquely named custom files and leave shipped files untouched.
+
+- Layout/mod composition, styling and asset rendering, and the existing Spaces and Agents implementations.
+- Herdr 0.1.21 has no persistent Space-to-Creation association or paused-Space state; keep native Space behavior under the Creations label and defer independent Creations.
+- Native attention/unread semantics, customization reload, and screenshot/check tooling.
+- Deploy only uniquely named files from `herdr/` to `~/.config/herdr-app/`; keep an explicit uninstall list and remove app-created `layouts/.state/waystation.json` on revert. Validate with `herdr-app check`, `herdr-app status`, and a live `herdr-app shot`; `check` alone does not validate layout rendering or asset paths.
+
+Use an isolated `HERDR_APP_HOME` and separate `HC_SESSION` for initial visual iteration. The verified local loop can hot-reload custom files without restarting Herdr. Do not create temporary live spaces or blocked agents without user approval; remote machines are not configured in the current environment.
+
+### Before Slice 2: Waystation service boundary
+
+Audit Waystation source boundaries, existing storage formats, locking/revision semantics, knowledge acceptance, plugin hooks and CLI contracts. Determine the smallest service extraction that preserves existing behavior and existing Waystation data. Beads import or cutover is separate data-migration work unless separately authorized. Bind the service to localhost and expose it through Tailscale Serve as HTTPS on a unique port; keep the host-specific service unit and Serve setup in `~/.dotfiles`, and verify the required flags, lifecycle and identity context. Verify how the service can mediate remote mutations to the single authoritative checkout, including trusted caller context and concurrent access to the existing store.
+
+### Before Slices 3–4: identity and event delivery
+
+Verify OpenCode v2 plugin hooks and session metadata, and how a Herdr terminal identity maps to an OpenCode session identity, including over SSH. Reuse Herdr's existing system/machine/terminal IDs and OpenCode session IDs; verify their stability and availability rather than inventing replacements. Read-only access does not require an OpenCode session ID. Require a reliable session association for writes attributed to that session; if it is absent, keep the session unassociated and read-only until one is available. Do not infer identity from paths or titles. Verify lifecycle/attention event semantics, reconnection behavior and supported inbound delivery before relying on remote event delivery.
+
+Relevant starting points:
 
 - Waystation (existing implementation): https://github.com/rjroy/the-waystation
 - Herdr-app: https://github.com/herdrdev/herdr-app
 - Customization guide: https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md
 - Herdr-core: https://github.com/herdrdev/herdr-core
 - Cockpit (reference only): https://github.com/quaresc/cockpit
-- Installed Herdr configuration and generated API declarations (previously identified under `~/.config/herdr-app/`, verify platform/version): `AGENTS.md`, `herdr.d.ts`, `gpui-kit.d.ts`, layouts and mods.
-
-Audit Waystation source boundaries, existing storage formats, locking/revision semantics, knowledge acceptance, plugin hooks, CLI contracts and migration compatibility. Determine the smallest service extraction that preserves existing behavior. Verify layout/mod composition, styling and asset rendering; existing Spaces and Agents implementations; persistent paused spaces; native attention/unread semantics; mod networking or supported command-based transport; OpenCode v2 plugin hooks and session metadata; correlation between Herdr terminal identity and OpenCode session identity, including SSH; authentication, reconnect behavior and supported inbound message delivery. Verify customization reload and screenshot/check tooling against the installed version. Preserve shipped defaults and use separate custom files where supported.
+- Installed Herdr configuration and generated API declarations under `~/.config/herdr-app/`: `AGENTS.md`, `herdr.d.ts`, `gpui-kit.d.ts`, layouts and mods.
 
 Cockpit is useful as an architectural reference for rich agent output and contextual feedback, but is too opinionated and Claude Code-oriented for adoption as the foundation. Do not assume its remote support or copy its workflow wholesale.
 
@@ -187,12 +206,12 @@ Cockpit is useful as an architectural reference for rich agent output and contex
 
 - Native terminal interaction, space navigation and agent attention behavior remain functional for local and remote sessions.
 - The sidebar visibly expresses the Waystation identity while retaining native Space operations, active work and attention behavior. “Creations” names the Space list in this profile; it does not imply persistent Creations or paused state in Herdr-app 0.1.21.
-- Paused creations are represented if supported without inventing misleading runtime state; otherwise document the limitation and defer persistence.
+- Independent Creation and Paused state is deferred to the service slice; do not add a separate local Creation store.
 - No manual task administration, mandatory creative stages, new orchestration, or dependency on a model/service for ordinary terminal use.
 - Changes are reversible and do not overwrite shipped defaults where avoidable.
 
 ## 8. Open decisions and boundaries
 
-The design does not yet settle the precise sidebar dimensions, artwork density, ordering, service protocol schema, identity mapping, model/provider, retention policy, observation storage, or delivery semantics. Herdr/OpenCode API capabilities and Windows/Linux remote behavior have not been verified against the installed versions. The service stack and ordering are proposed defaults. The Keeper name is provisional. The existing Waystation repository is the agreed foundation; service extraction, operational storage and domain extensions are proposals, not verified implementation requirements. The current brief is a design handoff, not authorization to implement every future capability.
+The design does not yet settle the precise sidebar dimensions, artwork density, ordering, HTTP/SSE protocol details, Tailscale Serve flags/lifecycle, how the service consumes Tailscale user/device identity and ACLs, the host-to-session/project association, model/provider, retention policy, observation storage, or delivery semantics. Local-only mode adds no service login or per-project/per-session credentials; networked mode trusts authenticated Tailscale identity for the operator's devices. A separate service credential is a fallback only if Tailscale identity cannot be verified or distinct user roles are later required. The local Herdr customization surface is verified for Herdr-app 0.1.21; remote Herdr behavior, OpenCode API details and Windows/Linux behavior remain unverified. The service stack and ordering are proposed defaults. The Keeper name is provisional. The existing Waystation repository is the agreed foundation; service extraction, operational storage and domain extensions are proposals, not verified implementation requirements. The current brief is a design handoff, not authorization to implement every future capability.
 
-Start by inspecting the installed Herdr customization surface and implementing the smallest useful visual/sidebar iteration. Report API limitations and deviations before expanding scope.
+Proceed with the branded, separately named Herdr layout/sidebar slice using the verified 0.1.21 contracts. Report remaining API limitations and deviations before expanding beyond that slice.
