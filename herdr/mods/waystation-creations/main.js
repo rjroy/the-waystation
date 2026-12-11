@@ -6,6 +6,9 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { creationCli } from "./creation-cli.js";
 import { LinkedProjects } from "./linked-projects.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
+import { observationCli } from "./observation-cli.js";
+import { ObservationSidebar } from "./observation-sidebar.js";
+import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
@@ -13,9 +16,17 @@ export default class SheetSide extends View {
   init(_props, cx) {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
-    this.part = options?.part ?? "spaces";
     const persist = !checking();
-    if (this.part === "spaces") {
+    if (options?.observationDialog === true) {
+      this.part = "observations";
+      const cli = persist && window()?.platform === "linux" && observationCli(options.creationCli, options.creationStore);
+      if (cli) this.observations = new Observations(cli, options, cx);
+      return;
+    }
+    this.part = options?.part ?? "spaces";
+    if (this.part === "observation-sidebar") {
+      if (persist) this.observationSidebar = new ObservationSidebar(cx);
+    } else if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist, known => this.linkedProjects?.invalidateUnavailableRoutes(known));
       this.scroll = ScrollHandle.new();
       if (persist) {
@@ -33,7 +44,10 @@ export default class SheetSide extends View {
     cx.timer.after(150, cx => {
       const platform = window()?.platform;
       if (!platform) this.waitForCreationWindow(cli, cx);
-      else if (platform === "linux" && !this.linkedProjects) this.linkedProjects = new LinkedProjects(cli, cx);
+      else if (platform === "linux" && !this.linkedProjects) {
+        this.linkedProjects = new LinkedProjects(cli, cx);
+        cx.notify();
+      }
     });
   }
 
@@ -178,16 +192,23 @@ export default class SheetSide extends View {
   render() {
     const t = theme();
     if (this.menu) return this.menu.render(t);
+    if (this.part === "observations") return this.observations?.render(t) ?? div().size_full();
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
     const narrow = !expanded(width);
     if (this.part === "top") rememberWidth(root, node);
     switch (this.part) {
+      case "observation-sidebar": return this.observationSidebar?.render(t, root, narrow) ?? div().size_full();
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow);
       case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
       default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
     }
+  }
+
+  close() {
+    this.observationSidebar?.cancel();
+    this.observations?.cancel();
   }
 }

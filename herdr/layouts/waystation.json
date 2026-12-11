@@ -313,6 +313,21 @@
               "content": {
                 "mod": "waystation-activity"
               }
+            },
+            {
+              "id": "observations",
+              "type": "block",
+              "size": {
+                "px": 168
+              },
+              "min": 32,
+              "max": 340,
+              "content": {
+                "mod": "waystation-creations",
+                "props": {
+                  "part": "observation-sidebar"
+                }
+              }
             }
           ]
         },

@@ -16,7 +16,14 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
 - **Creations** keeps native Spaces and their controls. If checkout recognition
   is enabled on the Linux authority, it remembers registered checkouts
   automatically. They stay in the same list after their last matching Space
-  closes. There is no Paused group or Observations UI.
+  closes.
+- **Observations** is a dedicated section below Possibilities with its own `+`
+  capture action. It shows at most eight notes total across registered
+  Creations, with project rows; clicking a note opens its full, exact detail
+  even if the preview is shortened. Browse a Creation's list for more.
+  On the Linux authority, capture uses the verified focused checkout root or
+  an explicit registered-project chooser. The approved local actions do not
+  start or contact an agent. There is no Paused group.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
   opens idle pane agents and lets you unpin pinned rows. No Waystation service,
@@ -61,6 +68,13 @@ the three mods together when rolling back to an earlier revision; use
 
 In the **installed copy** of `layouts/waystation.json`, set these props on the
 `spaces` block, keeping `part: "spaces"`:
+
+This opt-in also exposes the Herdr Observation writer. Before applying or
+reapplying it to a live layout, wait until compatible canonical-store readers
+and the observation CLI are deployed on the authority. See the
+[reader rollout guard](../README.md#observation-reader-rollout). Herdr capture
+uses the exact verified focused checkout root by default, or an explicitly
+chosen registered project; it does not infer a project from a title or path.
 
 ```json
 {
@@ -187,7 +201,8 @@ export XDG_STATE_HOME="$sandbox/state" XDG_CACHE_HOME="$sandbox/cache"
 unset HC_SOCKET
 ```
 
-Copy the manifest from the repository root. Install all three mods before the layout.
+For a **fresh sandbox/profile**, copy the complete manifest from the repository
+root. Install all three mods before the layout.
 
 ```bash
 mkdir -p "$HERDR_APP_HOME/layouts" \
@@ -253,15 +268,22 @@ The repository's sidebar behavior tests can also be run from the root:
 node --experimental-vm-modules --test herdr/tests/waystation-sidebar.test.mjs
 ```
 
-Only after reviewing the sandbox, open a fresh normal shell and set
-`export HERDR_APP_HOME="$HOME/.config/herdr-app"`. Repeat the copy and
-native check blocks before switching the live window to `waystation`.
-If replacing an installed custom profile, take the
-[migration backup](#migrate-an-existing-custom-profile) before the live copy.
-Copying the checked-in layout leaves checkout recognition off. Back up any
-installed opt-in settings before copying, then reapply the approved CLI
-and store paths to the installed layout if you want to enable it. Do not
-copy the sandbox store into the live authority store.
+For an **installed profile update**, do not repeat the fresh-profile layout
+copy: that would overwrite live layout properties. First confirm the
+[reader-first rollout guard](../README.md#observation-reader-rollout). Stage
+the new mod files from the manifest in a sandbox or separate staging directory,
+then run `herdr-app check` on the staged mod before copying the checked mod
+files into the installed `mods/waystation-creations/` directory.
+
+Before editing the installed layout, back it up using the
+[migration backup](#migrate-an-existing-custom-profile) procedure. Merge only
+the new `observations` block from the checked-in layout into the live
+`sidebar-lists.children`, immediately after `agents`. Preserve every other live
+layout property, including the `spaces` props (`creationCli` and
+`creationStore`), other user settings, selected layout, and Herdr session/state
+files. Validate the merged layout before switching the live window. Keep the
+existing checkout-recognition opt-in; do not replace it with the checked-in
+layout or copy the sandbox store into the live authority store.
 
 On Herdr-app 0.1.21, a running window may see the copied layout before
 it discovers the new mod. If `status` reports `no mod folder` despite

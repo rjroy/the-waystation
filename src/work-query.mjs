@@ -53,7 +53,7 @@ export function parseIssue(name, text, slugs) {
   const item = doc.toJS({ maxAliasCount: 0 });
   const id = name.slice(0, -3);
   if (!item || typeof item !== "object" || Array.isArray(item) || (item.id != null && item.id !== id) ||
-      !slugs.has(item.project) || !["open", "in-progress", "closed"].includes(item.status) ||
+      !slugs.has(item.project) || !["observation", "open", "in-progress", "closed"].includes(item.status) ||
       typeof item.name !== "string" || !item.name.trim() ||
       (item.priority != null && !["P1", "P2", "P3", "P4"].includes(item.priority)) ||
       (item.blocked_by != null && (!Array.isArray(item.blocked_by) || item.blocked_by.some((value) => typeof value !== "string")))) {

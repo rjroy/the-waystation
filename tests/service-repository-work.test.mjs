@@ -262,6 +262,24 @@ test("repository work resolves persisted identity, switches without stale work, 
   assert.deepEqual(readFileSync(join(f.store, "projects", "alpha.md")), before);
 });
 
+test("repository identity work read excludes persisted observations alongside ready work", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  f.register("alpha", "https://github.com/Acme/Alpha.git");
+  writeFileSync(join(f.store, "issues", "alpha-one.md"),
+    "---\nid: alpha-one\nproject: alpha\nstatus: open\nname: READY FIXTURE\n---\n");
+  writeFileSync(join(f.store, "issues", "alpha-observed.md"),
+    "---\nid: alpha-observed\nproject: alpha\nstatus: observation\nname: OBSERVATION FIXTURE\n---\n");
+  await f.start();
+
+  const response = await post(f.socket, { repository: "github.com/acme/alpha" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(Object.keys(response.body).sort(), ["inProgress", "project", "ready"]);
+  assert.equal(response.body.project, "alpha");
+  assert.deepEqual(response.body.ready.map(({ id }) => id), ["alpha-one"]);
+  assert.deepEqual(response.body.inProgress, []);
+  assert.doesNotMatch(JSON.stringify(response.body), /OBSERVATION FIXTURE|alpha-observed/);
+});
+
 test("duplicate canonical repository registrations cannot select either project's work", { timeout: 30000 }, async (t) => {
   const f = await fixture(t);
   f.register("alpha", "https://github.com/Acme/Shared.git");

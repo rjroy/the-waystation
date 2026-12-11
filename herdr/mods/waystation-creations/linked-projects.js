@@ -15,7 +15,7 @@ const CLOSED_FOLDS = "creations.closedFolded";
 
 class Notice extends Error {}
 
-function focusedCheckout() {
+export function focusedCheckout() {
   const focus = focused();
   if (!focus?.pane || typeof focus.terminal !== "string" || !focus.terminal || !focus.cwd) return null;
   const space = spaces().find(item => item.id === focus.space && item.active && item.tabs?.some(tab => tab.id === focus.tab));
@@ -29,6 +29,38 @@ function focusedCheckout() {
 }
 
 const paneKey = ({ tab, pane, terminal }) => JSON.stringify([tab, pane, terminal]);
+
+function exactCheckout(checkouts, systemId, folder) {
+  const matches = [...checkouts.values()].filter(row =>
+    row.systemId === systemId && folderMatch(folder, row.folder) !== "none");
+  return matches.length === 1 && folderMatch(folder, matches[0].folder) === "exact" ? matches[0] : null;
+}
+
+export async function verifyObservationCheckout(cli, choice, pending) {
+  const signature = JSON.stringify(choice);
+  const current = () => {
+    const win = window();
+    return pending() && win?.active !== false && win?.visible !== false &&
+      JSON.stringify(focusedCheckout()) === signature;
+  };
+  if (!current()) return null;
+  const [routes, checkouts] = await Promise.all([coreRoutes(), cli.list(1_000)]);
+  if (!current()) return null;
+  const route = routeForAlias(routes, choice.machine);
+  if (!ready(route)) return null;
+  // Resolve inspects a saved root, not a child cwd where another repo may live.
+  const row = exactCheckout(checkouts, route.systemId, choice.folder);
+  if (!row) return null;
+  const resolved = await cli.resolve(row, 2_000);
+  if (!current() || resolved.machine !== choice.machine || !ready(route)) return null;
+  // Discovery is independent. Recheck alias, readiness and mapping uniqueness
+  // on fresh authority snapshots, without starting a watcher or writing a link.
+  const [latestRoutes, latestRows] = await Promise.all([coreRoutes(), cli.list(1_000)]);
+  const latestRoute = routeForAlias(latestRoutes, choice.machine);
+  const latest = exactCheckout(latestRows, route.systemId, choice.folder);
+  return current() && ready(latestRoute) && latestRoute.systemId === route.systemId &&
+    latest?.project === resolved.project && latest.folder === resolved.folder ? resolved.project : null;
+}
 
 function matchingSpaces(allSpaces, linked, route, observed) {
   const key = checkoutKey(linked);

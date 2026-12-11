@@ -112,6 +112,27 @@ An issue is one Markdown file with frontmatter and a unique generated divider be
 
 With the TUI integration loaded, `/waystation-work` opens the read-only work view. Select an issue for details without claiming it; `r` refreshes, and Esc backs out or closes.
 
+### Observations
+
+An observation is an existing issue with status `observation`: capture a thought before deciding whether it is work. It is excluded from `waystation_work()` and the remote work response. The existing agent issue-create tool permits an explicit `observation` status while defaulting to `open`; find/get/patch use the existing issue tools. No new agent tool is added. If packaging a temporary reader-only artifact for rollout, suppress observation creation there until the human writer is activated.
+
+The authority-local Observation CLI can also read across registered projects without writing: its compact overview returns at most eight rows with the exact total. Ordering is stable, not chronological; browse a selected project for its full list.
+
+The human CLI operates on the configured authority-local store, requires an explicit registered project, and does not provide a remote/service-mode write path. For example:
+
+```sh
+waystation observation create --project alpha --text "Maybe retry hides the error"
+waystation observation projects
+waystation observation list --project alpha
+waystation observation get --project alpha --id alpha-abc
+waystation observation patch --project alpha --id alpha-abc \
+  --revision "<revision returned by get>" --text "Edited thought"
+waystation observation patch --project alpha --id alpha-abc \
+  --revision "<revision returned by the preceding patch>" --status open
+```
+
+Re-read with `get` when needed and use the fresh opaque revision returned by that command; after each successful patch, use its returned revision for the next patch. Text and status may be changed together in one revision-checked patch; the human UI may present editing and promotion/closure as separate actions. Promotion is an explicit status change to `open`; closure is explicit `--status closed`. Observations are no longer returned by the observation list after promotion or closure. The current source/test contract is exercised by `tests/observation-cli.test.mjs`; do not assume the installed/released package includes this CLI until its package manifest and artifact have been verified.
+
 ### Knowledge curation
 
 Import source with `waystation_knowledge_import({project:"alpha",data:"..."})`. This creates a pending proposal and dispatches a curator; a distinct reviewer must accept or reject the exact candidate bytes. If rejected, inspect the proposal and have the curator revise it. If dispatch remains pending, use `waystation_knowledge_redispatch`. Preserve conflicting source claims and ask the operator to decide; do not infer a resolution.
@@ -152,6 +173,10 @@ waystation-backup push --remote origin --branch master
 ```
 
 Push publishes the current HEAD to the named branch of the configured remote. Nothing pushes automatically unless you schedule it.
+
+### Observation reader rollout
+
+No live deployment or installed-version inventory has been verified. Older local plugins or services that scan canonical issue files may reject an `observation` status, even though the work query and remote work payload intentionally filter observations out. Roll out readers before writers: first ship compatible canonical-store scanners without enabling human capture or exposing observation creation through agent tools. If the packaged artifact bundles readers and writers together, stage a reader-only artifact/entrypoint before making the writer reachable. Then verify the prior Windows remote-work client against a persisted fixture and the new readers; this is fixture evidence only, not a Windows or native-UI support claim. Activate human writers only after those checks. Do not roll back to an old store scanner after observations have been persisted; retain compatible readers or perform an explicitly validated reverse migration. No restore compatibility or restore procedure is claimed here.
 
 ## Beads migration rehearsal
 

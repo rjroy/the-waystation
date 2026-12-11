@@ -2,6 +2,7 @@
 import { run } from "../src/store-init.mjs";
 import { serviceLookupSelection, serviceMode } from "../src/service-client.mjs";
 import { runCreation } from "../src/creation-checkouts.mjs";
+import { runObservation } from "../src/observation-cli.mjs";
 
 try {
   const args = process.argv.slice(2);
@@ -30,6 +31,7 @@ try {
       throw new Error("Service mode does not allow administrative commands; run them on the authority in local mode");
     }
     if (args[0] === "creation") console.log(JSON.stringify(runCreation(args.slice(1))));
+    else if (args[0] === "observation") console.log(JSON.stringify(runObservation(args.slice(1))));
     else run(args);
   }
 } catch (error) {

@@ -13,6 +13,7 @@
     "src/host-knowledge.mjs",
     "src/herdr-identity.mjs",
     "src/creation-checkouts.mjs",
+    "src/observation-cli.mjs",
     "src/github-repository.mjs",
     "src/selection-observer.mjs",
     "src/tui.tsx",
