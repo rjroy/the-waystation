@@ -113,7 +113,10 @@ test("plugin service mode uses the configured authority and refuses local mutati
     rpc: { async register(contract, handlers) { accesses.push("rpc"); registrations.push({ contract, handlers }); } },
     tool: { async transform(register) { register({ add(tool) { tools.set(tool.name, tool); } }); } },
     session: {
-      async get({ sessionID }) { accesses.push("session.get"); return { id: sessionID, location: { directory: decoyRepo } }; },
+      async get({ sessionID }) {
+        accesses.push("session.get");
+        return sessionID === "unknown" ? null : { id: sessionID, location: { directory: decoyRepo } };
+      },
       async hook() { accesses.push("session.hook"); },
     },
   };
@@ -124,7 +127,13 @@ test("plugin service mode uses the configured authority and refuses local mutati
   assert.ok(work && claim, "real plugin must register work and claim tools");
 
   await t.test("service setup registers supported tools and read-only work RPC without local integration", () => {
-    assert.deepEqual([...tools.keys()].sort(), ["waystation_issue_claim", "waystation_work"]);
+    assert.deepEqual([...tools.keys()].filter((name) => name.startsWith("waystation_issue_")).sort(), [
+      "waystation_issue_claim", "waystation_issue_create", "waystation_issue_find", "waystation_issue_get",
+      "waystation_issue_patch", "waystation_issue_release", "waystation_issue_takeover",
+      "waystation_issue_transfer_confirm", "waystation_issue_transfer_preview",
+    ]);
+    assert.deepEqual([...tools.keys()].filter((name) =>
+      name.startsWith("waystation_knowledge_") && name !== "waystation_knowledge_get"), []);
     assert.ok(accesses.includes("options"), "service setup must read plugin configuration");
     assert.deepEqual(accesses.filter((access) => access !== "options"), ["rpc"],
       "service setup may only register the work RPC, not access local store options or session hooks");
@@ -155,12 +164,12 @@ test("plugin service mode uses the configured authority and refuses local mutati
     }
   });
 
-  await t.test("session claim is refused until service association exists", async () => {
+  await t.test("claim with unknown host session is refused without a local mutation or service call", async () => {
     const count = requests.length;
-    const result = await claim.execute({ id: decoy.id }, context);
+    const result = await claim.execute({ id: decoy.id }, { sessionID: "unknown" });
     assert.deepEqual(readFileSync(issuePath), before, "service-mode claim must not alter the decoy issue");
     assert.match(result.content, /refus|unavailable|unsupported|cannot|failed|error/i);
-    assert.deepEqual(requests.slice(count), [], "pending session mutations must not send asserted session identities");
+    assert.deepEqual(requests.slice(count), [], "unknown host session must not send a service request");
   });
 
   async function boundedWork() {
@@ -190,8 +199,9 @@ test("plugin service mode uses the configured authority and refuses local mutati
         assert.match(result.content, /cannot read work|unavailable|failed|error/i);
         assert.doesNotMatch(result.content, /Authority-only work|Decoy-only work|Project: beta/);
         assert.deepEqual(readFileSync(issuePath), before, "failed service request must not mutate the decoy");
-        assert.deepEqual(accesses.filter((access) => access !== "options"), ["rpc"],
-          "service tools must not access local integration or register additional RPCs");
+        assert.equal(accesses.includes("options.store"), false, "service tools must not access local store options");
+        assert.equal(accesses.includes("session.hook"), false, "service tools must not register local session hooks");
+        assert.equal(registrations.length, 1, "service tools must not register additional RPCs");
       } finally {
         replyMode = "work";
       }

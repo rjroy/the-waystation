@@ -1,10 +1,14 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isAbsolute, resolve } from "node:path";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { debuglog } from "node:util";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
+import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 
 const timeoutMs = 5000;
 const maxResponseBytes = 1024 * 1024;
+const unknownObservationWrite = () => new Error("Observation write outcome unknown; re-read before retrying");
 
 export function serviceEnvironment(options = {}, env = process.env) {
   const result = { ...env };
@@ -60,16 +64,86 @@ function serviceConfig(env) {
   return { socket: url ? undefined : socket, url, project };
 }
 
+// The credential is kept only in the plugin closure. Same-account processes are
+// not isolated by POSIX file or socket permissions.
+function trustedPath(path, leafType) {
+  const uid = process.getuid();
+  const trustedOwner = (stat) => stat.uid === 0 || stat.uid === uid;
+  const parts = path.split("/").filter(Boolean);
+  let current = "/";
+  const directorySafe = (stat) => stat.isDirectory() && trustedOwner(stat) &&
+    (!(stat.mode & 0o022) || !!(stat.mode & 0o1000));
+  if (!directorySafe(lstatSync(current))) return false;
+  for (let index = 0; index < parts.length; index++) {
+    current = join(current, parts[index]);
+    const stat = lstatSync(current);
+    if (index < parts.length - 1) {
+      if (!directorySafe(stat)) return false;
+    } else if (!trustedOwner(stat) || (leafType === "socket" ? !stat.isSocket() : !stat.isFile())) {
+      return false;
+    }
+  }
+  return parts.length > 0;
+}
+
+export function loadKnowledgeHost(file, env) {
+  try {
+    if (process.platform === "win32" || typeof process.getuid !== "function" ||
+        process.getuid() !== process.geteuid() || typeof file !== "string" ||
+        !isAbsolute(file) || resolve(file) !== file || file.includes("\0") || !trustedPath(file, "file")) return null;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let data;
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid() || !(stat.mode & 0o400) ||
+          (stat.mode & 0o7177) || stat.size > 4096) return null;
+      const buffer = Buffer.alloc(4097);
+      let size = 0;
+      while (size < buffer.length) {
+        const count = readSync(fd, buffer, size, buffer.length - size, null);
+        if (!count) break;
+        size += count;
+      }
+      if (size > 4096) return null;
+      data = JSON.parse(buffer.subarray(0, size).toString("utf8"));
+    } finally { closeSync(fd); }
+    const socket = exactKeys(data, ["hostId", "token", "serviceSocket"]);
+    if (!socket && !exactKeys(data, ["hostId", "token", "serviceUrl"])) return null;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(data.hostId) || typeof data.hostId !== "string" ||
+        typeof data.token !== "string" || !/^[A-Za-z0-9_-]{20,256}$/.test(data.token)) return null;
+    const config = serviceConfig(env);
+    if (socket) {
+      if (typeof data.serviceSocket !== "string" || data.serviceSocket !== config.socket) return null;
+      if (!trustedPath(config.socket, "socket")) return null;
+    } else {
+      if (typeof data.serviceUrl !== "string" || !config.url ||
+          data.serviceUrl !== config.url.origin || data.serviceUrl !== new URL(data.serviceUrl).origin) return null;
+    }
+    return { hostId: data.hostId, token: data.token, socket: config.socket, origin: config.url?.origin };
+  } catch { return null; }
+}
+
+export function knowledgeHostCurrent(host, env) {
+  try {
+    const config = serviceConfig(env);
+    if (host.socket !== config.socket || host.origin !== config.url?.origin) return false;
+    if (host.socket && !trustedPath(host.socket, "socket")) return false;
+    return true;
+  } catch { return false; }
+}
+
 export function requireServiceConfig(env = process.env) {
   serviceConfig(env);
 }
 
-function postService({ socket, url }, path, body, signal) {
+function postService({ socket, url }, path, body, signal, observation = false, write = false, issue = false, host = null) {
   return new Promise((resolveResponse, reject) => {
     let req;
     let timer;
     let settled = false;
     let receivedResponse = false;
+    let connected = false;
+    let attempted = false;
     const settle = (error, value) => {
       if (settled) return;
       settled = true;
@@ -77,12 +151,17 @@ function postService({ socket, url }, path, body, signal) {
       if (error) reject(error);
       else resolveResponse(value);
     };
-    const fail = (error) => {
-      settle(error);
+    const fail = (error, definitive = false) => {
+      const tlsNotAuthenticated = url && !connected && !receivedResponse;
+      settle(write && attempted && !definitive && !tlsNotAuthenticated
+        ? host ? new Error("Knowledge write outcome unknown; re-read before retrying") : issue ? new Error("Issue write outcome unknown; re-read before retrying") : unknownObservationWrite()
+        : host ? new Error("Knowledge service request failed") : error);
       req?.destroy();
     };
     try {
+      if (signal?.aborted) throw new Error("Service request aborted");
       const options = { method: "POST", headers: { "content-type": "application/json" }, signal };
+      if (host) options.agent = false;
       const onResponse = (res) => {
         receivedResponse = true;
         const chunks = [];
@@ -91,7 +170,10 @@ function postService({ socket, url }, path, body, signal) {
         res.on("data", (chunk) => {
           if (settled) return;
           size += chunk.length;
-          if (size > maxResponseBytes) {
+          const limit = host && ["/v1/knowledge/host/proposal-get", "/v1/knowledge/host/proposal-edit",
+            "/v1/knowledge/host/accept", "/v1/knowledge/host/reject"].includes(path)
+            ? 32 * 1024 * 1024 : maxResponseBytes;
+          if (size > limit) {
             fail(new Error("Service response too large"));
             res.destroy();
           } else chunks.push(chunk);
@@ -105,7 +187,47 @@ function postService({ socket, url }, path, body, signal) {
           ended = true;
           if (settled) return;
           if (res.statusCode !== 200) {
-            fail(new Error(`Service work request failed (HTTP ${res.statusCode})`));
+            if (res.statusCode === 413 &&
+                (path === "/v1/observation/get" || path === "/v1/observation/patch")) {
+              let response;
+              try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
+              if (exactKeys(response, ["error"]) && response.error === "observation_detail_too_large") {
+                fail(new Error("Observation detail too large for service response"), true);
+                return;
+              }
+            }
+            if (write || host) {
+              let response;
+              try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
+              const known = host ? new Map([
+                [400, ["invalid_request", "invalid_json"]], [401, ["unauthorized"]],
+                [403, ["write_disabled", "write_forbidden", "reservation_unavailable"]], [404, ["project_unregistered", "project_unavailable", "proposal_unavailable"]],
+                [409, ["revision_conflict", "repository_ambiguous", "knowledge_conflict", "worker_already_enrolled"]], [408, ["request_timeout"]],
+                [413, ["body_too_large"]], [415, ["json_required"]], [503, ["service_busy"]],
+              ]) : issue ? new Map([
+                [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled", "session_unassociated", "write_forbidden"]],
+                [404, ["issue_unavailable", "project_unregistered"]],
+                [409, ["claim_conflict", "revision_conflict", "transfer_conflict", "repository_ambiguous"]],
+                [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],
+              ]) : new Map([
+                [400, ["invalid_request"]], [403, ["write_disabled"]], [404, ["observation_unavailable", "project_unregistered"]],
+                [409, ["revision_conflict"]],
+              ]);
+              const rejected = exactKeys(response, ["error"]) &&
+                known.get(res.statusCode)?.includes(response.error);
+              if (host && rejected) {
+                settle(new Error(`Knowledge service rejected request (HTTP ${res.statusCode}: ${response.error})`));
+                return;
+              }
+              const error = new Error(!issue && res.statusCode === 409 && rejected
+                ? "Revision conflict: observation has changed"
+                : `Service ${issue ? "issue" : "observation"} request failed (HTTP ${res.statusCode}${rejected ? `: ${response.error}` : ""})`);
+              fail(error, rejected);
+              return;
+            }
+            fail(new Error(observation && res.statusCode === 409
+              ? "Revision conflict: observation has changed"
+              : `Service ${issue ? "issue" : observation ? "observation" : "work"} request failed (HTTP ${res.statusCode})`));
             return;
           }
           try { settle(null, JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
@@ -115,7 +237,19 @@ function postService({ socket, url }, path, body, signal) {
       req = url
         ? httpsRequest(new URL(path, url), { ...options, rejectUnauthorized: true }, onResponse)
         : httpRequest({ ...options, socketPath: socket, path }, onResponse);
-      req.on("error", fail);
+      if (host) req.setHeader("authorization", `Waystation-Host ${host.hostId}.${host.token}`);
+      req.on("socket", (connection) => {
+        const markConnected = () => { connected = true; };
+        // HTTPS cannot send the request until certificate authentication succeeds.
+        // A reused socket has already emitted secureConnect for an earlier request.
+        if (url ? req.reusedSocket || connection.authorized : !connection.connecting) markConnected();
+        else connection.once(url ? "secureConnect" : "connect", markConnected);
+      });
+      req.on("error", (error) => {
+        const notConnected = !connected && !receivedResponse &&
+          ["ENOENT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(error.code);
+        fail(error, notConnected);
+      });
       req.on("close", () => {
         if (!receivedResponse) fail(new Error("Service request closed before response"));
       });
@@ -124,11 +258,100 @@ function postService({ socket, url }, path, body, signal) {
         upgradedSocket.destroy();
       });
       timer = setTimeout(() => fail(new Error("Service request timed out")), timeoutMs);
+      attempted = true;
       req.end(JSON.stringify(body));
     } catch (error) {
       fail(error);
     }
   });
+}
+
+const uuid = (value) => typeof value === "string" && uuidPattern.test(value);
+const boundedText = (value, limit) => typeof value === "string" &&
+  Buffer.byteLength(value) <= limit && Buffer.from(value).toString("utf8") === value;
+const hostChange = (input, operation, proposal = false) => {
+  const fields = [...(proposal ? ["operation"] : []), "scope", "path",
+    ...(operation === "add" ? [] : ["revision"]), ...(operation === "remove" ? [] : ["content"])];
+  return exactKeys(input, fields) && validKnowledgeScope(input.scope) && validKnowledgePath(input.path) &&
+    (operation === "add" || revision(input.revision)) &&
+    (operation === "remove" || boundedText(input.content, 32 * 1024));
+};
+const positiveGeneration = (value) => Number.isSafeInteger(value) && value > 0;
+const role = (value) => value === "curator" || value === "reviewer";
+
+function validHostInput(operation, input, project) {
+  if (["add", "patch", "remove"].includes(operation)) return hostChange(input, operation);
+  if (operation === "import") return exactKeys(input, ["project", "data"]) && input.project === project &&
+    boundedText(input.data, 4 * 1024 * 1024) && !!input.data.trim();
+  if (operation === "dispatch-bind") return exactKeys(input, ["reservation"]) &&
+    typeof input.reservation === "string" && /^[A-Za-z0-9_-]{43}$/.test(input.reservation);
+  if (operation === "dispatch-prepare" || operation === "dispatch-check") {
+    return exactKeys(input, ["proposal", "role", "workerSession", ...(operation === "dispatch-check" ? ["generation", "revision"] : [])]) &&
+      uuid(input.proposal) && role(input.role) && identifier(input.workerSession) &&
+      (operation !== "dispatch-check" || (positiveGeneration(input.generation) && revision(input.revision)));
+  }
+  if (!["proposal-get", "proposal-edit", "accept", "reject"].includes(operation)) return false;
+  const fields = ["proposal", ...(operation === "proposal-get" ? [] : ["generation", "revision"]),
+    ...(operation === "proposal-edit" ? ["changes"] : []), ...(operation === "reject" ? ["reason"] : [])];
+  if (!exactKeys(input, fields) || !uuid(input.proposal) ||
+      (operation !== "proposal-get" && (!positiveGeneration(input.generation) || !revision(input.revision))) ||
+      (operation === "reject" && (!boundedText(input.reason, 4096) || !input.reason.trim()))) return false;
+  if (operation === "proposal-edit") {
+    if (!Array.isArray(input.changes) || !input.changes.length || input.changes.length > 20 ||
+        input.changes.some((change) => !change || !["add", "patch", "remove"].includes(change.operation) ||
+          !hostChange(change, change.operation, true) || change.scope !== project)) return false;
+    const paths = input.changes.map(({ path }) => path).sort();
+    if (paths.some((path, index) => index > 0 && (path === paths[index - 1] || path.startsWith(`${paths[index - 1]}/`)))) return false;
+  }
+  return true;
+}
+
+function validHostResult(operation, input, result, project) {
+  if (operation === "add" || operation === "patch") {
+    return knowledgeItem(result) && result.scope === input.scope && result.path === input.path;
+  }
+  if (operation === "remove") return exactKeys(result, ["scope", "path", "removed", "revision"]) &&
+    result.scope === input.scope && result.path === input.path && result.removed === true && result.revision === input.revision;
+  if (operation === "import") return exactKeys(result, ["id", "status", "revision"]) &&
+    uuid(result.id) && result.status === "pending" && revision(result.revision);
+  if (operation === "dispatch-prepare") return exactKeys(result, ["reservation"]) &&
+    typeof result.reservation === "string" && /^[A-Za-z0-9_-]{43}$/.test(result.reservation);
+  if (operation === "dispatch-check") return exactKeys(result, ["current"]) && result.current === true;
+  if (operation === "dispatch-bind") return exactKeys(result, ["proposal", "role", "session", "generation", "revision", "epoch"]) &&
+    uuid(result.proposal) && role(result.role) && typeof result.session === "string" &&
+    positiveGeneration(result.generation) && revision(result.revision) && uuid(result.epoch);
+  return result && typeof result === "object" && !Array.isArray(result) &&
+    ["waystation-proposal-v1", "projman-proposal-v1"].includes(result.format) &&
+    result.id === input.proposal && result.project === project &&
+    revision(result.revision) && ["pending", "accepted", "rejected"].includes(result.status) &&
+    typeof result.original === "string" && typeof result.createdAt === "string" &&
+    Number.isSafeInteger(result.generation) && result.generation >= 0 &&
+    result.assignments && typeof result.assignments === "object" && !Array.isArray(result.assignments) &&
+    Array.isArray(result.candidates) && Array.isArray(result.reviews);
+}
+
+export async function serviceKnowledgeHost(operation, input, env, session, repository, project, signal, host) {
+  if (["http", "https", "net", "tls"].some((category) => debuglog(category).enabled)) {
+    throw new Error("Protected request unavailable with transport debug enabled");
+  }
+  const config = serviceConfig(env);
+  if (!validHostInput(operation, input, project) || !identifier(session) ||
+      !projectSlug(project) || (config.project && config.project !== project) ||
+      (!config.project && !isCanonicalGitHubRepository(repository)) || !knowledgeHostCurrent(host, env)) {
+    throw new Error("Invalid knowledge patch input or scope");
+  }
+  const scope = config.project ? { project } : { repository, expectedProject: project };
+  const read = operation === "proposal-get" || operation === "dispatch-check";
+  const result = await postService(config, `/v1/knowledge/host/${operation}`, { caller: { session, scope }, input },
+    signal, false, !read, false, host);
+  if (!validHostResult(operation, input, result, project) || JSON.stringify(result).includes(host.token)) {
+    throw new Error(read ? "Invalid knowledge service response" : "Knowledge write outcome unknown; re-read before retrying");
+  }
+  return result;
+}
+
+export async function serviceKnowledgePatch(input, env, session, repository, project, signal, host) {
+  return serviceKnowledgeHost("patch", input, env, session, repository, project, signal, host);
 }
 
 export async function serviceWork(env = process.env, signal, repository) {
@@ -154,6 +377,259 @@ const identifier = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128
 const exactKeys = (value, keys) => value !== null && typeof value === "object" &&
   !Array.isArray(value) && Object.keys(value).length === keys.length &&
   keys.every((key) => Object.hasOwn(value, key));
+
+const issueArguments = {
+  get: ["id"], find: ["query", "project"],
+  create: ["type", "name", "project", "parent", "blocked_by", "priority", "status", "description", "notes"],
+  patch: ["id", "revision", "changes"], claim: ["id"],
+  release: ["id", "epoch", "generation"], takeover: ["id", "previousSession", "epoch", "generation"],
+  "transfer-preview": ["id", "destination"], "transfer-confirm": ["id", "destination", "token"],
+};
+const issueId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
+const projectSlug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
+const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const priority = (value) => [null, "P1", "P2", "P3", "P4"].includes(value);
+const status = (value) => ["observation", "open", "in-progress", "closed"].includes(value);
+const parentId = (value) => value === null || issueId(value);
+const nonempty = (value) => typeof value === "string" && !!value.trim();
+const fullIssue = (item) => item && typeof item === "object" && !Array.isArray(item) &&
+  issueId(item.id) && nonempty(item.name) && nonempty(item.type) && status(item.status) &&
+  priority(item.priority) && parentId(item.parent) && projectSlug(item.project) && revision(item.revision) &&
+  Array.isArray(item.blocked_by) && item.blocked_by.every(issueId) &&
+  typeof item.description === "string" && typeof item.notes === "string" && typeof item.ready === "boolean" &&
+  Number.isSafeInteger(item.claim_generation) && item.claim_generation >= 0 &&
+  (item.claim === null || (item.claim && nonempty(item.claim.session) &&
+    Number.isSafeInteger(item.claim.generation) && item.claim.generation > 0 && nonempty(item.claim.epoch)));
+const knowledgeItem = (item) => item && typeof item === "object" && !Array.isArray(item) &&
+  validKnowledgeScope(item.scope) && validKnowledgePath(item.path) && revision(item.revision) &&
+  typeof item.content === "string" && typeof item.createdAt === "string" && typeof item.editedAt === "string" &&
+  (item.reviewedAt === null || typeof item.reviewedAt === "string") &&
+  (item.reviewDigest === null || revision(item.reviewDigest)) &&
+  ((item.reviewedAt === null) === (item.reviewDigest === null));
+
+export async function serviceKnowledgeGet(input, env, signal) {
+  const config = serviceConfig(env);
+  if (!exactKeys(input, ["scope", "path"]) || !validKnowledgeScope(input.scope) || !validKnowledgePath(input.path)) {
+    throw new Error("Invalid knowledge address");
+  }
+  const result = await postService(config, "/v1/knowledge/get", { scope: input.scope, path: input.path }, signal);
+  if (!knowledgeItem(result) || result.scope !== input.scope || result.path !== input.path) {
+    throw new Error("Invalid service knowledge response");
+  }
+  return result;
+}
+
+export async function serviceRefresh(input, env, repository, expectedProject, signal) {
+  const config = serviceConfig(env);
+  const fields = ["issueIds", "knowledgePaths", "issueRefs", "knowledgeRefs"];
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some((key) => !fields.includes(key)) ||
+      !projectSlug(expectedProject) || (config.project && config.project !== expectedProject) ||
+      (!config.project && !isCanonicalGitHubRepository(repository))) throw new Error("Invalid refresh scope or input");
+  const body = config.project ? { project: config.project } : { repository, expectedProject };
+  let count = 0;
+  for (const field of fields) {
+    if (!Object.hasOwn(input, field)) continue;
+    if (!Array.isArray(input[field])) throw new Error("Invalid refresh input");
+    count += input[field].length;
+    body[field] = input[field];
+  }
+  const canonicalSelector = (value) => {
+    if (typeof value !== "string" || !/^[A-Za-z0-9]+$/.test(value)) throw new Error("Invalid refresh selector");
+    return value.toLowerCase();
+  };
+  if (body.issueRefs) body.issueRefs = body.issueRefs.map((ref) => {
+    if (!exactKeys(ref, ["project", "id"])) throw new Error("Invalid refresh input");
+    return { project: canonicalSelector(ref.project), id: ref.id };
+  });
+  if (body.knowledgeRefs) body.knowledgeRefs = body.knowledgeRefs.map((ref) => {
+    if (!exactKeys(ref, ["scope", "path"])) throw new Error("Invalid refresh input");
+    return { scope: canonicalSelector(ref.scope), path: ref.path };
+  });
+  if (count > 20 || (body.issueIds ?? []).some((id) => !issueId(id)) ||
+      (body.knowledgePaths ?? []).some((path) => !validKnowledgePath(path)) ||
+      (body.issueRefs ?? []).some((ref) => !validKnowledgeScope(ref.project) || ref.project === "global" || !issueId(ref.id)) ||
+      (body.knowledgeRefs ?? []).some((ref) =>
+        !validKnowledgeScope(ref.scope) || !validKnowledgePath(ref.path))) throw new Error("Invalid refresh input");
+  const result = await postService(config, "/v1/refresh", body, signal);
+  const workRow = (item, expectedStatus) => item && typeof item === "object" && !Array.isArray(item) &&
+    issueId(item.id) && item.project === expectedProject && nonempty(item.name) && item.status === expectedStatus &&
+    priority(item.priority) && typeof item.blocked === "boolean";
+  const work = result?.work;
+  const missing = result?.missing;
+  let valid = exactKeys(result, ["work", "issues", "knowledge", "missing"]) &&
+    work && work.project === expectedProject && Array.isArray(work.ready) && Array.isArray(work.inProgress) &&
+    work.ready.every((item) => workRow(item, "open") && !item.blocked) &&
+    work.inProgress.every((item) => workRow(item, "in-progress")) &&
+    Array.isArray(result.issues) && result.issues.every(fullIssue) &&
+    Array.isArray(result.knowledge) && result.knowledge.every(knowledgeItem) &&
+    exactKeys(missing, fields) && fields.every((field) => Array.isArray(missing[field]));
+  if (valid) {
+    const key = (scope, id) => JSON.stringify([scope, id]);
+    const issueExpected = [
+      ...(body.issueIds ?? []).map((id) => key(expectedProject, id)),
+      ...(body.issueRefs ?? []).map(({ project, id }) => key(project, id)),
+    ];
+    const knowledgeExpected = [
+      ...(body.knowledgePaths ?? []).map((path) => key(expectedProject, path)),
+      ...(body.knowledgeRefs ?? []).map(({ scope, path }) => key(scope, path)),
+    ];
+    const consume = (list, value) => {
+      const index = list.indexOf(value);
+      if (index < 0) return false;
+      list.splice(index, 1);
+      return true;
+    };
+    for (const field of fields) {
+      const referenceKey = (value) => {
+        if (field === "issueRefs") return exactKeys(value, ["project", "id"]) ? key(value.project, value.id) : null;
+        if (field === "knowledgeRefs") return exactKeys(value, ["scope", "path"]) ? key(value.scope, value.path) : null;
+        return typeof value === "string" ? JSON.stringify(value) : null;
+      };
+      const requested = (body[field] ?? []).map(referenceKey);
+      if (!missing[field].every((value) => {
+        const reference = referenceKey(value);
+        return reference !== null && consume(requested, reference);
+      })) { valid = false; break; }
+    }
+    if (valid) {
+      valid = missing.issueIds.every((id) => consume(issueExpected, key(expectedProject, id))) &&
+        missing.issueRefs.every(({ project, id }) => consume(issueExpected, key(project, id))) &&
+        missing.knowledgePaths.every((path) => consume(knowledgeExpected, key(expectedProject, path))) &&
+        missing.knowledgeRefs.every(({ scope, path }) => consume(knowledgeExpected, key(scope, path))) &&
+        result.issues.every(({ project, id }) => consume(issueExpected, key(project, id))) &&
+        result.knowledge.every(({ scope, path }) => consume(knowledgeExpected, key(scope, path))) &&
+        issueExpected.length === 0 && knowledgeExpected.length === 0;
+    }
+  }
+  if (!valid) throw new Error("Invalid service refresh response");
+  return result;
+}
+
+export async function serviceIssue(operation, input, env, session, repository, expectedProject, signal) {
+  const config = serviceConfig(env);
+  const fields = issueArguments[operation];
+  if (!fields || !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some((key) => !fields.includes(key))) throw new Error("Invalid issue operation input");
+  if (!identifier(session)) throw new Error("Calling session identity unavailable");
+  if (!projectSlug(expectedProject) || (config.project && config.project !== expectedProject) ||
+      (!config.project && !isCanonicalGitHubRepository(repository))) throw new Error("Invalid issue scope");
+  if (operation === "create" && input.project !== undefined &&
+      (typeof input.project !== "string" || input.project.toLowerCase() !== expectedProject)) {
+    throw new Error("Create project must match the active project scope");
+  }
+  const body = config.project ? { project: config.project, session } : { repository, expectedProject, session };
+  for (const field of fields) {
+    if (!Object.hasOwn(input, field) || (operation === "create" && field === "project")) continue;
+    const key = operation === "find" && field === "project" ? "targetProject" : field;
+    body[key] = (key === "targetProject" || key === "destination") && typeof input[field] === "string"
+      ? input[field].toLowerCase() : input[field];
+  }
+  const write = !["get", "find", "transfer-preview"].includes(operation);
+  const result = await postService(config, `/v1/issue/${operation}`, body, signal, false, write, true);
+  let valid;
+  if (operation === "find") {
+    const target = input.project === undefined ? expectedProject : body.targetProject;
+    const summary = (item) => item && typeof item === "object" && issueId(item.id) &&
+      typeof item.name === "string" && item.name.length <= 512 &&
+      (item.type === null || (typeof item.type === "string" && item.type.length <= 128)) &&
+      status(item.status) && priority(item.priority) && parentId(item.parent);
+    valid = result && result.project === target && Array.isArray(result.issues) && result.issues.length <= 20 &&
+      result.issues.every(summary) && typeof result.truncated === "boolean";
+  } else if (operation.startsWith("transfer-")) {
+    valid = result && result.source === expectedProject && result.destination === body.destination &&
+      Array.isArray(result.ids) && result.ids.length > 0 && result.ids.every(issueId) &&
+      result.ids.includes(input.id) && parentId(result.detachedParent) &&
+      (operation === "transfer-preview" ? nonempty(result.token) :
+        result.revisions && typeof result.revisions === "object" && !Array.isArray(result.revisions) &&
+        Object.keys(result.revisions).length === result.ids.length && result.ids.every((id) => revision(result.revisions[id])));
+  } else {
+    valid = fullIssue(result) && result.project === expectedProject && (!input.id || result.id === input.id);
+  }
+  if (!valid) throw new Error(write ? "Issue write outcome unknown; re-read before retrying" : "Invalid service issue response");
+  return result;
+}
+
+export async function serviceObservation(operation, input, env = process.env) {
+  const config = serviceConfig(env);
+  if (!config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
+  if (operation === "projects") {
+    await serviceObservation("overview", {}, env);
+    return { projects: [config.project] };
+  }
+  if (!["overview", "list", "get", "create", "patch"].includes(operation)) throw new Error("Invalid observation operation");
+  if (input.project !== undefined && input.project !== config.project) {
+    throw new Error("Observation project must match WAYSTATION_PROJECT");
+  }
+  const project = config.project;
+  const write = operation === "create" || operation === "patch";
+  const id = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
+  const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const row = (item, status) => item && typeof item === "object" && !Array.isArray(item) &&
+    id(item.id) && item.project === project && typeof item.name === "string" && !!item.name.trim() &&
+    item.status === status && revision(item.revision);
+  const full = (item, status) => row(item, status) &&
+    typeof item.type === "string" && !!item.type.trim() &&
+    (item.parent === null || id(item.parent)) &&
+    Array.isArray(item.blocked_by) && item.blocked_by.every(id) &&
+    [null, "P1", "P2", "P3", "P4"].includes(item.priority) &&
+    typeof item.description === "string" && typeof item.notes === "string" && typeof item.ready === "boolean";
+  if (operation === "list") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const observations = [];
+    const seen = new Set();
+    let after;
+    try {
+      for (;;) {
+        const page = await postService(config, "/v1/observation/list",
+          { project, ...(after === undefined ? {} : { after }) }, controller.signal, true);
+        const hasNext = page && Object.hasOwn(page, "next");
+        if (!exactKeys(page, hasNext ? ["observations", "next"] : ["observations"]) ||
+            !Array.isArray(page.observations) ||
+            !page.observations.every((item) => exactKeys(item, ["id", "project", "name", "status", "revision"]) &&
+              row(item, "observation"))) {
+          throw new Error("Invalid service observation response");
+        }
+        let previous = after;
+        for (const item of page.observations) {
+          if (seen.has(item.id) ||
+              ((after !== undefined || hasNext) && previous !== undefined && previous >= item.id)) {
+            throw new Error("Invalid service observation pagination");
+          }
+          seen.add(item.id);
+          observations.push(item);
+          previous = item.id;
+        }
+        if (!hasNext) return { observations };
+        if (!id(page.next) || !page.observations.length || page.next !== previous ||
+            (after !== undefined && after >= page.next)) {
+          throw new Error("Invalid service observation pagination");
+        }
+        after = page.next;
+      }
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("Service observation request timed out");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const result = await postService(config, `/v1/observation/${operation}`, { ...input, project }, undefined, true, write);
+  let valid;
+  if (operation === "overview") {
+    valid = exactKeys(result, ["observations", "total"]) && Number.isSafeInteger(result.total) && result.total >= 0 &&
+      Array.isArray(result.observations) && result.observations.length === Math.min(result.total, 8) &&
+      result.observations.every((item) => exactKeys(item, ["id", "project", "name", "status", "revision"]) &&
+        row(item, "observation") && Array.from(item.name).length <= 256);
+  } else {
+    const status = operation === "patch" && input.status ? input.status : "observation";
+    valid = full(result, status) && (!input.id || result.id === input.id) &&
+      (!input.text || result.name === input.text);
+  }
+  if (!valid) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
+  return result;
+}
 
 export async function serviceWorkIssue(id, env = process.env, signal, repository, expectedProject) {
   const config = serviceConfig(env);

@@ -26,12 +26,13 @@ try {
     }
     const selection = await serviceLookupSelection({ coreId: flags.get("--core"), terminalId: flags.get("--terminal") });
     console.log(JSON.stringify({ selection }));
+  } else if (args[0] === "observation") {
+    console.log(JSON.stringify(await runObservation(args.slice(1))));
   } else {
     if (serviceMode()) {
       throw new Error("Service mode does not allow administrative commands; run them on the authority in local mode");
     }
     if (args[0] === "creation") console.log(JSON.stringify(runCreation(args.slice(1))));
-    else if (args[0] === "observation") console.log(JSON.stringify(runObservation(args.slice(1))));
     else run(args);
   }
 } catch (error) {

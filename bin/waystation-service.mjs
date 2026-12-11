@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { startService } from "../src/service-socket.mjs";
+import { readKnowledgeHostsFile } from "../src/knowledge-host-auth.mjs";
 
 const controller = new AbortController();
 let server;
@@ -28,9 +29,19 @@ try {
   if (process.env.WAYSTATION_SELECTION !== undefined && process.env.WAYSTATION_SELECTION !== "1") {
     throw new Error("WAYSTATION_SELECTION must be 1 when set");
   }
+  if (process.env.WAYSTATION_OBSERVATION_WRITE !== undefined && process.env.WAYSTATION_OBSERVATION_WRITE !== "1") {
+    throw new Error("WAYSTATION_OBSERVATION_WRITE must be 1 when set");
+  }
+  if (process.env.WAYSTATION_APPLICATION_WRITE !== undefined && process.env.WAYSTATION_APPLICATION_WRITE !== "1") {
+    throw new Error("WAYSTATION_APPLICATION_WRITE must be 1 when set");
+  }
   server = await startService({
     store: process.env.WAYSTATION_STORE, socket: process.env.WAYSTATION_SOCKET, signal: controller.signal,
     ingress: { mode },
+    ...(process.env.WAYSTATION_OBSERVATION_WRITE === "1" ? { observationWrite: true } : {}),
+    ...(process.env.WAYSTATION_APPLICATION_WRITE === "1" ? { applicationWrite: true } : {}),
+    ...(process.env.WAYSTATION_KNOWLEDGE_HOSTS_FILE !== undefined
+      ? { knowledgeHosts: readKnowledgeHostsFile(process.env.WAYSTATION_KNOWLEDGE_HOSTS_FILE) } : {}),
     ...(process.env.WAYSTATION_SELECTION === "1" ? { selection: {} } : {}),
   });
   server.on("error", (error) => {

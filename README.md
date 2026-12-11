@@ -118,7 +118,9 @@ An observation is an existing issue with status `observation`: capture a thought
 
 The authority-local Observation CLI can also read across registered projects without writing: its compact overview returns at most eight rows with the exact total. Ordering is stable, not chronological; browse a selected project for its full list.
 
-The human CLI operates on the configured authority-local store, requires an explicit registered project, and does not provide a remote/service-mode write path. For example:
+For remote Herdr capture, configure the [Windows observation service adapter](herdr/README.md#configure-windows-observation-capture-through-the-service) with one registered project and a Unix-socket or HTTPS service endpoint. HTTPS requires verified TLS. Service mode does not fall back to direct store access. Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes separately require `WAYSTATION_APPLICATION_WRITE=1`. Both are read-only by default. Trusted programs may assert session context for claims; OpenCode supplies the actual session and scope from host context, with no extra login. Read-only knowledge lookup and refresh are available. Protected knowledge writes/import/redispatch require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment is authorized or claimed. Native Windows acceptance remains outstanding.
+
+The human CLI also operates on the configured authority-local store and requires an explicit registered project. For local use:
 
 ```sh
 waystation observation create --project alpha --text "Maybe retry hides the error"

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -111,6 +111,31 @@ function runClient(env) {
   });
 }
 
+function runObservationCli(url, env = {}) {
+  return new Promise((resolveClient, reject) => {
+    const clean = { ...process.env };
+    for (const name of Object.keys(clean)) {
+      if (name.startsWith("WAYSTATION_") || ["NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED", "GIT_DIR", "GIT_WORK_TREE"].includes(name)) delete clean[name];
+    }
+    const child = spawn(process.execPath, [
+      join(root, "bin", "waystation.mjs"), "observation", "--service-url", url, "--service-project", "alpha",
+      "create", "--project", "alpha", "--text", "HTTPS observation",
+    ], { cwd: root, env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill(), 10000);
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (signal) reject(new Error(`CLI terminated by ${signal}: ${stderr}`));
+      else resolveClient({ code, stdout, stderr });
+    });
+  });
+}
+
 test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "waystation-https-"));
   const caFile = join(dir, "ca.pem");
@@ -122,7 +147,11 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
     req.on("end", () => {
       requests.push({ method: req.method, path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
+      res.end(JSON.stringify(req.url === "/v1/observation/create" ? {
+        id: "alpha-abc", project: "alpha", name: "HTTPS observation", status: "observation",
+        revision: "a".repeat(64), type: "task", parent: null, blocked_by: [], priority: null,
+        description: "", notes: "", ready: false,
+      } : {
         project: "alpha", inProgress: [],
         ready: [{ id: "alpha-1", name: "HTTPS authority work", priority: null, blocked: false }],
       }));
@@ -202,4 +231,28 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
       assert.equal(requests.length, before);
     });
   }
+
+  await t.test("observation write reports untrusted TLS, not an unknown write outcome", async () => {
+    const before = requests.length;
+    const store = join(dir, "observation-decoy");
+    const result = await runObservationCli(url, { WAYSTATION_STORE: store });
+    assert.notEqual(result.code, 0, result.stdout);
+    assert.match(result.stderr, /certificate|cert|self.signed|issuer|tls/i);
+    assert.doesNotMatch(result.stderr, /unknown|re-?read.*retr/i);
+    assert.equal(requests.length, before);
+    assert.equal(existsSync(store), false);
+  });
+
+  await t.test("explicit observation service arguments use verified HTTPS", async () => {
+    const before = requests.length;
+    const store = join(dir, "observation-decoy");
+    const result = await runObservationCli(url, { NODE_EXTRA_CA_CERTS: caFile, WAYSTATION_STORE: store });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).name, "HTTPS observation");
+    assert.deepEqual(requests.slice(before), [{
+      method: "POST", path: "/v1/observation/create",
+      body: { project: "alpha", text: "HTTPS observation" },
+    }]);
+    assert.equal(existsSync(store), false);
+  });
 });

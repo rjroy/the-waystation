@@ -237,19 +237,24 @@ test("overview truncates long Unicode titles without altering scoped reads", (t)
   assert.equal(f.json("list", "--project", "alpha").observations[0].name, name);
 });
 
-test("service mode rejects observation administration without touching local authority", (t) => {
+test("service observation rejects unconfigured project enumeration and explicit store overrides", (t) => {
   const f = fixture(t);
   const row = f.json("create", "--project", "alpha", "--text", "Safe");
   const before = snapshot(f.store);
-  const overrides = { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: join(f.directory, "absent.sock") };
+  const overrides = {
+    WAYSTATION_MODE: "service", WAYSTATION_SOCKET: join(f.directory, "absent.sock"), WAYSTATION_PROJECT: "alpha",
+  };
+  const projects = f.invoke(["projects"], { ...overrides, WAYSTATION_PROJECT: "" });
+  refused(projects);
+  assert.match(projects.stderr, /WAYSTATION_PROJECT/);
   for (const args of [
     ["projects"], ["overview"], ["list", "--project", "alpha"], ["get", "--project", "alpha", "--id", row.id],
     ["create", "--project", "alpha", "--text", "No remote write"],
     ["patch", "--project", "alpha", "--id", row.id, "--revision", String(row.revision), "--status", "open"],
   ]) {
-    const result = f.invoke(args, overrides);
+    const result = f.invoke(["--store", f.store, ...args], overrides);
     refused(result);
-    assert.match(result.stderr, /service[\s-]*mode/i);
+    assert.equal(result.stderr.trim(), "waystation: Invalid observation store; service mode does not allow a store override");
   }
   assert.deepEqual(snapshot(f.store), before);
 });

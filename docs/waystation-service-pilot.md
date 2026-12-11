@@ -1,11 +1,12 @@
 # Waystation service pilot: guarded read-only smoke test
 
-This is a generic rehearsal guide, not an installation recipe or authorization
-to use real machines. It describes the current, deliberately limited service
-boundary: HTTPS clients may read registered project work; session claims and
-mutations are not available in service mode. It does not implement or prove
-native Herdr attention delivery, Windows Herdr/OpenCode integration, or a
-complete Waystation MVP.
+This is a read-only rehearsal guide, not an installation recipe or
+authorization to use real machines. Leave `WAYSTATION_APPLICATION_WRITE` and
+`WAYSTATION_OBSERVATION_WRITE` unset for this rehearsal. They separately opt in
+to application writes (including issue claims) and observation writes.
+Protected knowledge also requires [separate host configuration](waystation-protected-knowledge.md).
+This rehearsal does not prove native Herdr attention delivery or Windows
+Herdr/OpenCode integration.
 The Tailscale-only ingress policy is verified against disposable Unix-socket
 fixtures. No live Tailscale Serve or Windows verification has been performed.
 
@@ -199,9 +200,8 @@ issues currently in that registered project's work list. Keep the pilot store
 disposable: peers that can reach the endpoint can read those fixture details.
 URL mode requires an HTTPS origin and explicit project slug; it rejects
 non-HTTPS, conflicting socket transport, missing project, and untrusted TLS
-certificates. Claim is rejected as unassociated, and issue claim/update routes
-are not service mutations. Thus a successful smoke is
-not evidence of write support, OpenCode session association, native Herdr
+certificates. This configuration leaves writes disabled. A successful read
+smoke is not evidence of write support, OpenCode session association, native Herdr
 attention, reliable event delivery/reconnect, or end-to-end Windows agent
 support.
 

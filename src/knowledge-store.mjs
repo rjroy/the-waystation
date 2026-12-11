@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
-import { assertOrdinaryWriter, assertReviewWorker, assertSessionID, prepareWorkerEnrollment } from "./knowledge-authority.mjs";
+import { assertOrdinaryWriter, assertReviewWorker, assertSessionID, prepareFreshWorkerEnrollments, prepareWorkerEnrollment } from "./knowledge-authority.mjs";
 import {
   commitKnowledgeFiles, hashBytes, hashPattern, maxKnowledgeChanges, readKnowledgeEpoch, readManagedFile,
   uuidPattern, validKnowledgePath, validKnowledgeScope,
@@ -83,6 +83,11 @@ export class KnowledgeNotFoundError extends Error {
   }
 }
 
+export class KnowledgeRevisionConflictError extends Error {}
+export class KnowledgeConflictError extends Error {}
+export class KnowledgeGrantDeniedError extends Error {}
+export class KnowledgeProposalUnavailableError extends Error {}
+
 function readItem(store, target) {
   const file = readManagedFile(store, knowledgePath(target), maxKnowledgeFile);
   if (file === null) return null;
@@ -132,9 +137,9 @@ function prepareItem(target, current, content, now, reviewed) {
 
 function requireBase(target, current, operation, revision) {
   if (operation === "add") {
-    if (current) throw new Error(`Knowledge item already exists: ${knowledgePath(target)}`);
+    if (current) throw new KnowledgeConflictError(`Knowledge item already exists: ${knowledgePath(target)}`);
   } else if (!current || current.item.revision !== revision) {
-    throw new Error(`Knowledge revision conflict at ${knowledgePath(target)}; current revision: ${current?.item.revision ?? "missing"}`);
+    throw new KnowledgeRevisionConflictError(`Knowledge revision conflict at ${knowledgePath(target)}; current revision: ${current?.item.revision ?? "missing"}`);
   }
 }
 
@@ -254,7 +259,7 @@ function validateReviewState(proposal) {
 function readProposal(store, id) {
   const path = proposalPath(id);
   const file = readManagedFile(store, path, maxProposalBytes);
-  if (!file) throw new Error(`Proposal does not exist: ${id}`);
+  if (!file) throw new KnowledgeProposalUnavailableError(`Proposal does not exist: ${id}`);
   const { metadata, body: original } = envelope(decode(file.bytes, "proposal"), proposalFormat);
   if (metadata.id !== id || !validKnowledgeScope(metadata.project) || metadata.project === "global" ||
       !isTimestamp(metadata.createdAt) || !Number.isSafeInteger(metadata.generation) || metadata.generation < 0 ||
@@ -290,19 +295,23 @@ function importProposal(store, input, projects) {
 
 // Only the operator fixture (or a future trusted host dispatcher) calls this
 // separate entry point. It is never reachable by choosing a tool operation.
+function assertAssignable(proposal, role, sessionID) {
+  if (proposal.status === "accepted") throw new KnowledgeGrantDeniedError("Accepted proposal cannot be reassigned");
+  if (role === "reviewer") {
+    if (!proposal.candidates.length || proposal.status !== "pending") throw new KnowledgeGrantDeniedError("No pending proposal candidate to review");
+    if (authoredBy(proposal, sessionID) || proposal.assignments.curator?.session === sessionID) {
+      throw new KnowledgeGrantDeniedError("Review requires an independent session, not a curator or author");
+    }
+  }
+}
+
 export function assignKnowledgeWorkerLocked(store, { proposal: id, role }, sessionID) {
   assertSessionID(sessionID);
   if (!roles.includes(role)) invalid("assignment role");
   const projects = new Set(projectRecords(store).map(({ slug }) => slug));
   const { path, before, proposal } = readProposal(store, id);
   if (!projects.has(proposal.project)) invalid("proposal project");
-  if (proposal.status === "accepted") throw new Error("Accepted proposal cannot be reassigned");
-  if (role === "reviewer") {
-    if (!proposal.candidates.length || proposal.status !== "pending") throw new Error("No pending proposal candidate to review");
-    if (authoredBy(proposal, sessionID) || proposal.assignments.curator?.session === sessionID) {
-      throw new Error("Review requires an independent session, not a curator or author");
-    }
-  }
+  assertAssignable(proposal, role, sessionID);
   const generation = proposal.generation + 1;
   if (!Number.isSafeInteger(generation)) invalid("assignment generation");
   const grant = { proposal: id, role, session: sessionID, generation, revision: proposal.revision, epoch: readKnowledgeEpoch(store) };
@@ -316,13 +325,46 @@ export function assignKnowledgeWorkerLocked(store, { proposal: id, role }, sessi
   return grant;
 }
 
+// Caller has resolved the project and holds the canonical lock.
+export function dispatchKnowledgeLocked(store, operation, { input, project, caller, host, snapshot }) {
+  const actor = `host:${host}:${caller}`;
+  assertOrdinaryWriter(store, caller);
+  assertOrdinaryWriter(store, actor);
+  const qualified = `host:${host}:${input.workerSession}`;
+  const record = readProposal(store, input.proposal);
+  const proposal = record.proposal;
+  if (proposal.project !== project) throw new KnowledgeProposalUnavailableError("Proposal is unavailable in this project");
+  const epoch = readKnowledgeEpoch(store);
+  if (operation === "dispatch-check") {
+    const grant = proposal.assignments[input.role];
+    if (!grant || grant.session !== qualified || grant.generation !== input.generation ||
+        grant.revision !== input.revision || proposal.revision !== input.revision || grant.epoch !== epoch ||
+        proposal.status === "accepted") throw new KnowledgeGrantDeniedError("Grant is not current");
+    return { current: true };
+  }
+  if (operation === "dispatch-prepare") {
+    if (input.workerSession === caller) throw new KnowledgeGrantDeniedError("Worker must be distinct from caller");
+    assertAssignable(proposal, input.role, qualified);
+    const enrollment = prepareFreshWorkerEnrollments(store, [input.workerSession, qualified]);
+    const prepared = { project, before: record.before, epoch, generation: proposal.generation, revision: proposal.revision, status: proposal.status };
+    commitKnowledgeFiles(store, [enrollment]);
+    return prepared;
+  }
+  if (!snapshot || snapshot.project !== project || snapshot.before !== record.before || snapshot.epoch !== epoch ||
+      snapshot.generation !== proposal.generation || snapshot.revision !== proposal.revision ||
+      snapshot.status !== proposal.status) throw new KnowledgeRevisionConflictError("Dispatch reservation is stale");
+  assertReviewWorker(store, input.workerSession);
+  assertReviewWorker(store, qualified);
+  return assignKnowledgeWorkerLocked(store, { proposal: input.proposal, role: input.role }, qualified);
+}
+
 function requireGrant(store, proposal, role, sessionID, request) {
   assertReviewWorker(store, sessionID);
   const grant = proposal.assignments[role];
   if (proposal.status === "accepted" || !grant || grant.session !== sessionID || grant.epoch !== readKnowledgeEpoch(store) ||
-      grant.generation !== request.generation) throw new Error(`No current ${role} assignment for this session and generation`);
+      grant.generation !== request.generation) throw new KnowledgeGrantDeniedError(`No current ${role} assignment for this session and generation`);
   if (request.revision !== proposal.revision || grant.revision !== proposal.revision) {
-    throw new Error(`Stale proposal revision; current revision: ${proposal.revision}`);
+    throw new KnowledgeRevisionConflictError(`Stale proposal revision; current revision: ${proposal.revision}`);
   }
   return grant;
 }
@@ -374,7 +416,7 @@ function decideProposal(store, operation, record, input, sessionID, afterAccepta
   fields(input, ["proposal", "generation", "revision", ...(operation === "reject" ? ["reason"] : [])]);
   const { path, before, proposal } = record;
   const grant = requireGrant(store, proposal, "reviewer", sessionID, input);
-  if (proposal.status !== "pending" || authoredBy(proposal, sessionID)) throw new Error("Independent reviewer required for a pending proposal");
+  if (proposal.status !== "pending" || authoredBy(proposal, sessionID)) throw new KnowledgeGrantDeniedError("Independent reviewer required for a pending proposal");
   const now = timestamp();
   const decision = { decision: operation, session: sessionID, revision: grant.revision, generation: grant.generation, epoch: grant.epoch, at: now };
   const files = [];
@@ -407,7 +449,7 @@ function requireScope(projects, scope) {
 
 // Identity comes from the invoking host (or the operator-only fixture), never
 // from request fields. As with issue operations, all checks run under one lock.
-export function runKnowledgeOperationLocked(store, operation, input, { sessionID, afterAcceptanceWrite } = {}) {
+export function runKnowledgeOperationLocked(store, operation, input, { sessionID, afterAcceptanceWrite, expectedProject } = {}) {
   if (!isObject(input)) invalid("request");
   assertSessionID(sessionID);
   const projects = new Set(projectRecords(store).map(({ slug }) => slug));
@@ -431,6 +473,9 @@ export function runKnowledgeOperationLocked(store, operation, input, { sessionID
     case "reject": {
       const record = readProposal(store, input.proposal);
       if (!projects.has(record.proposal.project)) invalid("proposal project");
+      if (expectedProject !== undefined && record.proposal.project !== expectedProject) {
+        throw new KnowledgeProposalUnavailableError("Proposal is unavailable in this project");
+      }
       if (operation === "proposal-get") {
         fields(input, ["proposal"]);
         return record.proposal;

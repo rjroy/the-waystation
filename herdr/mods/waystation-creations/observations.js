@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, setShared, shared } from "herdr";
-import { ObservationConflict, observationTarget, singleLine } from "./observation-cli.js";
+import { ObservationConflict, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
 
 const SAVE = "Save observation";
 const PROMOTE = "Promote to issue";
@@ -50,6 +50,7 @@ function readOnlyText(t, id, text) {
 export class Observations {
   constructor(cli, options, cx) {
     this.cli = cli;
+    this.authorityCurrent = options.authorityCurrent ?? (() => true);
     this.overlay = options.overlay;
     this.target = observationTarget(options);
     this.scope = null;
@@ -246,7 +247,8 @@ export class Observations {
   }
 
   readyToSave(detail) {
-    return Boolean(!this.writing && (!detail || detail.record && !detail.loading && !detail.conflict));
+    return Boolean(this.authorityCurrent() && !this.unknownWrite && !this.writing &&
+      (!detail || detail.record && !detail.loading && !detail.conflict));
   }
 
   save(scope, detail, status, cx) {
@@ -289,7 +291,11 @@ export class Observations {
         if (scope.listRequest) this.loadList(scope, cx, true);
       } catch (error) {
         if (!this.current(scope, detail)) return;
-        if (detail && error instanceof ObservationConflict) detail.conflict = true;
+        if (error instanceof ObservationUnknown) {
+          this.unknownWrite = true;
+          signalObservationChange();
+          this.error = "The save outcome is unknown. Check the observations before making another change.";
+        } else if (detail && error instanceof ObservationConflict) detail.conflict = true;
         else this.error = status === "open" ? "Can’t promote this observation. Your note is still here."
           : status === "closed" ? "Can’t close this observation. Your note is still here."
             : "Can’t save this observation. Your note is still here.";
@@ -383,6 +389,17 @@ export class Observations {
   }
 
   render(t) {
+    if (!this.authorityCurrent()) {
+      return v_flex().id("observations").size_full().p(16).gap(8)
+        .bg(t.popover).text_color(t.foreground)
+        .child(note(t, "Observation configuration changed. Close this dialog to continue."))
+        .when(this.unknownWrite, el => el.child(note(t,
+          "The save outcome is unknown. Check the observations before trying again.", t.blocked)))
+        .child(action(t, "obs-done", "Done", !this.writing, () => {
+          this.cancel();
+          if (typeof this.overlay === "string") closeOverlay(this.overlay);
+        }));
+    }
     const { scope } = this;
     const base = v_flex().id("observations").size_full().min_h(0).p(16).gap(8)
       .bg(t.popover).text_color(t.foreground).text_size(13)
