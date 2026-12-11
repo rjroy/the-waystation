@@ -1,4 +1,4 @@
-// Run with: node --experimental-vm-modules --test herdr/tests/living-studio-sidebar.test.mjs
+// Run with: node --experimental-vm-modules --test herdr/tests/waystation-sidebar.test.mjs
 // This is a description-level mod host, not a replacement for a native render.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const layout = JSON.parse(await readFile(resolve(root, "layouts/living-studio.json"), "utf8"));
+const layout = JSON.parse(await readFile(resolve(root, "layouts/waystation.json"), "utf8"));
 function find(node, id) {
   return node.id === id ? node : node.children?.map(n => find(n, id)).find(Boolean);
 }
@@ -16,12 +16,23 @@ const block = find(layout, "agents");
 const mod = block?.content?.mod;
 const custom = mod && mod !== "sheet-side" && mod !== "agents";
 
+test("the Waystation layout binds its own header and activity mods", () => {
+  assert.equal(layout.id, "root");
+  assert.equal(layout.title, "The Waystation");
+  assert.equal(find(layout, "waystation-header")?.content?.mod, "waystation-chrome");
+  assert.equal(mod, "waystation-activity");
+  assert.equal(find(layout, "sidebar-top")?.content?.mod, "sheet-side");
+  assert.equal(find(layout, "spaces")?.content?.mod, "waystation-creations");
+  assert.equal(find(layout, "spaces")?.content?.props?.part, "spaces");
+  assert.equal(find(layout, "sidebar-footer")?.content?.mod, "sheet-side");
+});
+
 test("the agent area is replaced rather than retaining the generic Agents list", () => {
   assert.ok(custom, "the agents area must render Ready for you and Possibilities, not the generic Agents list");
 });
 
 function makeElement() {
-  const node = { items: [], click: null, label: null };
+  const node = { items: [], click: null, label: null, tip: null };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -31,6 +42,7 @@ function makeElement() {
       return (...args) => {
         if (key === "on_click") target.click = args[0];
         if (key === "accessibility_label") target.label = args[0];
+        if (key === "tooltip") target.tip = args[0];
         if (key === "when" && args[0]) args[1](proxy);
         return proxy;
       };
@@ -59,7 +71,7 @@ function clickable(node, label) {
   return node.click && (text(node).includes(label) || node.label?.includes(label)) ? node : null;
 }
 
-async function host(state) {
+async function host(state, target = mod) {
   const calls = [];
   const context = vm.createContext({ console, Math, JSON, Date });
   const api = {
@@ -68,16 +80,24 @@ async function host(state) {
     spaces: () => state.spaces,
     terminals: () => state.terminals,
     panes: () => [],
-    props: () => block.content.props ?? {},
+    props: () => target === "waystation-creations" ? { part: "spaces" } : block.content.props ?? {},
     layout: () => state.layout ?? layout,
     layoutOptions: () => ({}),
     theme: () => new Proxy({}, { get: (_, key) => String(key) }),
-    checking: () => false,
+    checking: () => target === "waystation-creations",
     focused: () => state.focused ?? null,
     shared: key => state.shared?.[key] ?? null,
     window: () => ({ platform: "linux" }),
     run: (command, args) => calls.push({ command, args }),
     setAgentOrder: () => null,
+    setShared: () => null,
+    closeOverlay: () => null,
+    openOverlay: args => calls.push({ command: "overlay", args }),
+    exec: () => null,
+    hc: () => null,
+    keys: () => [],
+    updates: () => ({ app: {}, mode: "" }),
+    watchFolder: () => null,
   };
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
     v_flex: makeElement, image: makeElement, svg: makeElement,
@@ -98,12 +118,33 @@ async function host(state) {
     });
     return module;
   }
-  const module = await load(resolve(root, "mods", mod, "main.js"));
+  const module = await load(resolve(root, "mods", target, "main.js"));
   await module.evaluate();
   const view = new module.namespace.default();
   view.init?.({}, { notify() {} });
   return { view, calls };
 }
+
+test("Creations retains native space creation and routes menus to its own copy", async () => {
+  const state = { agents: [], terminals: [], spaces: [], machines: [] };
+  const { view, calls } = await host(state, "waystation-creations");
+  view.spaces.rows = () => [];
+  const expanded = view.render();
+  assert.match(text(expanded), /Creations/);
+  const add = clickable(expanded, "New creation");
+  assert.ok(add);
+  assert.equal(add.label, "New creation");
+  assert.equal(add.tip, "New creation");
+  add.click();
+  assert.equal(calls.at(-1)?.command, "space.new");
+  view.spaces.menu({ id: "space-1" });
+  assert.equal(calls.at(-1)?.args?.mod, "waystation-creations");
+  assert.equal(calls.at(-1)?.args?.props?.space, "space-1");
+  const rail = structuredClone(layout);
+  find(rail, "sidebar").size.px = 44;
+  state.layout = rail;
+  assert.ok(clickable(view.render(), "New creation"), "add control remains accessible on the rail");
+});
 
 test("live rows classify native status, use titles, and focus the exact address", { skip: !custom }, async () => {
   const state = {
@@ -243,7 +284,7 @@ test("collapsed sidebar can restore its saved width", { skip: !custom }, async (
   const state = {
     agents: [], terminals: [], spaces: [], machines: [],
     layout: rail,
-    shared: { layout: "living-studio", '[\"sidebar.width\",\"living-studio\"]': 310 },
+    shared: { layout: "waystation", '[\"sidebar.width\",\"waystation\"]': 310 },
   };
   const { view, calls } = await host(state);
   const expand = clickable(view.render(), "Expand sidebar");
@@ -252,6 +293,23 @@ test("collapsed sidebar can restore its saved width", { skip: !custom }, async (
   assert.equal(calls.at(-1)?.command, "layout.resize");
   assert.equal(calls.at(-1)?.args?.id, "sidebar");
   assert.equal(calls.at(-1)?.args?.px, 310);
+});
+
+test("collapsed sidebar uses the Waystation width when no layout name is shared", { skip: !custom }, async () => {
+  const rail = structuredClone(layout);
+  find(rail, "sidebar").size.px = 44;
+  const state = {
+    agents: [], terminals: [], spaces: [], machines: [],
+    layout: rail,
+    shared: { '["sidebar.width","waystation"]': 325 },
+  };
+  const { view, calls } = await host(state);
+  const expand = clickable(view.render(), "Expand sidebar");
+  assert.ok(expand);
+  expand.click({}, { stop_propagation() {}, notify() {} });
+  assert.equal(calls.at(-1)?.command, "layout.resize");
+  assert.equal(calls.at(-1)?.args?.id, "sidebar");
+  assert.equal(calls.at(-1)?.args?.px, 325);
 });
 
 test("a disconnected machine cannot trigger a stale focus", { skip: !custom }, async () => {

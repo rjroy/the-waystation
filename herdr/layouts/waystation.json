@@ -214,7 +214,7 @@
     6,
     18
   ],
-  "title": "The Living Studio",
+  "title": "The Waystation",
   "theme": "graphite",
   "ui_font": "Source Sans 3",
   "colors": {
@@ -255,14 +255,14 @@
       "resizable": false,
       "children": [
         {
-          "id": "living-studio-header",
+          "id": "waystation-header",
           "type": "block",
           "size": {
             "px": 72
           },
           "window_drag": true,
           "content": {
-            "mod": "living-studio-chrome"
+            "mod": "waystation-chrome"
           }
         },
         {
@@ -297,7 +297,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "sheet-side",
+                "mod": "waystation-creations",
                 "props": {
                   "part": "spaces"
                 }
@@ -311,7 +311,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "living-studio-activity"
+                "mod": "waystation-activity"
               }
             }
           ]

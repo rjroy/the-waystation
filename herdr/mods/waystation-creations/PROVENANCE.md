@@ -1,0 +1,14 @@
+# Provenance
+
+This mod is a copy of Herdr desktop's `defaults/mods/sheet-side` from
+Herdr v0.1.21, commit `4e6c8b3b3a146925aeae9069d4c06d328c2c44a1`:
+https://github.com/herdrdev/herdr-app/tree/4e6c8b3b3a146925aeae9069d4c06d328c2c44a1/defaults/mods/sheet-side
+
+The upstream project is licensed under Apache License 2.0; see `LICENSE`.
+The upstream repository has no root `NOTICE` file at this commit.
+The six upstream mod files matched the installed Herdr 0.1.21 files byte
+for byte before modification. Only `main.js` and `spaces.js` were modified:
+overlay self-references target this mod, and the Spaces heading and add
+controls use Creations terminology, including the per-machine empty rows.
+The native space model and
+actions remain in use. Icons still come from Herdr's `workspace-chrome`.

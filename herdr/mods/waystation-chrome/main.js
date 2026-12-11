@@ -1,4 +1,4 @@
-// Living Studio sidebar header (Slice 1).
+// Waystation sidebar header (Slice 1).
 //
 // Composition only: this mod draws the branded header in its own layout
 // block above the shipped `sheet-side` search/toggle row. It does not
@@ -14,7 +14,7 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { layout, theme, window } from "herdr";
 
-const MARK = "mods/living-studio-chrome/approved-a5.svg";
+const MARK = "mods/waystation-chrome/approved-a5.svg";
 const DISPLAY_FONT = "IM FELL English SC";
 const UI_FONT = "Source Sans 3";
 const SIDEBAR_ID = "sidebar";
@@ -30,7 +30,7 @@ function findNode(node, id) {
   return null;
 }
 
-export default class LivingStudioChrome extends View {
+export default class WaystationChrome extends View {
   render() {
     const t = theme();
     const width = findNode(layout(), SIDEBAR_ID)?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
@@ -41,20 +41,20 @@ export default class LivingStudioChrome extends View {
     const hasLights = w?.platform === "macos" && !w.fullscreen && w.titlebar === "none";
 
     if (narrow) {
-      return h_flex().id("living-studio-chrome").size_full().items_center().justify_center()
+      return h_flex().id("waystation-chrome").size_full().items_center().justify_center()
         .when(hasLights, el => el.pt(30))
         .border_b(1).border_color(t.border)
-        .child(h_flex().flex_none().tooltip("The Living Studio")
+        .child(h_flex().flex_none().tooltip("The Waystation")
           .child(image(MARK).size(32).rounded(7).flex_none()));
     }
 
-    return h_flex().id("living-studio-chrome").size_full().items_center().px(12).gap(10)
+    return h_flex().id("waystation-chrome").size_full().items_center().px(12).gap(10)
       .when(hasLights, el => el.pt(30))
       .border_b(1).border_color(t.border)
       .child(image(MARK).size(36).rounded(7).flex_none())
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().truncate().font_family(DISPLAY_FONT).text_size(20).line_height("23px")
-          .text_color(t.foreground).child("The Living Studio"))
+          .text_color(t.foreground).child("The Waystation"))
         .child(div().truncate().font_family(UI_FONT).text_size(12.5).line_height("16px")
           .text_color(t.muted).child("Assume the Possible")));
   }

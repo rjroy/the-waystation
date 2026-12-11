@@ -1,11 +1,11 @@
-# Living Studio pilot — guarded read-only service smoke
+# Waystation service pilot: guarded read-only smoke test
 
 This is a generic rehearsal guide, not an installation recipe or authorization
 to use real machines. It describes the current, deliberately limited service
 boundary: HTTPS clients may read registered project work; session claims and
 mutations are not available in service mode. It does not implement or prove
 native Herdr attention delivery, Windows Herdr/OpenCode integration, or a
-complete Living Studio MVP.
+complete Waystation MVP.
 The Tailscale-only ingress policy is verified against disposable Unix-socket
 fixtures. No live Tailscale Serve or Windows verification has been performed.
 
@@ -129,6 +129,12 @@ HTTP 404 (`project_unregistered`); HTTPS/certificate, DNS, or connection
 failures are connectivity/configuration failures, not authorization results.
 
 ## Optional OpenCode client check
+
+In [normal local use](ai-install.md), OpenCode loads one Waystation plugin
+entry and Waystation matches the active Git repository to a registered project.
+This disposable service-mode fixture instead uses an explicit registered
+project slug. Load only one Waystation plugin entry in the fixture, not a
+second copy alongside the installed plugin.
 
 Only after the independent HTTP smoke succeeds, a Windows OpenCode check may
 use a disposable OpenCode config that loads the reviewed local Waystation

@@ -25,7 +25,7 @@ function expandSidebar() {
   const widthKey = name => JSON.stringify(["sidebar.width", name]);
   const source = root.cloned_from?.name;
   const width = [
-    shared(widthKey(shared("layout") ?? "living-studio")),
+    shared(widthKey(shared("layout") ?? "waystation")),
     source ? shared(widthKey(source)) : null,
     shared("sidebar.width"),
   ].find(value => typeof value === "number" && value >= RAIL_LIMIT);
@@ -88,7 +88,7 @@ function expandedRow(t, row, narrow) {
       .font_semibold().text_color(t.foreground).child(row.title))
     .when(Boolean(row.detail), el => el.child(div().max_w(narrow ? 32 : 58).flex_none()
       .truncate().text_size(10.5).text_color(t.muted).child(row.detail)));
-  const open = button(t, `studio-agent-${row.address}`, row.label, () => activate(row.address), row.focused)
+  const open = button(t, `waystation-agent-${row.address}`, row.label, () => activate(row.address), row.focused)
     .flex_1().min_w(0).h_full().px(narrow ? 4 : 7).gap(6).justify_start()
     .child(marker(t, row.status))
     .child(v_flex().flex_1().min_w(0).child(title).child(subtitle));
@@ -96,7 +96,7 @@ function expandedRow(t, row, narrow) {
   const line = h_flex().w_full().h(40).gap(1).flex_none().items_center().child(open);
   if (row.pane) {
     const label = row.pinned ? "Unpin" : "Pin";
-    line.child(button(t, `studio-pin-${row.address}`, `${label}: ${row.title}`, () => activate(row.address, !row.pinned))
+    line.child(button(t, `waystation-pin-${row.address}`, `${label}: ${row.title}`, () => activate(row.address, !row.pinned))
       .w(narrow ? 22 : 25).h(28).flex_none().justify_center()
       .text_color(row.pinned ? t.accent : t.muted)
       .child(svg(`${ICONS}/${row.pinned ? "pin-off" : "pin"}.svg`).size(13)));
@@ -109,13 +109,13 @@ function railRow(t, row, index) {
   const icon = program?.icon
     ? (program.tint ? svg(program.icon).size(14).text_color(t.foreground) : image(program.icon).size(14))
     : div().text_color(t.muted).text_size(11).child(String(index + 1));
-  const open = button(t, `studio-agent-${row.address}`, row.label, () => activate(row.address), row.focused)
+  const open = button(t, `waystation-agent-${row.address}`, row.label, () => activate(row.address), row.focused)
     .h(28).justify_center();
   const line = h_flex().flex_none().items_center().justify_center();
   if (row.pinned) {
     return line.gap(1)
       .child(open.w(21).p(0).gap(0).flex_col().child(icon).child(marker(t, row.status, true)))
-      .child(button(t, `studio-pin-${row.address}`, `Unpin: ${row.title} · ${row.address}`,
+      .child(button(t, `waystation-pin-${row.address}`, `Unpin: ${row.title} · ${row.address}`,
         () => activate(row.address, false))
         .w(18).h(28).p(0).justify_center().text_color(t.accent)
         .child(svg(`${ICONS}/pin-off.svg`).size(12)));
@@ -135,7 +135,7 @@ function section(t, title, rows, empty, narrow) {
     .children(rows.map(row => expandedRow(t, row, narrow)));
 }
 
-export default class LivingStudioActivity extends View {
+export default class WaystationActivity extends View {
   render() {
     const t = theme();
     const width = sidebarWidth();
@@ -145,7 +145,7 @@ export default class LivingStudioActivity extends View {
 
     const ready = rows.filter(row => row.status === "blocked" || row.status === "done");
     const working = rows.filter(row => row.status === "working");
-    const scroll = v_flex().id("studio-activity-scroll").flex_1().min_h(0)
+    const scroll = v_flex().id("waystation-activity-scroll").flex_1().min_h(0)
       .overflow_y_scrollbar().mode("hover");
     const root = v_flex().size_full().min_h(0).bg(t.chrome);
     if (folded) {
@@ -155,7 +155,7 @@ export default class LivingStudioActivity extends View {
           el => el.child(div().h(1).mx(9).my(4).flex_none().bg(t.border)))
         .children(background.map((row, index) => railRow(t, row, ready.length + index)));
       return root.child(scroll).child(h_flex().h(29).flex_none().items_center().justify_center().child(
-        button(t, "studio-expand-sidebar", "Expand sidebar", expandSidebar)
+        button(t, "waystation-expand-sidebar", "Expand sidebar", expandSidebar)
           .size(24).justify_center().text_color(t.muted).child(svg(`${ICONS}/sidebar.svg`).size(14))));
     }
 
