@@ -11,10 +11,12 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   lists working agents. Rows lead with the terminal title and open the exact
   pane or peek at a pane-less helper. A helper's error counts as blocked,
   but its raw `done` is not an unread completion. Herdr owns acknowledgement.
-- **Creations** is the native Spaces list under a profile-specific label.
-  Its navigation and operations are unchanged. A Space still closes with its
-  last tab. There is no independent Creation persistence, Paused group, or
-  Observations UI.
+  Each section remembers its own collapsed state for the layout. Its count
+  stays visible, and folding the rows does not resize the sidebar split.
+- **Creations** keeps native Spaces and their controls. If checkout recognition
+  is enabled on the Linux authority, it remembers registered checkouts
+  automatically. They stay in the same list after their last matching Space
+  closes. There is no Paused group or Observations UI.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
   opens idle pane agents and lets you unpin pinned rows. No Waystation service,
@@ -30,6 +32,22 @@ Space operations are unchanged. Herdr stores preferences per mod and its
 inputs, so Creations starts with separate machine-row fold and reconnect
 preferences rather than inheriting them from the stock sidebar.
 
+In the expanded sidebar, **Open** lists live Spaces above **Closed**, which
+lists remembered checkouts without a matching Space on that machine. Each
+section groups rows by system, with **This computer** first and named remote
+systems after it. A project can be open on one machine and closed on another.
+Unavailable systems are labeled in **Closed**. The folded rail keeps the
+same order in a compact view, with system icons and tooltips. Each **Closed**
+system heading folds and remembers its rows independently of **Open**,
+including in the rail.
+
+With letter marks enabled, open rows keep their native Space colors and
+letters even when the row shows a project name. A closed row shows the last
+known native mark for that checkout, saved in the sidebar's local preferences.
+If no mark was observed, it uses the project initial. Reopening creates a
+Space with Herdr's normal appearance; the remembered mark identifies the
+closed row but does not set the new Space's color or letter.
+
 Herdr replaces its shipped mods on upgrade or startup but does not update
 this copy. To rebase it onto a newer Herdr version, compare against that
 version's shipped `sheet-side`, port the upstream changes you need while
@@ -38,6 +56,83 @@ result against the installed API declarations and validate it in the
 sandbox. Record the new source version with the copy. Keep the layout and
 the three mods together when rolling back to an earlier revision; use
 [Revert](#revert) to return to stock Herdr.
+
+### Enable automatic checkout recognition on the Linux authority
+
+In the **installed copy** of `layouts/waystation.json`, set these props on the
+`spaces` block, keeping `part: "spaces"`:
+
+```json
+{
+  "part": "spaces",
+  "creationCli": "/absolute/path/to/bin/waystation.mjs",
+  "creationStore": "/absolute/path/to/the/authority/store"
+}
+```
+
+Use a trusted, executable Waystation CLI installed on the Linux authority.
+`creationCli` can also be `waystation` if Herdr's environment finds the correct
+version. Set `creationStore` to the absolute path to the authority store, or
+omit it if Herdr's environment already selects that store. The checked-in
+layout does not opt in. Do not enable this on a service client. Remote
+inspection and reopening use the existing Herdr connection over Tailscale;
+the target needs `node`, `git`, and `hc`. The mappings are saved on the
+authority, not on the target.
+
+1. Focus a terminal in a registered Git checkout and leave it there briefly.
+   Creations checks the terminal's reported working directory in the
+   background, even if the Space started in a different folder. Waystation
+   verifies the checkout's GitHub origin and machine before remembering it.
+   Unregistered or conflicting checkouts remain ordinary Spaces with no prompt.
+2. When one live Space matches a saved checkout, its row in **Creations** shows
+   the project name. Click to select that exact Space, right-click for its
+   native menu, or drag it to reorder in the expanded sidebar. If several
+   Spaces match, each keeps its own native row and name. Creations does not
+   pick one for you.
+3. Close the last matching Space on a machine. The project moves to that
+   machine's group under **Closed** and stays reachable in the folded rail.
+   Click the row for the machine you want to reopen a native Space at the
+   verified checkout root, not at the last terminal's subdirectory. If that
+   machine is offline or the checkout cannot be verified, Creations stops
+   rather than guessing a route, opening elsewhere, or cloning a repository.
+
+There is one saved checkout per project and permanent Herdr machine ID.
+Automatic recognition never replaces an existing mapping. Older project
+registrations without a pinned GitHub identity can match if Waystation can
+verify the origin from the Git directory in the registration; this does not
+rewrite the registration.
+
+For Windows targets, the sidebar accepts drive-letter case, slash direction,
+and trailing separator variations when comparing a Space's starting folder
+with the saved root. Directory case alone is not proof of a match. Recognition
+from a terminal in a different folder requires Herdr to report that focused
+terminal's working directory; reopening still requires the authority to
+verify the exact saved root and machine.
+
+#### Deliberately pin or replace a checkout
+
+No CLI step is required for normal recognition. To inspect mappings, pin a
+checkout without opening it, or deliberately replace a moved checkout or
+changed origin, run the CLI on the Linux authority:
+
+```bash
+waystation creation --store "$store" list
+waystation creation --store "$store" link --folder "$local_checkout"
+waystation creation --store "$store" link --folder "$remote_checkout" \
+  --machine "$current_alias" --system-id "$permanent_core_id" --replace
+```
+
+Use absolute paths native to the target machine. Pass `--replace` only when
+you intend to overwrite that project's mapping on the selected machine.
+`hc machine ls --json` lists current remote aliases and permanent IDs. The
+CLI checks the origin again before saving a replacement. Relaunch or remount
+the sidebar to read mappings changed outside it.
+
+To disable checkout recognition while keeping the rest of the profile,
+remove both props from the installed layout and remount it. To roll back to a
+previous release, restore the backed-up layout and mods together. Neither
+operation erases `creation-checkouts.json` from the authority store or changes
+the normal Space lifecycle.
 
 ## Files (the complete deployment manifest)
 
@@ -141,6 +236,17 @@ the stock Spaces operations and that search, the header, and an ordinary shell
 still work. Switch to `main` and check that it still shows **Spaces**. Local
 sandbox verification does not verify a remote connection.
 
+To verify automatic recognition, opt in only in the sandbox layout and point
+it at a disposable authority store with a registered local Git checkout.
+Focus an existing Space in that checkout, wait for recognition, and check
+that the project has one row under **Open** and **This computer**, with its
+native mark, selection, and context menu. Close the last matching Space,
+check that its row and mark move to **Closed**, then reopen and verify the
+checkout root. Repeat with the sidebar folded. Also check two Spaces
+at the same checkout: both should be individually selectable. A local
+sandbox or VM test does not prove Windows remote behavior. Verify that
+separately on an approved Windows target before relying on it.
+
 The repository's sidebar behavior tests can also be run from the root:
 
 ```bash
@@ -152,6 +258,10 @@ Only after reviewing the sandbox, open a fresh normal shell and set
 native check blocks before switching the live window to `waystation`.
 If replacing an installed custom profile, take the
 [migration backup](#migrate-an-existing-custom-profile) before the live copy.
+Copying the checked-in layout leaves checkout recognition off. Back up any
+installed opt-in settings before copying, then reapply the approved CLI
+and store paths to the installed layout if you want to enable it. Do not
+copy the sandbox store into the live authority store.
 
 On Herdr-app 0.1.21, a running window may see the copied layout before
 it discovers the new mod. If `status` reports `no mod folder` despite
@@ -217,7 +327,8 @@ done
 
 `rmdir` preserves any nonempty mod data directory. Remove the layout's
 `.state` file only on a full revert. Leave `settings.json` untouched; its
-saved Waystation layout choices are inert without the layout.
+saved Waystation layout choices are inert without the layout. Leave the
+authority store and its checkout mappings in place.
 
 ## Asset provenance
 

@@ -10,5 +10,6 @@ The six upstream mod files matched the installed Herdr 0.1.21 files byte
 for byte before modification. Only `main.js` and `spaces.js` were modified:
 overlay self-references target this mod, and the Spaces heading and add
 controls use Creations terminology, including the per-machine empty rows.
-The native space model and
-actions remain in use. Icons still come from Herdr's `workspace-chrome`.
+The native space model and actions remain in use. `creation-cli.js` and
+`linked-projects.js` are Waystation additions for the opt-in project list.
+Icons still come from Herdr's `workspace-chrome`.

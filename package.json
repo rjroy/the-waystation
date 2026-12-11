@@ -12,6 +12,7 @@
     "src/store-config.mjs",
     "src/host-knowledge.mjs",
     "src/herdr-identity.mjs",
+    "src/creation-checkouts.mjs",
     "src/github-repository.mjs",
     "src/selection-observer.mjs",
     "src/tui.tsx",

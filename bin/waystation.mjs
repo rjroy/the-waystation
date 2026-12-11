@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { run } from "../src/store-init.mjs";
 import { serviceLookupSelection, serviceMode } from "../src/service-client.mjs";
+import { runCreation } from "../src/creation-checkouts.mjs";
 
 try {
   const args = process.argv.slice(2);
@@ -28,7 +29,8 @@ try {
     if (serviceMode()) {
       throw new Error("Service mode does not allow administrative commands; run them on the authority in local mode");
     }
-    run(args);
+    if (args[0] === "creation") console.log(JSON.stringify(runCreation(args.slice(1))));
+    else run(args);
   }
 } catch (error) {
   console.error(`waystation: ${error.message}`);

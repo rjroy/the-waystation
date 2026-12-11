@@ -1,8 +1,10 @@
 // Modified for Waystation: local overlay target and Creations heading/action label.
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, machines, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
+import { creationCli } from "./creation-cli.js";
+import { LinkedProjects } from "./linked-projects.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -14,11 +16,25 @@ export default class SheetSide extends View {
     this.part = options?.part ?? "spaces";
     const persist = !checking();
     if (this.part === "spaces") {
-      this.spaces = new SpaceList(cx, persist);
+      this.spaces = new SpaceList(cx, persist, known => this.linkedProjects?.invalidateUnavailableRoutes(known));
       this.scroll = ScrollHandle.new();
+      if (persist) {
+        const cli = creationCli(options?.creationCli, options?.creationStore);
+        if (cli) this.waitForCreationWindow(cli, cx);
+      }
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     }
+  }
+
+  waitForCreationWindow(cli, cx) {
+    // Timer callbacks have their own context and can notify. Only rearm while
+    // WindowInfo is missing; once the platform is known there is no pending timer.
+    cx.timer.after(150, cx => {
+      const platform = window()?.platform;
+      if (!platform) this.waitForCreationWindow(cli, cx);
+      else if (platform === "linux" && !this.linkedProjects) this.linkedProjects = new LinkedProjects(cli, cx);
+    });
   }
 
   button(t, id, glyph, label, action) {
@@ -91,7 +107,7 @@ export default class SheetSide extends View {
   }
 
   revealSpace() {
-    if (this.spaces.activeAt >= 0) this.scroll.scroll_to_item(this.spaces.activeAt);
+    if (this.revealedAt >= 0) this.scroll.scroll_to_item(this.revealedAt);
   }
 
   cancelSpaceDrag(cx) {
@@ -103,11 +119,17 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const spaceRows = this.spaces.rows(t, narrow, allSpaces);
+    const slots = machines();
+    const colors = this.spaces.colors(allSpaces, slots);
+    const { notices = [], dormant = [], live } = this.linkedProjects?.rows(t, narrow, allSpaces, colors) ?? {};
+    const spaceRows = this.spaces.rows(t, narrow, allSpaces, live, slots, colors);
+    const openHeading = !narrow && spaceRows.length > 0;
+    const closedHeading = !narrow && dormant.length > 0;
     const active = allSpaces.find(s => s.active)?.id;
-    if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
+    const activeAt = this.spaces.activeAt < 0 ? -1 : this.spaces.activeAt + Number(openHeading);
+    if (active !== this.revealed || activeAt !== this.revealedAt || this.narrow !== narrow) {
       this.revealed = active;
-      this.revealedAt = this.spaces.activeAt;
+      this.revealedAt = activeAt;
       this.narrow = narrow;
       this.revealSpace();
     }
@@ -128,7 +150,12 @@ export default class SheetSide extends View {
           cx.notify();
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
-        .children(spaceRows));
+        .when(openHeading, el => el.child(this.heading(t, "Open").h(25).text_color(t.muted)))
+        .children(spaceRows)
+        .children(notices)
+        .when(closedHeading, el => el.child(this.heading(t, "Closed").h(25).text_color(t.muted)
+          .when(openHeading, head => head.mt(7).border_t(1).border_color(t.border))))
+        .children(dormant));
   }
 
   agentList(t, narrow) {
