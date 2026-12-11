@@ -1,0 +1,205 @@
+import { div } from "gpui-kit";
+import { Button, h_flex, v_flex } from "gpui-base";
+import { layout, openOverlay, run, shared, window } from "herdr";
+import { creationCli } from "./creation-cli.js";
+import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
+import { icon } from "./menus.js";
+import { observationCli } from "./observation-cli.js";
+import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
+import { findNode } from "./sidebar.js";
+
+const BLOCK = "observations";
+const COLLAPSED_HEIGHT = 32;
+const DEFAULT_HEIGHT = 168;
+const REFRESH_INTERVAL = 30_000;
+
+function authorityFrom(root) {
+  const content = findNode(root, "spaces")?.content;
+  if (content?.mod !== "waystation-creations" || content.props?.part !== "spaces") return null;
+  const { creationCli: command, creationStore } = content.props;
+  if (typeof command !== "string" || (creationStore !== undefined && typeof creationStore !== "string")) return null;
+  return { creationCli: command, ...(creationStore === undefined ? {} : { creationStore }) };
+}
+
+const sameAuthority = (a, b) => a === b || (a && b && a.creationCli === b.creationCli && a.creationStore === b.creationStore);
+const visible = root => !findNode(root, "sidebar")?.hidden && !findNode(root, BLOCK)?.hidden;
+const active = win => win?.platform === "linux" && win.active !== false && win.visible !== false;
+
+function button(t, id, label, handler) {
+  return Button.new(id).flex().h(25).flex_none().min_w(0).items_center().rounded(6).border(1)
+    .border_color("#00000000").text_color(t.muted).accessibility_label(label).tooltip(label)
+    .disabled(!handler).tab_stop(Boolean(handler))
+    .when(Boolean(handler), el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+      .focus(s => s.border_color(t.accent)).on_click((_e, cx) => handler(cx)));
+}
+
+export class ObservationSidebar {
+  constructor(cx) {
+    this.authority = null;
+    this.visit(cx);
+    // The shared marker handles writes from the dialog. A low-rate refresh
+    // also picks up authority changes made outside this window.
+    this.timer = cx.timer.every(1_000, cx => this.visit(cx));
+  }
+
+  visit(cx) {
+    if (this.closed) return;
+    if (!active(window())) { this.wasActive = false; return; }
+    const root = layout();
+    if (!visible(root)) { this.wasActive = false; return; }
+    const authority = authorityFrom(root);
+    if (!sameAuthority(authority, this.authority)) {
+      this.authority = authority;
+      const cli = authority && observationCli(authority.creationCli, authority.creationStore);
+      this.scope = cli ? { authority, cli } : null;
+      this.capture?.deadline.cancel();
+      this.capture = null;
+      cx.notify();
+    }
+    const visiting = !this.wasActive;
+    this.wasActive = true;
+    const scope = this.scope;
+    if (scope && (visiting || scope.marker !== shared(OBSERVATIONS_CHANGED) ||
+        scope.lastRead === undefined || Date.now() - scope.lastRead >= REFRESH_INTERVAL)) this.refresh(scope, cx);
+  }
+
+  isCurrent(scope, root = layout()) {
+    return !this.closed && this.scope === scope && visible(root) &&
+      window()?.platform === "linux" && sameAuthority(scope.authority, authorityFrom(root));
+  }
+
+  refresh(scope, cx) {
+    if (scope.loading || !this.isCurrent(scope) || !active(window())) return;
+    const marker = shared(OBSERVATIONS_CHANGED);
+    scope.loading = true;
+    scope.error = false;
+    cx.notify();
+    cx.spawn(async cx => {
+      let result;
+      try { result = await scope.cli.overview(); } catch {}
+      scope.loading = false;
+      if (!this.isCurrent(scope)) return;
+      if (marker !== shared(OBSERVATIONS_CHANGED) && active(window())) {
+        this.refresh(scope, cx);
+        return;
+      }
+      scope.marker = marker;
+      scope.lastRead = Date.now();
+      if (result) scope.result = { total: result.total, rows: result.rows.map(row => ({
+        ...row, title: displayText(row.name).replaceAll("\n", " · ").trim(),
+      })) };
+      else scope.error = true;
+      cx.notify();
+    });
+  }
+
+  open(scope, target = {}) {
+    if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
+    openOverlay({ mod: "waystation-creations", kind: "dialog", modal: true, width: 560, height: 440,
+      props: { observationDialog: true, ...scope.authority, ...target } });
+  }
+
+  add(scope, cx) {
+    if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
+    const choice = focusedCheckout();
+    if (!choice) { this.open(scope); return; }
+    const request = {};
+    this.capture = request;
+    const finish = (defaultProject, cx) => {
+      if (this.capture !== request) return;
+      this.capture = null;
+      request.deadline.cancel();
+      cx.notify();
+      this.open(scope, defaultProject ? { defaultProject } : {});
+    };
+    request.deadline = cx.timer.after(3_500, cx => finish(null, cx));
+    cx.notify();
+    cx.spawn(async cx => {
+      let project;
+      try {
+        const cli = creationCli(scope.authority.creationCli, scope.authority.creationStore);
+        project = await verifyObservationCheckout(cli, choice, () => this.capture === request && this.isCurrent(scope));
+      } catch {} // Without current checkout proof, the dialog needs a project choice.
+      finish(project, cx);
+    });
+  }
+
+  cancel() {
+    this.closed = true;
+    this.timer.cancel();
+    this.capture?.deadline.cancel();
+    this.capture = null;
+  }
+
+  toggleHeight() {
+    const node = findNode(layout(), BLOCK);
+    if (!node || node.hidden) return;
+    const height = node.size?.px ?? DEFAULT_HEIGHT;
+    if (height > COLLAPSED_HEIGHT) this.expandedHeight = height;
+    run("layout.resize", { id: BLOCK, px: height <= COLLAPSED_HEIGHT ?
+      this.expandedHeight ?? DEFAULT_HEIGHT : COLLAPSED_HEIGHT });
+  }
+
+  row(t, scope, row, narrow) {
+    const { title } = row;
+    const label = `${title} · ${row.project}`;
+    const item = button(t, `observation-preview-${row.id}`, label, () => {
+      if (scope.result?.rows.includes(row)) this.open(scope, { project: row.project, id: row.id });
+    });
+    if (narrow) return item.w(36).h(28).justify_center().gap(4)
+      .child(icon("file-text", 13))
+      .child(div().text_size(10.5).child(row.project[0].toUpperCase()));
+    return item.h(34).w_full().px(7).justify_start()
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).line_height("16px").font_medium().text_color(t.foreground).child(title))
+        .child(div().truncate().text_size(11.5).line_height("14px").text_color(t.muted).child(row.project)));
+  }
+
+  render(t, root, narrow) {
+    const block = findNode(root, BLOCK);
+    const collapsed = (block?.size?.px ?? DEFAULT_HEIGHT) <= COLLAPSED_HEIGHT;
+    const scope = this.scope && this.isCurrent(this.scope, root) ? this.scope : null;
+    const foldLabel = collapsed ? "Expand observations" : "Collapse observations";
+    const fold = button(t, "observations-fold", foldLabel, () => this.toggleHeight())
+      .w(narrow ? 17 : 23).justify_center().child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 10 : 12));
+    const header = h_flex().h(COLLAPSED_HEIGHT).flex_none().gap(1).items_center().px(narrow ? 2 : 8);
+    if (!narrow) header.child(div().flex_1().min_w(0).truncate().px(6).text_size(12).font_semibold()
+      .text_color(t.foreground).child("Observations"));
+    else header.justify_center();
+    header.child(fold);
+    if (scope) {
+      const add = button(t, "observations-add", "+ Observation", this.capture ? null : cx => this.add(scope, cx))
+        .w(narrow ? 20 : 27).justify_center().child(icon("plus", narrow ? 13 : 15));
+      if (this.capture) add.tooltip("Checking current checkout…");
+      header.child(add);
+    }
+
+    const panel = v_flex().size_full().min_h(0).bg(t.chrome).child(header);
+    if (collapsed) return panel;
+    const list = v_flex().id("observations-overview").flex_1().min_h(0)
+      .px(narrow ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover");
+    const message = (text, color = t.muted) => div().px(6).py(3)
+      .text_size(11.5).line_height("16px").text_color(color).child(text);
+    if (narrow) list.items_center();
+    if (!scope) {
+      if (!narrow) list.child(message("Observations aren’t enabled on this device."));
+    } else {
+      if (scope.error) {
+        if (!narrow) list.child(message(scope.result ? "Couldn’t refresh observations." : "Couldn’t load observations.", t.blocked));
+        const retry = button(t, "observations-retry", "Retry observations", cx => this.refresh(scope, cx));
+        list.child(narrow ? retry.w(36).justify_center().text_size(10.5).child("Retry") : retry.px(6).child("Retry"));
+      } else if (!scope.result) {
+        if (!narrow) list.child(message("Loading observations…"));
+      } else if (scope.result.total === 0 && !narrow) list.child(message("No unresolved observations."));
+      if (scope.result) list.children(scope.result.rows.map(row => this.row(t, scope, row, narrow)));
+    }
+    panel.child(list);
+    if (scope?.result && scope.result.total > scope.result.rows.length) {
+      const all = button(t, "observations-browse", "Browse all observations", () => this.open(scope))
+        .h(24).justify_center().px(4).text_size(11.5)
+        .child(narrow ? icon("file-text", 13) : `Browse all ${scope.result.total}`);
+      panel.child(h_flex().flex_none().justify_center().child(all));
+    }
+    return panel;
+  }
+}

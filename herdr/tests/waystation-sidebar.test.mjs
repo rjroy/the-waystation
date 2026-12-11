@@ -24,6 +24,12 @@ test("the Waystation layout binds its own header and activity mods", () => {
   assert.equal(find(layout, "sidebar-top")?.content?.mod, "sheet-side");
   assert.equal(find(layout, "spaces")?.content?.mod, "waystation-creations");
   assert.equal(find(layout, "spaces")?.content?.props?.part, "spaces");
+  const lists = find(layout, "sidebar-lists")?.children ?? [];
+  const agentsIndex = lists.findIndex(node => node.id === "agents");
+  assert.ok(agentsIndex >= 0);
+  assert.equal(lists[agentsIndex + 1]?.id, "observations");
+  assert.equal(lists[agentsIndex + 1]?.content?.mod, "waystation-creations");
+  assert.equal(lists[agentsIndex + 1]?.content?.props?.part, "observation-sidebar");
   assert.equal(find(layout, "sidebar-footer")?.content?.mod, "sheet-side");
 });
 
@@ -48,6 +54,7 @@ function makeElement() {
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
+        if (key === "disabled") target.isDisabled = args[0];
         if (key === "when" && args[0]) args[1](proxy);
         return proxy;
       };
@@ -91,6 +98,7 @@ function glyphFill(node, glyph) {
 
 async function host(state, target = mod) {
   const calls = [];
+  const clipboard = [];
   const pending = [];
   const timers = new Set();
   let elapsed = 0;
@@ -111,6 +119,11 @@ async function host(state, target = mod) {
   const cx = {
     notify() { if (rendering) throw new Error("cx.notify() is not allowed during the render phase"); },
     stop_propagation() {},
+    write_to_clipboard: value => clipboard.push(value),
+    focus_handle() {
+      let focused = false;
+      return { focus: () => { focused = true; }, is_focused: () => focused };
+    },
     // Native spawn enters the callback synchronously, up to its first await.
     spawn: task => pending.push((async () => task(cx))()),
     timer: { after: (ms, task) => timer(ms, task, false), every: (ms, task) => timer(ms, task, true) },
@@ -144,7 +157,7 @@ async function host(state, target = mod) {
     window: () => state.window === undefined ? { platform: "linux", active: true, visible: true } : state.window,
     run: (command, args) => calls.push({ command, args }),
     setAgentOrder: order => state.onAgentOrder?.([...order]),
-    setShared: () => null,
+    setShared: (key, value) => state.onSharedWrite?.(key, value) ?? null,
     closeOverlay: () => null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
@@ -156,6 +169,19 @@ async function host(state, target = mod) {
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
     v_flex: makeElement, image: makeElement, svg: makeElement,
     Button: { new: makeElement },
+    InputState: { new: (options = {}) => {
+      let value = options.value ?? "";
+      const handlers = new Map();
+      return {
+        value: () => value,
+        set_value: next => { value = next; },
+        on: (event, handler) => { handlers.set(event, handler); return true; },
+        focus() {}, blur() {}, release: () => true,
+        // Simulate native typing separately from programmatic set_value.
+        type(next) { value = next; handlers.get("change")?.({}, cx); },
+      };
+    } },
+    Input: { new: input => { const element = makeElement(); element.input = input; return element; } },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) } };
   const sources = new Map();
   function sourceModule(path) {
@@ -185,7 +211,7 @@ async function host(state, target = mod) {
     try { return render(cx); }
     finally { rendering = false; }
   };
-  return { view, calls, cx, settle, tick };
+  return { view, calls, clipboard, cx, settle, tick };
 }
 
 test("Creations retains native space creation and routes menus to its own copy", async () => {
@@ -216,6 +242,464 @@ const nativeSpace = (id, folder, machine = null, fields = {}) => ({
 });
 const json = value => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
 
+// Observation integration uses the same description-level host as Creations.
+// It records argument vectors, so literal input is never interpreted by a shell.
+async function observationHost({ platform = "linux", options = {
+  creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces",
+} } = {}) {
+  const invocations = [];
+  const issue = { id: "obs-1", project: "orchard", name: "A fallen branch",
+    status: "observation", revision: "rev:original" };
+  const second = { id: "obs-2", project: "mill", name: "A loose hinge",
+    status: "observation", revision: "rev:second" };
+  const configuredLayout = structuredClone(layout);
+  find(configuredLayout, "spaces").content.props = { part: "spaces", ...options };
+  const state = {
+    liveCreations: true, creationProps: { part: "observation-sidebar" }, layout: configuredLayout,
+    window: { platform, active: true, visible: true },
+    agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    hc: args => [...args].includes("status")
+      ? json({ core: { id: "linux-core", name: "workstation" } }) : json({ machines: [] }),
+    exec: (file, args, execOptions) => {
+      const argv = [...args];
+      invocations.push({ file, args: argv, on: execOptions?.on ?? null });
+      if (file === "git") return { code: 128, stdout: "", stderr: "not a repository" };
+      if (argv[0] === "creation") return json({ checkouts: [] });
+      if (argv[0] === "observation") {
+        if (argv.includes("overview")) return json({ observations: [issue, second], total: 2 });
+        if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
+        if (argv.includes("list")) return json({ observations: argv.includes("mill") ? [second] : [issue] });
+        if (argv.includes("get")) return json(argv.includes("obs-2") ? second : issue);
+      }
+      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+    },
+  };
+  const h = await host(state, "waystation-creations");
+  h.view.render();
+  await h.tick();
+  return { ...h, state, issue, second, invocations };
+}
+
+test("Observation opens an accessible dialog from its expanded and folded sidebar without terminal actions", async t => {
+  for (const folded of [false, true]) {
+    await t.test(folded ? "folded" : "expanded", async () => {
+      const h = await observationHost();
+      if (folded) {
+        const rail = structuredClone(h.state.layout);
+        find(rail, "sidebar").size.px = 44;
+        h.state.layout = rail;
+      }
+      const action = clickable(h.view.render(), "Observation");
+      assert.ok(action, "Observation must be an accessible actionable control");
+      assert.match(action.label ?? "", /observation/i);
+      await action.click({}, h.cx);
+      await h.settle();
+      const overlay = h.calls.find(call => call.command === "overlay");
+      assert.equal(overlay?.args?.kind, "dialog");
+      assert.deepEqual(h.calls.filter(call => call.command !== "overlay"), [],
+        "opening observations must not write to a terminal or launch an agent");
+    });
+  }
+});
+
+test("Observation does not grant CLI authority without trusted Linux opt-in", async t => {
+  for (const [name, platform, options] of [
+    ["Windows", "windows", { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
+    ["unknown platform", null, { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
+    ["not configured", "linux", {}],
+  ]) {
+    await t.test(name, async () => {
+      const h = await observationHost({ platform, options });
+      await h.tick(1_000);
+      const action = clickable(h.view.render(), "Observation");
+      if (action) {
+        await action.click({}, h.cx);
+        await h.settle();
+      }
+      assert.ok(!h.invocations.some(call => call.args[0] === "observation"));
+      assert.ok(!h.calls.some(call => call.command !== "overlay"));
+    });
+  }
+});
+
+test("Observation dialog obtains registered projects and loads selected observation details through CLI", async () => {
+  const h = await observationHost();
+  const action = clickable(h.view.render(), "Observation");
+  assert.ok(action, "expected Observation action");
+  await action.click({}, h.cx);
+  await h.settle();
+  const overlay = h.calls.find(call => call.command === "overlay");
+  assert.equal(overlay?.args?.kind, "dialog");
+  assert.ok(overlay.args.props, "dialog must receive its configuration");
+  const dialogState = { ...h.state, creationProps: overlay.args.props };
+  const dialog = await host(dialogState, overlay.args.mod);
+  dialog.view.render();
+  await dialog.tick();
+  const projects = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("projects"));
+  assert.ok(projects, "project choices come from the registered-project CLI");
+  assert.equal(projects.file, "/opt/Waystation Tools/waystation");
+  assert.equal(projects.on, null);
+  assert.ok(projects.args.includes("/tmp/store with spaces"));
+  const project = clickable(dialog.view.render(), "orchard");
+  assert.ok(project, "a registered project must be selectable");
+  await project.click({}, dialog.cx);
+  await dialog.settle();
+  const list = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("list"));
+  assert.ok(list?.args.includes("orchard"), "listing is scoped to the selected project");
+  assertSummary(list.args, "list");
+  const row = clickable(dialog.view.render(), "A fallen branch");
+  assert.ok(row, "the selected Creation's observation is actionable");
+  await row.click({}, dialog.cx);
+  await dialog.settle();
+  const get = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("get"));
+  assert.ok(get?.args.includes("orchard") && get.args.includes("obs-1"),
+    "opening a row fetches that observation in its project");
+  assertSummary(get.args, "get");
+  assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), []);
+});
+
+test("Observation sidebar shows overview rows with Creation and opens a row directly without terminal effects", async () => {
+  const h = await observationHost();
+  await h.tick(1_000);
+  const overview = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("overview"));
+  assert.ok(overview, "sidebar reads one cross-project overview snapshot");
+  assert.equal(overview.file, "/opt/Waystation Tools/waystation");
+  assert.equal(overview.on, null);
+  assert.ok(overview.args.includes("/tmp/store with spaces"));
+  const tree = h.view.render();
+  assert.match(text(tree), /Observations/);
+  const row = clickable(tree, "A loose hinge");
+  assert.ok(row, "overview note is actionable");
+  assert.match(text(row), /mill/, "the row identifies its Creation");
+  await row.click({}, h.cx);
+  await h.settle();
+  const overlay = h.calls.find(call => call.command === "overlay");
+  assert.equal(overlay?.args?.kind, "dialog");
+  assert.equal(overlay.args.props?.observationDialog, true);
+  assert.equal(overlay.args.props?.project, "mill");
+  assert.equal(overlay.args.props?.id, "obs-2");
+  assert.equal(overlay.args.props?.creationCli, "/opt/Waystation Tools/waystation");
+  assert.equal(overlay.args.props?.creationStore, "/tmp/store with spaces");
+  const dialog = await host({ ...h.state, creationProps: overlay.args.props }, overlay.args.mod);
+  dialog.view.render();
+  await dialog.tick();
+  const get = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("get"));
+  assert.ok(get, "opening a sidebar row fetches its current detail");
+  assertFlag(get.args, "--project", "mill");
+  assertFlag(get.args, "--id", "obs-2");
+  assertSummary(get.args, "get");
+  assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), [],
+    "row selection must not change focus, write a terminal, or launch an agent");
+});
+
+test("The Creations section no longer contains an Observation action", async () => {
+  const h = await observationHost();
+  const spaces = await host({ ...h.state, creationProps: { part: "spaces",
+    creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces" } }, "waystation-creations");
+  spaces.view.render();
+  await spaces.tick();
+  assert.equal(clickable(spaces.view.render(), "+ Observation"), null);
+});
+
+function findInput(node, label) {
+  if (!node?.items) return null;
+  if (node.input && node.label === label) return node.input;
+  return node.items.map(child => findInput(child, label)).find(Boolean) ?? null;
+}
+
+async function observationDialog({ conflict = false, listFailsOnce = false, title = "A fallen branch",
+  failedDetail = false } = {}) {
+  const invocations = [];
+  let row = { id: "obs-1", project: "orchard", name: title,
+    status: "observation", revision: "opaque:before" };
+  let created = null;
+  let failList = listFailsOnce;
+  let rejectPatch = conflict;
+  const state = {
+    liveCreations: true, agents: [], terminals: [], panes: [], spaces: [],
+    machines: [{ name: null, layout: "ready" }],
+    creationProps: { observationDialog: true, creationCli: "/opt/Waystation Tools/waystation",
+      creationStore: "/tmp/store with spaces" },
+    exec: (file, args, options) => {
+      const argv = [...args];
+      invocations.push({ file, args: argv, on: options?.on ?? null });
+      const flag = name => argv[argv.indexOf(name) + 1];
+      if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
+      if (argv.includes("list")) {
+        if (failList) {
+          failList = false;
+          return { code: 1, stdout: "", stderr: "Temporary list failure" };
+        }
+        const unavailable = failedDetail ? { ...row, id: "obs-unavailable", name: "A missing note",
+          revision: "opaque:missing" } : null;
+        return json({ observations: [row, unavailable, created].filter(item => item?.status === "observation") });
+      }
+      if (argv.includes("get")) {
+        if (failedDetail && flag("--id") === "obs-unavailable") {
+          return { code: 1, stdout: "", stderr: "Observation temporarily unavailable" };
+        }
+        return json(row);
+      }
+      if (argv.includes("create")) {
+        created = { ...row, id: "obs-2", name: flag("--text"), revision: "opaque:created" };
+        return json(created);
+      }
+      if (argv.includes("patch")) {
+        if (rejectPatch) {
+          rejectPatch = false;
+          row = { ...row, name: "Changed elsewhere", revision: "opaque:remote" };
+          return { code: 1, stdout: "", stderr: "Revision conflict: current revision opaque:remote" };
+        }
+        if (flag("--revision") !== row.revision) return { code: 1, stdout: "", stderr: "Revision conflict" };
+        row = { ...row, name: argv.includes("--text") ? flag("--text") : row.name,
+          status: argv.includes("--status") ? flag("--status") : row.status, revision: "opaque:after" };
+        return json(row);
+      }
+      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+    },
+  };
+  const h = await host(state, "waystation-creations");
+  async function click(label) {
+    const control = clickable(h.view.render(), label);
+    assert.ok(control, `Expected ${label}: ${text(h.view.render())}`);
+    await control.click({}, h.cx);
+    await h.settle();
+  }
+  function input() {
+    const result = findInput(h.view.render(), "Observation text");
+    assert.ok(result, "retained input must have the Observation text accessibility label");
+    return result;
+  }
+  h.view.render();
+  await h.tick();
+  await click("orchard");
+  return { ...h, invocations, click, input };
+}
+
+function observationCommand(h, command) {
+  const call = h.invocations.filter(entry => entry.args[0] === "observation" && entry.args.includes(command)).at(-1);
+  assert.ok(call, `Expected observation ${command}`);
+  assert.equal(call.file, "/opt/Waystation Tools/waystation");
+  assert.equal(call.on, null);
+  assert.ok(call.args.includes("/tmp/store with spaces"));
+  assertSummary(call.args, command);
+  return call.args;
+}
+
+function assertSummary(args, command) {
+  const format = args.indexOf("--format");
+  assert.ok(format > 0 && format < args.indexOf(command), `Expected summary prefix before ${command}`);
+  assert.equal(args[format + 1], "summary");
+}
+
+function assertFlag(args, name, value) {
+  const index = args.indexOf(name);
+  assert.ok(index >= 0, `Expected ${name} in ${args.join(" ")}`);
+  assert.equal(args[index + 1], value);
+}
+
+test("Observation capture sends literal text to the selected project without terminal effects", async () => {
+  const h = await observationDialog();
+  const draft = `  Maybe "retry" hides $error; $(literal) & [details]?  `;
+  h.input().type(draft);
+  await h.click("Save observation");
+  const args = observationCommand(h, "create");
+  assertFlag(args, "--project", "orchard");
+  assertFlag(args, "--text", draft);
+  assert.deepEqual(h.invocations.filter(call => call.file !== "/opt/Waystation Tools/waystation"), []);
+  assert.deepEqual(h.invocations.filter(call => call.on !== null), []);
+  assert.deepEqual(h.calls, [], "capture must not invoke terminal or agent commands");
+});
+
+test("Saved observation detail exposes its ID and copies only a reference", async () => {
+  const h = await observationDialog();
+  assert.equal(clickable(h.view.render(), "Copy reference"), null,
+    "a new unsaved draft has no observation reference");
+  await h.click("A fallen branch");
+  assert.match(text(h.view.render()), /\bobs-1\b/, "saved detail visibly identifies the observation");
+  const before = h.invocations.length;
+  await h.click("Copy reference");
+  assert.deepEqual(h.clipboard, ["Read Waystation observation obs-1"]);
+  assert.equal(h.invocations.length, before, "copying must not read or write the store");
+  assert.deepEqual(h.calls, [], "copying must not send, route, focus, or launch anything");
+});
+
+test("Observation sidebar rejects an in-flight overview invalidated by a modal save", async () => {
+  let resolveOverview;
+  const delayedOverview = new Promise(resolve => { resolveOverview = resolve; });
+  const sharedState = {};
+  const win = { platform: "linux", active: true, visible: true };
+  const configuredLayout = structuredClone(layout);
+  const authority = { creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces" };
+  find(configuredLayout, "spaces").content.props = { part: "spaces", ...authority };
+  const stale = { id: "obs-1", project: "orchard", name: "Stale snapshot",
+    status: "observation", revision: "opaque:old" };
+  let saved;
+  let overviewReads = 0;
+  const invocations = [];
+  const state = {
+    liveCreations: true, agents: [], terminals: [], panes: [], spaces: [],
+    machines: [{ name: null, layout: "ready" }], layout: configuredLayout,
+    window: win, shared: sharedState,
+    onSharedWrite: (key, value) => { sharedState[key] = value; },
+    exec: (file, args, options) => {
+      const argv = [...args];
+      invocations.push({ file, args: argv, on: options?.on ?? null });
+      if (argv.includes("overview")) {
+        overviewReads++;
+        return overviewReads === 1 ? delayedOverview : json({ observations: [saved], total: 1 });
+      }
+      if (argv.includes("projects")) return json({ projects: ["orchard"] });
+      if (argv.includes("list")) return json({ observations: saved ? [saved] : [] });
+      if (argv.includes("create")) {
+        saved = { id: "obs-2", project: "orchard", name: argv[argv.indexOf("--text") + 1],
+          status: "observation", revision: "opaque:new" };
+        return json(saved);
+      }
+      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+    },
+  };
+  const sidebar = await host({ ...state, creationProps: { part: "observation-sidebar" } }, "waystation-creations");
+  sidebar.view.render();
+  assert.equal(overviewReads, 1, "the initial snapshot is in flight");
+
+  const dialog = await host({ ...state, creationProps: { observationDialog: true, ...authority } }, "waystation-creations");
+  dialog.view.render();
+  await dialog.tick();
+  const project = clickable(dialog.view.render(), "orchard");
+  assert.ok(project);
+  await project.click({}, dialog.cx);
+  await dialog.settle();
+  const input = findInput(dialog.view.render(), "Observation text");
+  assert.ok(input);
+  input.type("Freshly saved note");
+  const save = clickable(dialog.view.render(), "Save observation");
+  assert.ok(save);
+  await save.click({}, dialog.cx);
+  await dialog.settle();
+  assert.ok(saved, "the other view saved before the older snapshot completed");
+  assert.ok(Object.keys(sharedState).length, "the successful save publishes an invalidation marker");
+
+  resolveOverview(json({ observations: [stale], total: 1 }));
+  await sidebar.settle();
+  assert.ok(overviewReads >= 2, "the sidebar rereads after the in-flight snapshot becomes stale");
+  const output = text(sidebar.view.render());
+  assert.match(output, /Freshly saved note/);
+  assert.doesNotMatch(output, /Stale snapshot/);
+  assert.deepEqual(sidebar.calls, []);
+  assert.deepEqual(dialog.calls, []);
+  assert.ok(invocations.every(call => call.on === null));
+});
+
+test("Observation edit, promotion and closure use the loaded opaque revision", async t => {
+  for (const [action, flag, value] of [
+    ["Save observation", "--text", "Edited $literally"],
+    ["Promote to issue", "--status", "open"],
+    ["Close observation", "--status", "closed"],
+  ]) {
+    await t.test(action, async () => {
+      const h = await observationDialog();
+      await h.click("A fallen branch");
+      if (flag === "--text") h.input().type(value);
+      await h.click(action);
+      const args = observationCommand(h, "patch");
+      assertFlag(args, "--project", "orchard");
+      assertFlag(args, "--id", "obs-1");
+      assertFlag(args, "--revision", "opaque:before");
+      assertFlag(args, flag, value);
+      assert.ok(h.invocations.every(call => call.on === null));
+      assert.deepEqual(h.calls, [], "editing and transitions must not invoke terminal or agent commands");
+    });
+  }
+});
+
+test("Observation revision conflict preserves the unsaved draft until the user reviews the latest", async () => {
+  const h = await observationDialog({ conflict: true });
+  await h.click("A fallen branch");
+  const draft = "My unsaved draft $without overwrite";
+  h.input().type(draft);
+  await h.click("Save observation");
+  const args = observationCommand(h, "patch");
+  assertFlag(args, "--revision", "opaque:before");
+  assert.equal(h.input().value(), draft);
+  const patches = h.invocations.filter(call => call.args.includes("patch")).length;
+  await h.click("Review latest");
+  assert.ok(h.invocations.filter(call => call.args.includes("get")).length >= 2,
+    "review must reread the current observation");
+  assert.equal(h.invocations.filter(call => call.args.includes("patch")).length, patches,
+    "review does not silently overwrite the latest observation");
+});
+
+test("A failed target detail load does not trap a clean observation draft", async () => {
+  const h = await observationDialog({ failedDetail: true });
+  await h.click("A fallen branch");
+  assert.equal(h.input().value(), "A fallen branch", "the original detail begins clean");
+  await h.click("A missing note");
+  const reads = () => h.invocations.filter(call => call.args.includes("get"));
+  assertFlag(reads().at(-1).args, "--id", "obs-unavailable");
+
+  const original = clickable(h.view.render(), "A fallen branch");
+  assert.ok(original && !original.isDisabled,
+    "a failed load from a clean detail must leave the original row available without retry or discard");
+  await original.click({}, h.cx);
+  await h.settle();
+  assertFlag(reads().at(-1).args, "--id", "obs-1");
+  assert.equal(reads().filter(call => call.args.includes("obs-unavailable")).length, 1,
+    "returning to the original row must not require a successful retry of the failed target");
+  assert.equal(h.input().value(), "A fallen branch");
+  assert.ok(!h.invocations.some(call => call.args.includes("create") || call.args.includes("patch")),
+    "navigation after a failed read must not write an observation");
+  assert.deepEqual(h.calls, [], "navigation must not invoke terminal or agent actions");
+});
+
+test("Observation capture remains available when the selected project's list fails", async () => {
+  const h = await observationDialog({ listFailsOnce: true });
+  const initial = text(h.view.render());
+  assert.doesNotMatch(initial, /\bno observations\b|\bno notes\b/i,
+    "a failed read must not claim that existing observations are absent");
+  assert.equal(h.invocations.filter(call => call.args.includes("list")).length, 1);
+  const draft = `Literal "$value" and $(not a shell)`;
+  h.input().type(draft);
+  await h.click("Save observation");
+  const args = observationCommand(h, "create");
+  assertFlag(args, "--project", "orchard");
+  assertFlag(args, "--text", draft);
+  let output = text(h.view.render());
+  const retry = clickable(h.view.render(), "Retry");
+  if (retry) {
+    await retry.click({}, h.cx);
+    await h.settle();
+    output = text(h.view.render());
+  }
+  const lists = h.invocations.filter(call => call.args.includes("list"));
+  for (const call of lists) assertSummary(call.args, "list");
+  assert.ok(lists.length >= 2 || /\b(saved|created|captured)\b/i.test(output),
+    "after a successful capture, retry the list or confirm the save");
+  assert.doesNotMatch(output, /\bno observations\b|\bno notes\b/i,
+    "existing observations must not be represented as an empty list");
+  assert.deepEqual(h.calls, []);
+});
+
+test("Multiline core observation opens read-only and can be closed without rewriting text", async () => {
+  const title = "First line\nSecond line";
+  const h = await observationDialog({ title });
+  await h.click("First line");
+  const get = observationCommand(h, "get");
+  assertFlag(get, "--id", "obs-1");
+  assert.match(text(h.view.render()), /First line\s+Second line/,
+    "detail must show the whole existing title");
+  const save = clickable(h.view.render(), "Save observation");
+  assert.ok(!save || save.isDisabled, "unsupported multiline text must not be offered as an editable save");
+  await h.click("Close observation");
+  const args = observationCommand(h, "patch");
+  assertFlag(args, "--project", "orchard");
+  assertFlag(args, "--id", "obs-1");
+  assertFlag(args, "--revision", "opaque:before");
+  assertFlag(args, "--status", "closed");
+  assert.ok(!args.includes("--text"), "a status-only transition must preserve the original title");
+  assert.deepEqual(h.calls, []);
+});
+
 async function creationsHost({
   cli = "waystation", checkouts = [], remote = [], known, resolveCheckout, linkCheckout, window, now, onMachineList, storage,
 } = {}) {
@@ -240,6 +724,9 @@ async function creationsHost({
     exec: (file, args, options) => {
       if (file === "git") return { code: 128, stdout: "", stderr: "fatal: not a git repository" };
       invocations.push({ file, args: [...args], on: options?.on ?? null });
+      if (file === cli && args[0] === "observation" && args.includes("overview")) {
+        return json({ observations: [], total: 0 });
+      }
       if (file !== cli || args[0] !== "creation") throw new Error(`Unexpected exec: ${file} ${args.join(" ")}`);
       if (args[1] === "list") return json({ checkouts: known?.() ?? checkouts });
       if (args[1] === "resolve" && resolveCheckout) return resolveCheckout(args[2], args[3]);
@@ -284,6 +771,64 @@ async function visit(h, turns = 5) {
   }
   return h.view.render();
 }
+
+async function observationWithFocusedCheckout({ checkouts, inspection }) {
+  const unavailable = { code: 1, stdout: "", stderr: "Checkout inspection failed" };
+  const replacement = { ...repo, project: "mill" };
+  const h = await creationsHost({
+    checkouts,
+    // Creation CLI link inspects root and origin against the registry; resolve
+    // additionally checks that they still agree with the saved mapping.
+    linkCheckout: () => inspection === "unavailable" ? unavailable
+      : json(inspection === "replacement" ? replacement : repo),
+    resolveCheckout: () => inspection === "verified" ? json({ ...repo, machine: null })
+      : { code: 1, stdout: "", stderr: "Checkout root or origin changed; relink the checkout" },
+    // Native Space git decoration is independent of the authority-local CLI's
+    // inspection. Keep it unavailable here: the description host has no
+    // filesystem watcher, and a successful decoration probe would start one.
+  });
+  const pane = { tab: "tab-focus", pane: "pane-focus", terminal: "t1", cwd: repo.folder, focused: true };
+  h.state.spaces.push(nativeSpace("focused-shell", repo.folder, null, {
+    name: "Focused shell", active: true, tabs: [{ id: pane.tab }],
+  }));
+  h.state.panes = [pane];
+  h.state.focused = { ...pane, space: "focused-shell" };
+  const configuredLayout = structuredClone(layout);
+  find(configuredLayout, "spaces").content.props = { ...h.state.creationProps, part: "spaces" };
+  const sidebar = await host({ ...h.state, layout: configuredLayout,
+    creationProps: { part: "observation-sidebar" } }, "waystation-creations");
+  await visit(sidebar, 6);
+  const add = clickable(sidebar.view.render(), "+ Observation");
+  assert.ok(add, "the Observation sidebar offers capture");
+  await add.click({}, sidebar.cx);
+  await sidebar.settle();
+  const overlay = sidebar.calls.find(call => call.command === "overlay");
+  assert.equal(overlay?.args?.kind, "dialog");
+  return { h: sidebar, defaultProject: overlay.args.props?.defaultProject };
+}
+
+test("Observation never defaults a saved root without current checkout identity proof", async t => {
+  for (const checkouts of [[repo], [repo, { ...repo, project: "mill" }]]) {
+    await t.test(checkouts.length === 1 ? "one saved mapping" : "multiple saved mappings for the same root", async () => {
+      const { h, defaultProject } = await observationWithFocusedCheckout({ checkouts, inspection: "unavailable" });
+      assert.equal(defaultProject, undefined,
+        "a ready route and exact saved root are not proof of the current repository origin");
+      assert.ok(!h.calls.some(call => call.command !== "overlay"));
+    });
+  }
+});
+
+test("Observation defaults the currently verified focused checkout", async () => {
+  const { defaultProject } = await observationWithFocusedCheckout({ checkouts: [repo], inspection: "verified" });
+  assert.equal(defaultProject, repo.project, "the inspector-verified current checkout may be selected");
+});
+
+test("Observation does not default a stale project after the checkout origin changes", async () => {
+  const { h, defaultProject } = await observationWithFocusedCheckout({ checkouts: [repo], inspection: "replacement" });
+  assert.ok(defaultProject === undefined || defaultProject === "mill",
+    `expected an explicit project choice or the newly verified project, not ${defaultProject}`);
+  assert.ok(!h.calls.some(call => call.command !== "overlay"));
+});
 
 test("Creations remembers a stable focused checkout automatically via the authority-local CLI", async () => {
   const cli = "/opt/Waystation Tools/waystation";

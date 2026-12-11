@@ -47,7 +47,7 @@ function knowledge(store, project, path) {
 export function sessionOperation(location, sessionID, operation, input) {
   const allowed = {
     get: ["id"], patch: ["id", "revision", "changes"],
-    create: ["type", "name", "parent", "blocked_by", "priority", "description", "notes", "project"],
+    create: ["type", "name", "parent", "blocked_by", "priority", "status", "description", "notes", "project"],
     find: ["query", "project"], claim: ["id"],
     release: ["id", "epoch", "generation"],
     takeover: ["id", "previousSession", "epoch", "generation"],

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { readSnapshot } from "../src/work-query.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -32,7 +33,7 @@ function fixture(t) {
   setup("git", ["init", "-q", repo]);
   setup(process.execPath, [admin, "init"]);
   setup(process.execPath, [admin, "register", "alpha", repo]);
-  return { directory, store, env };
+  return { directory, store, repo, env };
 }
 
 function invoke(f, operation, request) {
@@ -64,6 +65,129 @@ function create(f, fields = {}) {
 function get(f, id) {
   return success(invoke(f, "get", { id }));
 }
+
+test("observations retain their wording, are discoverable, and are not work or claimable", { skip }, (t) => {
+  const f = fixture(t);
+  const name = "Maybe the retry button hides the original error?";
+  const observation = create(f, { name, status: "observation" });
+  assert.equal(observation.status, "observation");
+  assert.equal(observation.name, name);
+  assert.equal(observation.ready, false);
+  assert.equal(observation.claim, null);
+  assert.equal(get(f, observation.id).name, name);
+  assert.equal(get(f, observation.id).status, "observation");
+
+  for (const query of [observation.id, "retry button"]) {
+    const found = success(invoke(f, "find", { project: "alpha", query }));
+    const match = found.issues.find((issue) => issue.id === observation.id);
+    assert.ok(match, `find must include the observation for ${query}`);
+    assert.equal(match.name, name);
+    assert.equal(match.status, "observation");
+    assert.equal(match.ready, false);
+  }
+  const work = readSnapshot(f.store, f.repo);
+  assert.ok(!work.ready.some((issue) => issue.id === observation.id));
+  assert.ok(!work.inProgress.some((issue) => issue.id === observation.id));
+  refuse(invoke(f, "claim-if-ready", { id: observation.id, session: "observer" }));
+  assert.deepEqual(get(f, observation.id), observation);
+});
+
+test("observations require an explicit open or closed transition", { skip }, (t) => {
+  const f = fixture(t);
+  const name = "The timeout message might be misleading";
+  const observation = create(f, { name, status: "observation" });
+  refuse(invoke(f, "patch", {
+    id: observation.id, revision: observation.revision, changes: { status: "in-progress" },
+  }));
+  assert.deepEqual(get(f, observation.id), observation);
+
+  const annotated = success(invoke(f, "patch", {
+    id: observation.id, revision: observation.revision, changes: { notes: "Seen once." },
+  }));
+  assert.equal(annotated.status, "observation");
+  assert.equal(annotated.name, name);
+  refuse(invoke(f, "patch", {
+    id: observation.id, revision: observation.revision, changes: { status: "open" },
+  }));
+  const opened = success(invoke(f, "patch", {
+    id: observation.id, revision: annotated.revision, changes: { status: "open" },
+  }));
+  assert.equal(opened.name, name);
+  assert.equal(opened.ready, true);
+  assert.equal(get(f, observation.id).status, "open");
+  assert.ok(readSnapshot(f.store, f.repo).ready.some((issue) => issue.id === observation.id));
+  const claimed = success(invoke(f, "claim-if-ready", { id: observation.id, session: "worker" }));
+  assert.equal(claimed.status, "in-progress");
+  assert.equal(claimed.claim.session, "worker");
+
+  const dismissed = create(f, { name: "Perhaps this is expected", status: "observation" });
+  const closed = success(invoke(f, "patch", {
+    id: dismissed.id, revision: dismissed.revision, changes: { status: "closed" },
+  }));
+  assert.equal(closed.status, "closed");
+  assert.equal(closed.name, dismissed.name);
+  assert.equal(closed.ready, false);
+  assert.equal(get(f, dismissed.id).status, "closed");
+  refuse(invoke(f, "claim-if-ready", { id: dismissed.id, session: "worker" }));
+});
+
+for (const target of ["open", "in-progress", "closed"]) {
+  test(`patch cannot demote ${target} issues to observations`, { skip }, (t) => {
+    const f = fixture(t);
+    const observation = create(f, { status: "observation" });
+    const opened = success(invoke(f, "patch", {
+      id: observation.id, revision: observation.revision, changes: { status: "open" },
+    }));
+    let current = opened;
+    if (target === "in-progress") {
+      current = success(invoke(f, "claim-if-ready", { id: opened.id, session: "worker" }));
+      assert.equal(current.claim.session, "worker");
+    } else if (target === "closed") {
+      current = success(invoke(f, "patch", {
+        id: opened.id, revision: opened.revision, changes: { status: "closed" },
+      }));
+    }
+    assert.equal(current.status, target);
+    const path = join(f.store, "issues", `${current.id}.md`);
+    const before = readFileSync(path);
+    const result = invoke(f, "patch", {
+      id: current.id, revision: current.revision, changes: { status: "observation" },
+    });
+    assert.notEqual(result.status, 0, `demoting ${target} to observation must be refused`);
+    assert.deepEqual(readFileSync(path), before, "refusal must not change issue bytes");
+    assert.deepEqual(get(f, current.id), current, "refusal must preserve revision and claim");
+  });
+}
+
+test("an observation remains editable without leaving observation", { skip }, (t) => {
+  const f = fixture(t);
+  const observation = create(f, { status: "observation" });
+  const edited = success(invoke(f, "patch", {
+    id: observation.id, revision: observation.revision,
+    changes: { notes: "Additional context." },
+  }));
+  assert.equal(edited.status, "observation");
+  assert.equal(edited.notes, "Additional context.");
+  assert.notEqual(edited.revision, observation.revision);
+  refuse(invoke(f, "patch", {
+    id: observation.id, revision: observation.revision, changes: { notes: "Stale edit." },
+  }));
+  assert.deepEqual(get(f, observation.id), edited);
+});
+
+test("ordinary issues retain default readiness and claim behavior alongside observations", { skip }, (t) => {
+  const f = fixture(t);
+  const normal = create(f, { name: "Ordinary task" });
+  assert.equal(normal.status, "open");
+  assert.equal(normal.ready, true);
+  create(f, { name: "Observation alongside ordinary task", status: "observation" });
+  assert.equal(get(f, normal.id).status, "open");
+  assert.ok(readSnapshot(f.store, f.repo).ready.some((issue) => issue.id === normal.id));
+  const claimed = success(invoke(f, "claim-if-ready", { id: normal.id, session: "worker" }));
+  assert.equal(claimed.status, "in-progress");
+  assert.equal(claimed.claim.session, "worker");
+  assert.ok(readSnapshot(f.store, f.repo).inProgress.some((issue) => issue.id === normal.id));
+});
 
 function start(f, operation, request, overrides = {}) {
   const child = spawn(process.execPath, [cli, operation], {

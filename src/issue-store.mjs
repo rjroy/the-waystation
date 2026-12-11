@@ -190,7 +190,7 @@ function validateFields(issue, projects) {
   if (typeof issue.name !== "string" || !issue.name.trim() || typeof issue.type !== "string" || !issue.type.trim()) invalid("issue name or type");
   if (typeof issue.description !== "string" || typeof issue.notes !== "string" ||
       !wellFormedUnicode(issue.description) || !wellFormedUnicode(issue.notes)) invalid("issue Markdown Unicode");
-  if (!["open", "in-progress", "closed"].includes(issue.status) || ![null, "P1", "P2", "P3", "P4"].includes(issue.priority)) invalid("status or priority");
+  if (!["observation", "open", "in-progress", "closed"].includes(issue.status) || ![null, "P1", "P2", "P3", "P4"].includes(issue.priority)) invalid("status or priority");
   if (issue.parent !== null && typeof issue.parent !== "string") invalid("parent");
   if (!Array.isArray(issue.blocked_by) || issue.blocked_by.some((id) => typeof id !== "string")) invalid("blockers");
 }
@@ -208,6 +208,40 @@ function findIssues(state, { project, query = "" }) {
     owner === project && (id.includes(needle) || name.toLowerCase().includes(needle)));
   matches.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   return { project, issues: matches.map((issue) => output(issue, state.records)) };
+}
+
+// The caller holds the canonical store lock. Read and validate the image once.
+export function readObservationOverviewLocked(store) {
+  const state = readState(store);
+  const byProject = new Map(state.projects.map(({ slug }) => [slug, []]));
+  for (const issue of state.records.values()) {
+    if (issue.status === "observation") byProject.get(issue.project).push(issue);
+  }
+  const groups = [...byProject.keys()].sort().map((project) =>
+    byProject.get(project).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const total = groups.reduce((sum, group) => sum + group.length, 0);
+  const observations = [];
+  for (let index = 0; observations.length < 8 && index < total; index++) {
+    for (const group of groups) {
+      const issue = group[index];
+      if (!issue) continue;
+      const { id, project, name, status, revision } = issue;
+      let end = 0;
+      let previousEnd = 0;
+      let count = 0;
+      while (end < name.length && count < 256) {
+        previousEnd = end;
+        end += name.codePointAt(end) > 0xffff ? 2 : 1;
+        count++;
+      }
+      const preview = end < name.length
+        ? `${name.slice(0, previousEnd)}…`
+        : name;
+      observations.push({ id, project, name: preview, status, revision });
+      if (observations.length === 8) break;
+    }
+  }
+  return { observations, total };
 }
 
 function getIssue(state, id) {
@@ -265,11 +299,13 @@ function nextId(state, project, parent) {
 
 function create(store, state, request) {
   assertAllocatorContinuity(store, state.issued);
+  const status = request.status === undefined ? "open" : request.status;
+  if (!["open", "observation"].includes(status)) invalid("initial issue status");
   const issue = {
     id: nextId(state, request.project, request.parent ?? null),
     project: request.project, type: request.type, name: request.name,
     parent: request.parent ?? null, blocked_by: request.blocked_by ?? [],
-    priority: request.priority ?? null, status: "open", claim: null, claim_generation: 0,
+    priority: request.priority ?? null, status, claim: null, claim_generation: 0,
     description: request.description ?? "", notes: request.notes ?? "",
   };
   validateFields(issue, state.projects);
@@ -289,7 +325,9 @@ function patch(store, state, request) {
   if (!request.changes || typeof request.changes !== "object" || Array.isArray(request.changes)) invalid("changes");
   const allowed = new Set(["name", "type", "parent", "blocked_by", "priority", "status", "description", "notes"]);
   if (Object.keys(request.changes).some((key) => !allowed.has(key))) invalid("immutable or unsupported issue field");
+  if (request.changes.status === "observation") invalid("observation is only an initial issue status");
   const issue = { ...current, ...request.changes };
+  if (current.status === "observation" && issue.status === "in-progress") invalid("observation transition; open it before starting work");
   if (issue.status !== "in-progress") issue.claim = null;
   validateFields(issue, state.projects);
   state.records.set(issue.id, issue);

@@ -23,13 +23,19 @@ function checkout(value) {
 
 export const checkoutKey = ({ project, systemId }) => `${project}/${systemId}`;
 
-export function creationCli(command, store) {
+export function localAuthority(command, store, area) {
   if ((command !== "waystation" && !localPath(command)) || (store !== undefined && !localPath(store))) return null;
-  const prefix = store === undefined ? ["creation"] : ["creation", "--store", store];
-  const ask = async (args, timeout) => parse(await exec(command, [...prefix, ...args], { on: null, timeout }));
+  const prefix = store === undefined ? [area] : [area, "--store", store];
+  return (args, timeout) => exec(command, [...prefix, ...args], { on: null, timeout });
+}
+
+export function creationCli(command, store) {
+  const authority = localAuthority(command, store, "creation");
+  if (!authority) return null;
+  const ask = async (args, timeout) => parse(await authority(args, timeout));
   return {
-    async list() {
-      const data = await ask(["list"], 5_000);
+    async list(timeout = 5_000) {
+      const data = await ask(["list"], timeout);
       if (!Array.isArray(data?.checkouts)) throw new Error("Invalid checkout list.");
       const rows = new Map();
       for (const value of data.checkouts) {
@@ -48,8 +54,8 @@ export function creationCli(command, store) {
       if (row.systemId !== route.systemId) throw new Error("Incorrect checkout machine.");
       return row;
     },
-    async resolve(linked) {
-      const data = await ask(["resolve", linked.project, linked.systemId], 45_000);
+    async resolve(linked, timeout = 45_000) {
+      const data = await ask(["resolve", linked.project, linked.systemId], timeout);
       const row = checkout(data);
       if (checkoutKey(row) !== checkoutKey(linked) || row.folder !== linked.folder ||
           (data.machine !== null && !safeId(data.machine)) || !folderOn(row.folder, data.machine)) {

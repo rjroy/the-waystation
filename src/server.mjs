@@ -143,7 +143,7 @@ export default Plugin.define({
       const issueTools = [
         ["create", "Create an issue in the active project.", object({
           type: string, name: string, project: { ...string, description: "Optional precondition; must match the active project." }, parent: optionalString, blocked_by: { type: "array", items: string },
-          priority: issueChanges.properties.priority, description: string, notes: string,
+          priority: issueChanges.properties.priority, status: { enum: ["observation", "open"] }, description: string, notes: string,
         }, ["type", "name"])],
         ["find", "Find issue IDs or titles, including closed and blocked issues, in a registered project.", object({ query: string, project: string }, [])],
         ["claim", "Claim ready work for the calling session.", object({ id: string }, ["id"])],

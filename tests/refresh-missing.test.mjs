@@ -55,6 +55,26 @@ function registerBeta(f) {
   f.command(process.execPath, [admin, "register", "beta", repo]);
 }
 
+test("session observation creation and explicit refresh preserve status without adding work", (t) => {
+  const f = fixture(t);
+  const ready = create(f, "Ordinary ready work");
+  const observation = sessionOperation(f.repo, "session-a", "create", {
+    type: "task", name: "Observed retry behavior", status: "observation",
+  });
+  assert.equal(observation.status, "observation");
+
+  const fetched = sessionOperation(f.repo, "session-a", "get", { id: observation.id });
+  assert.equal(fetched.status, "observation");
+  const found = sessionOperation(f.repo, "session-a", "find", { query: "Observed retry behavior" });
+  assert.equal(found.issues.find((item) => item.id === observation.id)?.status, "observation");
+
+  const result = f.refresh({ issueIds: [observation.id] });
+  assert.equal(result.issues.find((item) => item.id === observation.id)?.status, "observation");
+  assert.deepEqual(result.missing.issueIds, []);
+  assert.ok(result.work.ready.some((item) => item.id === ready.id));
+  assert.ok(![...result.work.ready, ...result.work.inProgress].some((item) => item.id === observation.id));
+});
+
 test("refresh retains current work and existing knowledge when another session removes knowledge", (t) => {
   const f = fixture(t);
   const ready = create(f, "Current ready work");
