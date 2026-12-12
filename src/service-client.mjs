@@ -4,6 +4,7 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "
 import { isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
+import { matchesIssueList } from "./issue-list.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 
 const timeoutMs = 5000;
@@ -186,7 +187,20 @@ function postService({ socket, url }, path, body, signal, observation = false, w
         res.on("end", () => {
           ended = true;
           if (settled) return;
-          if (res.statusCode !== 200) {
+            if (res.statusCode !== 200) {
+              if (path === "/v1/issue/list" && [404, 409, 413].includes(res.statusCode)) {
+                let response;
+                try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* generic failure below */ }
+                const message = {
+                  404: ["project_unregistered", "Project is not registered at the Waystation authority. Specify --project <slug>."],
+                  409: ["repository_ambiguous", "Project detection is ambiguous at the Waystation authority. Specify --project <slug>."],
+                  413: ["issue_row_too_large", "An issue row exceeds the service response limit."],
+                }[res.statusCode];
+                if (exactKeys(response, ["error"]) && response.error === message[0]) {
+                  fail(new Error(message[1]));
+                  return;
+                }
+              }
             if (res.statusCode === 413 &&
                 (path === "/v1/observation/get" || path === "/v1/observation/patch")) {
               let response;
@@ -548,6 +562,49 @@ export async function serviceIssue(operation, input, env, session, repository, e
   }
   if (!valid) throw new Error(write ? "Issue write outcome unknown; re-read before retrying" : "Invalid service issue response");
   return result;
+}
+
+export async function serviceIssueList({ project, repository, ...filters }, env = process.env) {
+  const config = serviceConfig(env);
+  if (project !== undefined && config.project !== undefined && project !== config.project) {
+    throw new Error("Issue list --project must match WAYSTATION_PROJECT");
+  }
+  const selected = project ?? config.project;
+  if (!selected && !isCanonicalGitHubRepository(repository)) {
+    throw new Error("Cannot detect a GitHub project from this directory. Specify --project <slug>.");
+  }
+  const scope = selected ? { project: selected } : { repository };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const issues = [];
+  let after;
+  let resolvedProject = selected;
+  try {
+    for (;;) {
+      const page = await postService(config, "/v1/issue/list",
+        { ...scope, ...filters, ...(after === undefined ? {} : { after }) }, controller.signal, false, false, true);
+      const hasNext = page && Object.hasOwn(page, "next");
+      if (!exactKeys(page, hasNext ? ["project", "issues", "next"] : ["project", "issues"]) ||
+          !projectSlug(page.project) || (resolvedProject !== undefined && page.project !== resolvedProject) ||
+          !Array.isArray(page.issues)) throw new Error("Invalid service issue list response");
+      resolvedProject = page.project;
+      for (const row of page.issues) {
+        if (!exactKeys(row, ["id", "name", "priority", "status"]) || !issueId(row.id) || !nonempty(row.name) ||
+            !priority(row.priority) || !matchesIssueList(row, filters) || (after !== undefined && row.id <= after)) {
+          throw new Error("Invalid service issue list row");
+        }
+        after = row.id;
+        issues.push(row);
+      }
+      if (!hasNext) return { project: resolvedProject, issues };
+      if (!page.issues.length || page.next !== after) throw new Error("Invalid service issue list pagination");
+    }
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("Service issue list request timed out");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function serviceObservation(operation, input, env = process.env) {

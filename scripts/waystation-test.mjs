@@ -17,6 +17,7 @@ const tests = [
   "tests/service-client.test.mjs",
   "tests/service-issue-operations.test.mjs",
   "tests/service-socket.test.mjs",
+  "tests/issue-cli.test.mjs",
   "herdr/tests/waystation-sidebar.test.mjs",
 ];
 

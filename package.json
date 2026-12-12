@@ -20,6 +20,8 @@
     "src/tui.tsx",
     "src/work-rpc.mjs",
     "src/work-view.mjs",
+    "src/issue-cli.mjs",
+    "src/issue-list.mjs",
     "src/issue-store.mjs",
     "src/knowledge-authority.mjs",
     "src/knowledge-host-auth.mjs",
