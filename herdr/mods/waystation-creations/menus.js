@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { copyObservationReference } from "./observations.js";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
 export function formatShortcut(keys, mac) {
@@ -61,6 +62,7 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
+    if (options.menu === "observation") return;
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
@@ -136,8 +138,16 @@ export class SidebarMenu {
     closeOverlay(props().overlay);
   }
 
+  observationItems() {
+    return [{ label: "Copy reference", icon: "file-text", action: cx => {
+      copyObservationReference(this.options.id, cx);
+      closeOverlay(props().overlay);
+    } }];
+  }
+
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.options.menu === "observation" ? this.observationItems()
+      : this.options.menu === "space" ? this.spaceItems() : this.machines();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
@@ -155,7 +165,7 @@ export class SidebarMenu {
             : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
         } else if (e.key === "enter") {
           if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
-          else menu[this.at]?.action();
+          else menu[this.at]?.action(cx);
         } else return;
         cx.stop_propagation();
         cx.notify();
@@ -166,7 +176,7 @@ export class SidebarMenu {
           .text_color(t.foreground).when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
           .on_click((_e, cx) => {
             this.at = i;
-            item.action();
+            item.action(cx);
             cx.notify();
           })
           .child(icon(item.icon, 14).text_color(t.muted))

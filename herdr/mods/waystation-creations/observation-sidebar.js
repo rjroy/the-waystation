@@ -137,6 +137,11 @@ export class ObservationSidebar {
     const label = `${title} · ${row.project}`;
     const item = button(t, `observation-preview-${row.id}`, label, () => {
       if (scope.result?.rows.includes(row)) this.open(scope, { project: row.project, id: row.id });
+    }).on_mouse_down("right", (_e, cx) => {
+      if (!this.isCurrent(scope) || !active(window()) || !scope.result?.rows.includes(row)) return;
+      cx.stop_propagation();
+      openOverlay({ mod: "waystation-creations", kind: "popup", width: 216, height: 41,
+        props: { menu: "observation", id: row.id } });
     });
     if (narrow) return item.w(36).h(28).justify_center().gap(4)
       .child(icon("file-text", 13))
