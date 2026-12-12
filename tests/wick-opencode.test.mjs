@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import plugin from "../src/server.mjs";
 import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const project = "wickfixture";
 const checkout = "/fixture/registered/checkout";
@@ -207,24 +208,35 @@ test("Wick cancellation closes the protected session without stopping the operat
 async function mountPlugin(t, { assertPermission = async () => {} } = {}) {
   const dir = mkdtempSync("/tmp/opencode/wick-guard-test-");
   const repo = join(dir, "repo");
-  const store = join(dir, "store");
-  const original = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("WAYSTATION_")));
+  const isFixtureEnv = (key) => key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED";
+  const original = Object.fromEntries(Object.entries(process.env).filter(([key]) => isFixtureEnv(key)));
   for (const key of Object.keys(original)) delete process.env[key];
   t.after(() => {
-    for (const key of Object.keys(process.env)) if (key.startsWith("WAYSTATION_")) delete process.env[key];
+    for (const key of Object.keys(process.env)) if (isFixtureEnv(key)) delete process.env[key];
     Object.assign(process.env, original);
     rmSync(dir, { recursive: true, force: true });
   });
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(dir, "no-gitconfig"),
-    WAYSTATION_STORE: store, WAYSTATION_MODE: "local" };
-  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[key];
+  process.env.GIT_CONFIG_NOSYSTEM = "1";
+  process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
   mkdirSync(repo);
-  const command = (file, args) => execFileSync(file, args, { cwd: repo, env, timeout: 10_000 });
+  const command = (file, args) => execFileSync(file, args, { cwd: repo, timeout: 10_000 });
   command("git", ["init", "-q"]);
   command("git", ["remote", "add", "origin", "git@github.com:fixture/wickfixture.git"]);
-  const cli = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
-  command(process.execPath, [cli, "init"]);
-  command(process.execPath, [cli, "register", project, repo]);
+  const endpoint = await startHttpsFixture(t, dir, { handler(req, res) {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (req.method !== "POST" || req.url !== "/v1/work" ||
+          body.repository !== "github.com/fixture/wickfixture" || Object.hasOwn(body, "project")) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ project, inProgress: [], ready: [] }));
+    });
+  } });
+  trustFixtureAuthorities(t, endpoint.ca);
 
   const rpcs = new Set();
   const tools = new Map();
@@ -260,7 +272,7 @@ async function mountPlugin(t, { assertPermission = async () => {} } = {}) {
   const selectAgent = (session) => agents().get(session.agent ?? operator.id);
   const ctx = {
     location,
-    options: { store },
+    options: { serviceUrl: endpoint.url },
     agent: {
       async list() { return { data: [...agents().values()], location }; },
       async transform(transform) {

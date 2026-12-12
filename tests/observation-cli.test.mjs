@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { promisify } from "node:util";
+import { runIssueOperationLocked } from "../src/issue-store.mjs";
+import { startService } from "../src/service-socket.mjs";
+import { withStoreLock } from "../src/store-init.mjs";
 import { readSnapshot } from "../src/work-query.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
-const issueCli = join(root, "bin", "waystation-issue.mjs");
+const exec = promisify(execFile);
 
 function snapshot(path) {
   return Object.fromEntries(readdirSync(path, { withFileTypes: true })
@@ -17,15 +22,29 @@ function snapshot(path) {
       ? snapshot(join(path, entry.name)) : readFileSync(join(path, entry.name), "utf8")]));
 }
 
-function fixture(t) {
+async function fixture(t) {
   const directory = mkdtempSync("/tmp/opencode/ws-observation-");
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let daemon;
+  let closeHttps;
+  t.after(async () => {
+    try {
+      try {
+        await closeHttps?.();
+      } finally {
+        if (daemon?.listening) {
+          daemon.stopWorkers();
+          await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        }
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
   const store = join(directory, "store");
-  const env = { ...process.env, WAYSTATION_STORE: store, WAYSTATION_MODE: "local" };
-  for (const key of ["WAYSTATION_SOCKET", "WAYSTATION_URL", "WAYSTATION_TEST_PAUSE_AT", "GIT_DIR", "GIT_WORK_TREE"]) delete env[key];
-  function run(executable, args, overrides = {}, input) {
+  const env = { PATH: process.env.PATH, HOME: directory, WAYSTATION_STORE: store };
+  function run(executable, args) {
     const result = spawnSync(executable, args, {
-      cwd: directory, env: { ...env, ...overrides }, input, encoding: "utf8", timeout: 10000,
+      cwd: directory, env: { ...env, WAYSTATION_MODE: "local" }, encoding: "utf8", timeout: 10000,
     });
     assert.ifError(result.error);
     assert.equal(result.signal, null);
@@ -45,46 +64,66 @@ function fixture(t) {
   for (const slug of ["alpha", "beta"]) {
     ok(run(process.execPath, [admin, "register", slug, join(directory, slug)]));
   }
-  const invoke = (args, overrides = {}) => run(process.execPath, [admin, "observation", ...args], overrides);
-  const json = (...args) => JSON.parse(ok(invoke(args)));
-  const issue = (operation, request) => JSON.parse(ok(run(process.execPath, [issueCli, operation], {}, JSON.stringify(request))));
-  return { directory, store, invoke, json, issue };
+  const socket = join(directory, "service.sock");
+  daemon = await startService({ store, socket, observationWrite: true });
+  const { url, caFile, close } = await startHttpsFixture(t, directory, { socket });
+  closeHttps = close;
+  async function invoke(args, overrides = {}) {
+    const projectFlag = args.indexOf("--project");
+    const project = projectFlag < 0 ? "alpha" : args[projectFlag + 1];
+    try {
+      const output = await exec(process.execPath, [admin, "observation", ...args], {
+        cwd: directory, env: { ...env, WAYSTATION_URL: url, WAYSTATION_PROJECT: project,
+          NODE_EXTRA_CA_CERTS: caFile, ...overrides }, timeout: 10000,
+      });
+      return { status: 0, ...output };
+    } catch (error) {
+      assert.equal(error.signal, null, error.message);
+      assert.equal(error.code, 1, error.message);
+      assert.doesNotMatch(error.stderr, /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError|ReferenceError/);
+      return { status: error.code, stdout: error.stdout, stderr: error.stderr };
+    }
+  }
+  const json = async (...args) => JSON.parse(ok(await invoke(args)));
+  const issue = (operation, request) => withStoreLock(store, () => runIssueOperationLocked(store, operation, request));
+  return { directory, store, invoke, json, issue, url };
 }
 
 function refused(result) {
   assert.notEqual(result.status, 0, `command unexpectedly succeeded: ${result.stdout}`);
 }
 
-test("observation CLI uses registered projects, explicit store, and legacy store fallback", (t) => {
-  const f = fixture(t);
-  assert.deepEqual(f.json("projects").projects.sort(), ["alpha", "beta"]);
-  assert.deepEqual(f.json("--store", f.store, "projects").projects.sort(), ["alpha", "beta"]);
-  const explicit = f.invoke(["--store", f.store, "projects"], { WAYSTATION_STORE: join(f.directory, "absent-store") });
+test("observation CLI uses the scoped HTTPS authority, not a local store", async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual((await f.json("projects")).projects, ["alpha"]);
+  const explicit = await f.invoke(["--service-url", f.url, "--service-project", "beta", "projects"], {
+    WAYSTATION_URL: undefined, WAYSTATION_PROJECT: undefined, WAYSTATION_STORE: join(f.directory, "absent-store"),
+  });
   assert.equal(explicit.status, 0, explicit.stderr);
-  assert.deepEqual(JSON.parse(explicit.stdout).projects.sort(), ["alpha", "beta"]);
-  assert.deepEqual(f.json("list", "--project", "alpha"), { observations: [] });
+  assert.deepEqual(JSON.parse(explicit.stdout).projects, ["beta"]);
+  assert.deepEqual(await f.json("list", "--project", "alpha"), { observations: [] });
   const text = `  Maybe "retry" hides $error; $(literal) & [details]?  `;
-  const alpha = f.json("--store", f.store, "create", "--project", "alpha", "--text", text);
-  const beta = f.json("create", "--project", "beta", "--text", "Beta observation");
+  const alpha = await f.json("create", "--project", "alpha", "--text", text);
+  const beta = await f.json("create", "--project", "beta", "--text", "Beta observation");
   const normal = f.issue("create", { project: "alpha", type: "task", name: "Ordinary task" });
   assert.equal(alpha.name, text);
   assert.equal(alpha.status, "observation");
   assert.ok(alpha.id);
   assert.ok(alpha.revision);
-  assert.deepEqual(f.json("get", "--project", "alpha", "--id", alpha.id), alpha);
-  assert.deepEqual(f.json("list", "--project", "alpha").observations.map((row) => row.id), [alpha.id]);
-  assert.deepEqual(f.json("list", "--project", "beta").observations.map((row) => row.id), [beta.id]);
+  assert.deepEqual(await f.json("get", "--project", "alpha", "--id", alpha.id), alpha);
+  assert.deepEqual((await f.json("list", "--project", "alpha")).observations.map((row) => row.id), [alpha.id]);
+  assert.deepEqual((await f.json("list", "--project", "beta")).observations.map((row) => row.id), [beta.id]);
   const work = readSnapshot(f.store, join(f.directory, "alpha"));
   assert.ok(work.ready.some((row) => row.id === normal.id));
   assert.ok(!work.ready.some((row) => row.id === alpha.id));
   assert.ok(!work.inProgress.some((row) => row.id === alpha.id));
 });
 
-test("patch requires current revision and selected observation, with explicit transitions", (t) => {
-  const f = fixture(t);
-  const alpha = f.json("create", "--project", "alpha", "--text", "Original");
-  const beta = f.json("create", "--project", "beta", "--text", "Other project");
-  const edited = f.json("patch", "--project", "alpha", "--id", alpha.id,
+test("patch requires current revision and selected observation, with explicit transitions", async (t) => {
+  const f = await fixture(t);
+  const alpha = await f.json("create", "--project", "alpha", "--text", "Original");
+  const beta = await f.json("create", "--project", "beta", "--text", "Other project");
+  const edited = await f.json("patch", "--project", "alpha", "--id", alpha.id,
     "--revision", String(alpha.revision), "--text", "Edited: 'literal' #1!");
   assert.equal(edited.name, "Edited: 'literal' #1!");
   assert.equal(edited.status, "observation");
@@ -102,44 +141,43 @@ test("patch requires current revision and selected observation, with explicit tr
     ["list", "--project", "unknown"],
     ["create", "--project", "unknown", "--text", "wrong project"],
     ["list"],
-  ]) refused(f.invoke(args));
+  ]) refused(await f.invoke(args));
   assert.deepEqual(snapshot(f.store), before);
-  const opened = f.json("patch", "--project", "alpha", "--id", alpha.id,
+  const opened = await f.json("patch", "--project", "alpha", "--id", alpha.id,
     "--revision", String(edited.revision), "--status", "open");
   assert.equal(opened.status, "open");
   assert.equal(opened.name, edited.name);
-  const closed = f.json("patch", "--project", "beta", "--id", beta.id,
+  const closed = await f.json("patch", "--project", "beta", "--id", beta.id,
     "--revision", String(beta.revision), "--status", "closed");
   assert.equal(closed.status, "closed");
-  assert.deepEqual(f.json("list", "--project", "alpha"), { observations: [] });
-  assert.deepEqual(f.json("list", "--project", "beta"), { observations: [] });
+  assert.deepEqual(await f.json("list", "--project", "alpha"), { observations: [] });
+  assert.deepEqual(await f.json("list", "--project", "beta"), { observations: [] });
   const after = snapshot(f.store);
   for (const row of [opened, closed]) {
     const project = row.id === opened.id ? "alpha" : "beta";
-    refused(f.invoke(["get", "--project", project, "--id", row.id]));
-    refused(f.invoke(["patch", "--project", project, "--id", row.id,
+    refused(await f.invoke(["get", "--project", project, "--id", row.id]));
+    refused(await f.invoke(["patch", "--project", project, "--id", row.id,
       "--revision", String(row.revision), "--text", "not an observation"]));
   }
   assert.deepEqual(snapshot(f.store), after);
 });
 
-test("human text rejects blank, multiline and control characters without writes", (t) => {
-  const f = fixture(t);
-  const row = f.json("create", "--project", "alpha", "--text", "Safe");
+test("human text rejects blank, multiline and control characters without writes", async (t) => {
+  const f = await fixture(t);
+  const row = await f.json("create", "--project", "alpha", "--text", "Safe");
   const before = snapshot(f.store);
   for (const text of ["", "   ", "first\nsecond", "first\rsecond", "tab\ttext", "escape\u001btext", "delete\u007ftext"]) {
-    refused(f.invoke(["create", "--project", "alpha", "--text", text]));
-    refused(f.invoke(["patch", "--project", "alpha", "--id", row.id, "--revision", String(row.revision), "--text", text]));
+    refused(await f.invoke(["create", "--project", "alpha", "--text", text]));
+    refused(await f.invoke(["patch", "--project", "alpha", "--id", row.id, "--revision", String(row.revision), "--text", text]));
   }
-  refused(f.invoke(["--store", "relative-store", "projects"]));
   assert.deepEqual(snapshot(f.store), before);
 });
 
-test("patch atomically edits literal text and promotes an observation", (t) => {
-  const f = fixture(t);
-  const original = f.json("create", "--project", "alpha", "--text", "Original observation");
+test("patch atomically edits literal text and promotes an observation", async (t) => {
+  const f = await fixture(t);
+  const original = await f.json("create", "--project", "alpha", "--text", "Original observation");
   const text = `Promote "retry"; $(literal) & [details]?`;
-  const promoted = f.json("patch", "--project", "alpha", "--id", original.id,
+  const promoted = await f.json("patch", "--project", "alpha", "--id", original.id,
     "--revision", String(original.revision), "--text", text, "--status", "open");
   assert.equal(promoted.id, original.id);
   assert.equal(promoted.name, text);
@@ -147,81 +185,83 @@ test("patch atomically edits literal text and promotes an observation", (t) => {
   assert.notEqual(promoted.revision, original.revision);
   assert.deepEqual(f.issue("get", { id: original.id }), promoted);
   const before = snapshot(f.store);
-  refused(f.invoke(["patch", "--project", "alpha", "--id", original.id,
+  refused(await f.invoke(["patch", "--project", "alpha", "--id", original.id,
     "--revision", String(original.revision), "--text", "Stale edit", "--status", "closed"]));
   assert.deepEqual(snapshot(f.store), before);
   assert.deepEqual(f.issue("get", { id: original.id }), promoted);
 });
 
-test("summary format projects only the five transport fields while default rows retain issue content", (t) => {
-  const f = fixture(t);
+test("summary format projects only the five transport fields while detail retains issue content", async (t) => {
+  const f = await fixture(t);
   const original = f.issue("create", {
     project: "alpha", type: "task", status: "observation", name: "Existing observation",
     description: "Existing body content", notes: "Existing notes content",
   });
   const fields = ({ id, project, name, status, revision }) => ({ id, project, name, status, revision });
-  const full = f.json("get", "--project", "alpha", "--id", original.id);
+  const full = await f.json("get", "--project", "alpha", "--id", original.id);
   assert.equal(full.description, "Existing body content");
   assert.equal(full.notes, "Existing notes content");
-  assert.deepEqual(f.json("list", "--project", "alpha").observations, [full]);
-  assert.deepEqual(f.json("--format", "summary", "projects"), f.json("projects"));
-  assert.deepEqual(f.json("--store", f.store, "--format", "summary", "list", "--project", "alpha"),
-    { observations: [fields(full)] });
-  assert.deepEqual(f.json("--format", "summary", "get", "--project", "alpha", "--id", original.id), fields(full));
+  const expectedList = { observations: [fields(full)] };
+  assert.deepEqual(await f.json("list", "--project", "alpha"), expectedList);
+  assert.deepEqual(await f.json("--format", "summary", "projects"), await f.json("projects"));
+  assert.deepEqual(await f.json("--format", "summary", "list", "--project", "alpha"), expectedList);
+  assert.deepEqual(await f.json("--format", "summary", "get", "--project", "alpha", "--id", original.id), fields(full));
 
-  const patched = f.json("--format", "summary", "patch", "--project", "alpha", "--id", original.id,
+  const patched = await f.json("--format", "summary", "patch", "--project", "alpha", "--id", original.id,
     "--revision", String(full.revision), "--text", "Edited observation");
-  const current = f.json("get", "--project", "alpha", "--id", original.id);
+  const current = await f.json("get", "--project", "alpha", "--id", original.id);
   assert.deepEqual(patched, fields(current));
   assert.equal(current.description, full.description);
   assert.equal(current.notes, full.notes);
-  const fullPatch = f.json("patch", "--project", "alpha", "--id", original.id,
+  const fullPatch = await f.json("patch", "--project", "alpha", "--id", original.id,
     "--revision", String(current.revision), "--text", "Edited again");
   assert.equal(fullPatch.description, full.description);
   assert.equal(fullPatch.notes, full.notes);
-  const created = f.json("--format", "summary", "create", "--project", "beta", "--text", "New observation");
-  assert.deepEqual(created, fields(f.json("get", "--project", "beta", "--id", created.id)));
+  const created = await f.json("--format", "summary", "create", "--project", "beta", "--text", "New observation");
+  assert.deepEqual(created, fields(await f.json("get", "--project", "beta", "--id", created.id)));
 });
 
-test("overview is empty when no registered project has observations", (t) => {
-  const f = fixture(t);
+test("overview is empty when the selected project has no observations", async (t) => {
+  const f = await fixture(t);
   f.issue("create", { project: "alpha", type: "task", name: "Ordinary work" });
-  assert.deepEqual(f.json("overview"), { observations: [], total: 0 });
+  f.issue("create", { project: "beta", type: "task", status: "observation", name: "Other project" });
+  assert.deepEqual(await f.json("overview"), { observations: [], total: 0 });
 });
 
-test("overview is compact, bounded, and deterministically interleaves projects", (t) => {
-  const f = fixture(t);
+test("overview is compact, bounded, and deterministic within the selected project", async (t) => {
+  const f = await fixture(t);
+  const alpha = [];
   for (let i = 0; i < 9; i++) {
-    f.issue("create", {
+    alpha.push(f.issue("create", {
       project: "alpha", type: "task", status: "observation", name: `Alpha ${i}`,
       description: "Body omitted from overview", notes: "Notes omitted from overview",
-    });
+    }));
   }
   for (let i = 0; i < 3; i++) {
     f.issue("create", { project: "beta", type: "task", status: "observation", name: `Beta ${i}` });
   }
   f.issue("create", { project: "beta", type: "task", name: "Ordinary work" });
-  const result = f.json("overview");
-  assert.equal(result.total, 12);
+  const result = await f.json("overview");
+  assert.equal(result.total, 9);
   assert.equal(result.observations.length, 8);
-  assert.deepEqual(result, f.json("--store", f.store, "overview"));
-  assert.deepEqual(result, f.json("overview"));
-  assert.deepEqual(result.observations.slice(0, 6).map((row) => row.project),
-    ["alpha", "beta", "alpha", "beta", "alpha", "beta"]);
+  assert.deepEqual(result, await f.json("overview"));
+  assert.deepEqual(result.observations.map((row) => row.id),
+    alpha.map(({ id }) => id).sort((a, b) => a.localeCompare(b)).slice(0, 8));
   assert.equal(new Set(result.observations.map((row) => row.id)).size, 8);
   for (const row of result.observations) {
     assert.deepEqual(Object.keys(row).sort(), ["id", "name", "project", "revision", "status"]);
+    assert.equal(row.project, "alpha");
     assert.equal(row.status, "observation");
     assert.ok(row.id);
     assert.ok(row.revision);
   }
 });
 
-test("overview truncates long Unicode titles without altering scoped reads", (t) => {
-  const f = fixture(t);
+test("overview truncates long Unicode titles without altering scoped reads", async (t) => {
+  const f = await fixture(t);
   const name = `${"a".repeat(254)}😀${"🌱".repeat(60)} literal punctuation!`;
   const issue = f.issue("create", { project: "alpha", type: "task", status: "observation", name });
-  const result = f.json("overview");
+  const result = await f.json("overview");
   assert.equal(result.total, 1);
   assert.equal(result.observations.length, 1);
   const preview = result.observations[0].name;
@@ -233,28 +273,30 @@ test("overview truncates long Unicode titles without altering scoped reads", (t)
     const codePoint = character.codePointAt(0);
     return codePoint < 0xd800 || codePoint > 0xdfff;
   }), "preview must not contain unpaired surrogates");
-  assert.equal(f.json("get", "--project", "alpha", "--id", issue.id).name, name);
-  assert.equal(f.json("list", "--project", "alpha").observations[0].name, name);
+  assert.equal((await f.json("get", "--project", "alpha", "--id", issue.id)).name, name);
+  assert.equal((await f.json("list", "--project", "alpha")).observations[0].name, name);
 });
 
-test("service observation rejects unconfigured project enumeration and explicit store overrides", (t) => {
-  const f = fixture(t);
-  const row = f.json("create", "--project", "alpha", "--text", "Safe");
+test("scoped observation commands still require a matching pin and reject explicit store overrides", async (t) => {
+  const f = await fixture(t);
+  const row = await f.json("create", "--project", "alpha", "--text", "Safe");
   const before = snapshot(f.store);
-  const overrides = {
-    WAYSTATION_MODE: "service", WAYSTATION_SOCKET: join(f.directory, "absent.sock"), WAYSTATION_PROJECT: "alpha",
-  };
-  const projects = f.invoke(["projects"], { ...overrides, WAYSTATION_PROJECT: "" });
-  refused(projects);
-  assert.match(projects.stderr, /WAYSTATION_PROJECT/);
-  for (const args of [
-    ["projects"], ["overview"], ["list", "--project", "alpha"], ["get", "--project", "alpha", "--id", row.id],
+  const scoped = [
+    ["list", "--project", "alpha"], ["get", "--project", "alpha", "--id", row.id],
     ["create", "--project", "alpha", "--text", "No remote write"],
     ["patch", "--project", "alpha", "--id", row.id, "--revision", String(row.revision), "--status", "open"],
-  ]) {
-    const result = f.invoke(["--store", f.store, ...args], overrides);
+  ];
+  for (const project of [undefined, "beta"]) {
+    for (const args of scoped) {
+      const result = await f.invoke(args, { WAYSTATION_PROJECT: project });
+      refused(result);
+      assert.match(result.stderr, /WAYSTATION_PROJECT/);
+    }
+  }
+  for (const args of [["projects"], ["overview"], ...scoped]) {
+    const result = await f.invoke(["--store", f.store, ...args]);
     refused(result);
-    assert.equal(result.stderr.trim(), "waystation: Invalid observation store; service mode does not allow a store override");
+    assert.match(result.stderr, /invalid observation (?:command or options|store)/i);
   }
   assert.deepEqual(snapshot(f.store), before);
 });

@@ -32,13 +32,38 @@ class Host:
         self.socket = fixture / "tmux.sock"
         self.log = fixture / "server.log"
         self.panes = 0
+        self.client_env = dict(os.environ)
+        del self.client_env["WAYSTATION_STORE"]
+
+    @contextmanager
+    def authority(self):
+        log = self.fixture / "authority.log"
+        command = ["/usr/bin/node", "/tui/authority.mjs", str(self.fixture), self.installed]
+        with log.open("wb") as output, Popen(command, cwd=self.origin, stdin=DEVNULL, stdout=output, stderr=STDOUT) as authority:
+            try:
+                def address():
+                    for line in log.read_text().splitlines():
+                        if line.startswith('{"url":'):
+                            return json.loads(line)
+                    assert authority.poll() is None, log.read_text()
+
+                config = wait_for(address, bool, "Waystation HTTPS authority")
+                self.client_env["WAYSTATION_URL"] = config["url"]
+                self.client_env["NODE_EXTRA_CA_CERTS"] = config["caFile"]
+                yield
+            finally:
+                authority.terminate()
+                try:
+                    authority.wait(timeout=5)
+                except TimeoutExpired:
+                    authority.kill()
 
     @contextmanager
     def running(self):
         with self.log.open("wb") as server_log, Popen(
             [self.binary, "serve", "--hostname", "127.0.0.1", "--port", "0",
              "--print-logs", "--log-level", "debug"],
-            cwd=self.origin, stdin=DEVNULL, stdout=server_log, stderr=STDOUT,
+            cwd=self.origin, env=self.client_env, stdin=DEVNULL, stdout=server_log, stderr=STDOUT,
         ) as server:
             try:
                 def server_address():
@@ -93,17 +118,20 @@ class Host:
 
     def tmux(self, *args, check=True):
         command = ["tmux", "-S", str(self.socket), "-f", "/dev/null", *map(str, args)]
-        result = run(command, capture_output=True, text=True, cwd=self.origin, timeout=10)
+        result = run(command, capture_output=True, text=True, cwd=self.origin, env=self.client_env, timeout=10)
         if check:
             assert result.returncode == 0, f"{command}: {result.stderr}"
         return result.stdout
 
     @contextmanager
-    def terminal(self, session_id, *, width=132, height=36):
+    def terminal(self, session_id, *, width=132, height=36, overrides=None):
         self.panes += 1
         name = f"fixture-{self.panes}"
+        overrides = overrides or {}
+        env_args = ["env", *[f"--unset={key}" for key, value in overrides.items() if value is None],
+                    *[f"{key}={value}" for key, value in overrides.items() if value is not None]]
         self.tmux("new-session", "-d", "-s", name, "-x", width, "-y", height, "-c", self.origin,
-                  join([self.binary, "--server", self.address, "--session", session_id, str(self.origin)]))
+                  join([*env_args, self.binary, "--server", self.address, "--session", session_id, str(self.origin)]))
         terminal = Terminal(self, name)
         try:
             yield terminal
@@ -176,15 +204,21 @@ def probe(host):
 
 def main():
     fixture = Path(sys.argv[1])
-    with Host(fixture, sys.argv[2], sys.argv[4]).running() as host:
-        if sys.argv[3] == "probe":
+    host = Host(fixture, sys.argv[2], sys.argv[4])
+    if sys.argv[3] == "probe":
+        with host.running():
             probe(host)
-        elif sys.argv[3] == "switch":
-            from switch import switch
-            switch(host)
-        else:
-            from work import work
-            work(host)
+    else:
+        with host.authority(), host.running():
+            if sys.argv[3] == "switch":
+                from switch import switch
+                switch(host)
+            elif sys.argv[3] == "selection":
+                from selection import selection
+                selection(host)
+            else:
+                from work import work
+                work(host)
 
 
 if __name__ == "__main__":

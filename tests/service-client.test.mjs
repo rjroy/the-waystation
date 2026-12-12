@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import plugin from "../src/server.mjs";
-import { serviceEnvironment, serviceMode } from "../src/service-client.mjs";
+import { requireServiceConfig, serviceEnvironment, serviceMode } from "../src/service-client.mjs";
 import { workRpc } from "../src/work-rpc.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -16,13 +17,15 @@ const issueCli = join(root, "bin", "waystation-issue.mjs");
 test("plugin service mode uses the configured authority and refuses local mutations", { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-client-");
   const savedEnv = { ...process.env };
-  let server;
-  const connections = new Set();
+  const savedCAs = getCACertificates("default");
+  let fixture;
+  let upgradedSocket;
   t.after(async () => {
     try {
-      for (const connection of connections) connection.destroy();
-      if (server?.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+      upgradedSocket?.destroy();
+      await fixture?.close();
     } finally {
+      setDefaultCACertificates(savedCAs);
       for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
       Object.assign(process.env, savedEnv);
       rmSync(dir, { recursive: true, force: true });
@@ -35,7 +38,6 @@ test("plugin service mode uses the configured authority and refuses local mutati
   const decoyRepo = join(dir, "decoy");
   const canonicalStore = join(dir, "authority");
   const decoyStore = join(dir, "local");
-  const socket = join(dir, "s");
   mkdirSync(canonicalRepo);
   mkdirSync(decoyRepo);
   const env = {
@@ -67,7 +69,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
     project: "alpha", inProgress: [],
     ready: [{ id: canonical.id, name: "Authority-only work", priority: null, blocked: false }],
   };
-  server = createServer((req, res) => {
+  function handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -79,7 +81,8 @@ test("plugin service mode uses the configured authority and refuses local mutati
         if (replyMode === "upgrade") {
           // Leave the upgraded connection open: a request close is not a
           // completed response, and must not disarm the client's deadline.
-          res.socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: fixture\r\n\r\n");
+          upgradedSocket = res.socket;
+          upgradedSocket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: fixture\r\n\r\n");
           return;
         }
         res.writeHead(200, { "content-type": "application/json" });
@@ -89,21 +92,16 @@ test("plugin service mode uses the configured authority and refuses local mutati
         res.end(JSON.stringify({ error: "unassociated mutation refused" }));
       }
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  await new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(socket, done);
-  });
+  }
+  fixture = await startHttpsFixture(t, dir, { handler });
+  setDefaultCACertificates([fixture.ca.toString("utf8")]);
   process.env.WAYSTATION_STORE = decoyStore;
-  process.env.WAYSTATION_SOCKET = socket;
+  process.env.WAYSTATION_URL = fixture.url;
   process.env.WAYSTATION_PROJECT = "alpha";
   const tools = new Map();
   const accesses = [];
   const registrations = [];
+  const sessionHooks = [];
   const ctx = {
     get options() {
       accesses.push("options");
@@ -117,7 +115,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
         accesses.push("session.get");
         return sessionID === "unknown" ? null : { id: sessionID, location: { directory: decoyRepo } };
       },
-      async hook() { accesses.push("session.hook"); },
+      async hook(event, handler) { sessionHooks.push({ event, handler }); },
     },
   };
   await plugin.setup(ctx);
@@ -126,7 +124,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
   const claim = tools.get("waystation_issue_claim");
   assert.ok(work && claim, "real plugin must register work and claim tools");
 
-  await t.test("service setup registers supported tools and read-only work RPC without local integration", () => {
+  await t.test("service setup registers supported tools, the work RPC, and one context primer without local integration", () => {
     assert.deepEqual([...tools.keys()].filter((name) => name.startsWith("waystation_issue_")).sort(), [
       "waystation_issue_claim", "waystation_issue_create", "waystation_issue_find", "waystation_issue_get",
       "waystation_issue_patch", "waystation_issue_release", "waystation_issue_takeover",
@@ -136,10 +134,11 @@ test("plugin service mode uses the configured authority and refuses local mutati
       name.startsWith("waystation_knowledge_") && name !== "waystation_knowledge_get"), []);
     assert.ok(accesses.includes("options"), "service setup must read plugin configuration");
     assert.deepEqual(accesses.filter((access) => access !== "options"), ["rpc"],
-      "service setup may only register the work RPC, not access local store options or session hooks");
+      "service setup must not access local store options or look up a session");
     assert.equal(registrations.length, 1);
     assert.equal(registrations[0].contract, workRpc);
     assert.deepEqual(Object.keys(registrations[0].handlers).sort(), ["issue", "work"]);
+    assert.deepEqual(sessionHooks.map(({ event }) => event), ["context"]);
   });
 
   await t.test("work posts the explicit project and returns service work, not session-path work", async () => {
@@ -151,8 +150,31 @@ test("plugin service mode uses the configured authority and refuses local mutati
     assert.doesNotMatch(result.content, /Decoy-only work|Project: beta/);
   });
 
-  await t.test("unavailable socket refuses instead of reading the writable decoy", async () => {
-    process.env.WAYSTATION_SOCKET = join(dir, "missing-socket");
+  await t.test("context primer reads only scoped authority work and replaces its previous text", async () => {
+    const count = requests.length;
+    const accessCount = accesses.length;
+    const hostPart = { type: "text", text: "Host context" };
+    const event = { ...context, system: [hostPart] };
+    const [{ handler: prime }] = sessionHooks;
+    await prime(event);
+    await prime(event);
+    assert.deepEqual(requests.slice(count), [
+      { method: "POST", path: "/v1/work", body: { project: "alpha" } },
+      { method: "POST", path: "/v1/work", body: { project: "alpha" } },
+    ]);
+    assert.deepEqual(accesses.slice(accessCount), [], "explicit project primer must not access local options or session paths");
+    assert.equal(event.system.length, 2, "running the context hook again must not duplicate its primer");
+    assert.deepEqual(event.system[0], { type: "text", text: "Host context" });
+    assert.equal(event.system[1].type, "text");
+    assert.match(event.system[1].text, /^\[Waystation context\] Active project: alpha\./);
+    assert.doesNotMatch(event.system[1].text, /Decoy-only work|Project: beta/);
+    assert.deepEqual(readFileSync(issuePath), before, "context primer must not mutate the decoy");
+  });
+
+  await t.test("unavailable HTTPS authority refuses instead of reading the writable decoy", async () => {
+    const unavailable = await startHttpsFixture(t, mkdtempSync(join(dir, "unavailable-")), { handler });
+    await unavailable.close();
+    process.env.WAYSTATION_URL = unavailable.url;
     try {
       const count = requests.length;
       const result = await work.execute({}, context);
@@ -160,7 +182,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
       assert.doesNotMatch(result.content, /Authority-only work|Decoy-only work|Project: beta/);
       assert.equal(requests.length, count, "must not continue reading from the previously configured authority");
     } finally {
-      process.env.WAYSTATION_SOCKET = socket;
+      process.env.WAYSTATION_URL = fixture.url;
     }
   });
 
@@ -200,7 +222,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
         assert.doesNotMatch(result.content, /Authority-only work|Decoy-only work|Project: beta/);
         assert.deepEqual(readFileSync(issuePath), before, "failed service request must not mutate the decoy");
         assert.equal(accesses.includes("options.store"), false, "service tools must not access local store options");
-        assert.equal(accesses.includes("session.hook"), false, "service tools must not register local session hooks");
+        assert.deepEqual(sessionHooks.map(({ event }) => event), ["context"], "service tools must not register additional session hooks");
         assert.equal(registrations.length, 1, "service tools must not register additional RPCs");
       } finally {
         replyMode = "work";
@@ -209,21 +231,24 @@ test("plugin service mode uses the configured authority and refuses local mutati
   }
 
   await t.test("invalid service configuration fails before registering or accessing local integration", async () => {
+    const https = { WAYSTATION_MODE: "service", WAYSTATION_URL: fixture.url, WAYSTATION_PROJECT: "alpha" };
+    const socket = join(dir, "legacy.sock");
     const cases = [
-      { WAYSTATION_MODE: "local", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha" },
-      { WAYSTATION_MODE: "invalid", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha" },
-      { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "", WAYSTATION_PROJECT: "alpha" },
-      { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "relative.sock", WAYSTATION_PROJECT: "alpha" },
-      { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "global" },
-      { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "" },
-      { WAYSTATION_MODE: "service", WAYSTATION_URL: "http://example.invalid", WAYSTATION_PROJECT: "alpha" },
-      { WAYSTATION_MODE: "service", WAYSTATION_URL: "https://user:secret@example.invalid", WAYSTATION_PROJECT: "alpha" },
+      [{ ...https, WAYSTATION_MODE: "local" }, /WAYSTATION_MODE/],
+      [{ ...https, WAYSTATION_MODE: "invalid" }, /WAYSTATION_MODE/],
+      [{ ...https, WAYSTATION_SOCKET: socket }, /WAYSTATION_SOCKET/],
+      [{ WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha" }, /WAYSTATION_SOCKET/],
+      [{ WAYSTATION_MODE: "service", WAYSTATION_PROJECT: "alpha" }, /WAYSTATION_URL/],
+      [{ ...https, WAYSTATION_PROJECT: "global" }, /WAYSTATION_PROJECT/],
+      [{ ...https, WAYSTATION_PROJECT: "" }, /WAYSTATION_PROJECT/],
+      [{ ...https, WAYSTATION_URL: "http://example.invalid" }, /WAYSTATION_URL/],
+      [{ ...https, WAYSTATION_URL: "https://user:secret@example.invalid" }, /WAYSTATION_URL/],
     ];
     const keys = ["WAYSTATION_MODE", "WAYSTATION_SOCKET", "WAYSTATION_URL", "WAYSTATION_PROJECT"];
     const saved = Object.fromEntries(keys
       .map((key) => [key, process.env[key]]));
     try {
-      for (const config of cases) {
+      for (const [config, expected] of cases) {
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, config);
         const calls = [];
@@ -234,7 +259,7 @@ test("plugin service mode uses the configured authority and refuses local mutati
             throw new Error(`unexpected context access: ${String(property)}`);
           },
         });
-        await assert.rejects(() => plugin.setup(guarded), /WAYSTATION_MODE|WAYSTATION_SOCKET|WAYSTATION_URL|WAYSTATION_PROJECT/);
+        await assert.rejects(() => plugin.setup(guarded), expected);
         assert.deepEqual(calls, [], `invalid config accessed host integration: ${JSON.stringify(config)}`);
       }
     } finally {
@@ -246,13 +271,29 @@ test("plugin service mode uses the configured authority and refuses local mutati
   });
 });
 
-test("service options override matching environment fields without silently replacing another transport", () => {
-  const env = { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/env.sock", WAYSTATION_PROJECT: "alpha" };
-  const options = { serviceSocket: "/tmp/options.sock", project: "beta" };
+test("service options override the HTTPS origin and project without changing the source environment", () => {
+  const env = { WAYSTATION_MODE: "service", WAYSTATION_URL: "https://env.example.invalid", WAYSTATION_PROJECT: "alpha" };
+  const options = { serviceUrl: "https://options.example.invalid", project: "beta" };
   const result = serviceEnvironment(options, env);
-  assert.deepEqual(result, { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/options.sock", WAYSTATION_PROJECT: "beta" });
-  assert.deepEqual(env, { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: "/tmp/env.sock", WAYSTATION_PROJECT: "alpha" });
+  assert.deepEqual(result, { WAYSTATION_MODE: "service", WAYSTATION_URL: options.serviceUrl, WAYSTATION_PROJECT: "beta" });
+  assert.deepEqual(env, { WAYSTATION_MODE: "service", WAYSTATION_URL: "https://env.example.invalid", WAYSTATION_PROJECT: "alpha" });
   assert.deepEqual(serviceEnvironment({}, env), env);
-  const conflict = serviceEnvironment({ serviceUrl: "https://example.invalid" }, env);
-  assert.throws(() => serviceMode(conflict), /WAYSTATION_SOCKET.*WAYSTATION_URL/);
+  assert.equal(serviceMode(result), true);
+  assert.doesNotThrow(() => requireServiceConfig(result));
+});
+
+test("shared service client rejects a legacy socket without an HTTPS origin", () => {
+  assert.throws(() => requireServiceConfig({ WAYSTATION_SOCKET: "/tmp/legacy.sock", WAYSTATION_PROJECT: "alpha" }),
+    /WAYSTATION_SOCKET/);
+});
+
+test("shared service client requires an HTTPS origin in explicit service mode", () => {
+  assert.throws(() => requireServiceConfig({ WAYSTATION_MODE: "service", WAYSTATION_PROJECT: "alpha" }),
+    /WAYSTATION_URL/);
+});
+
+test("shared service client rejects the legacy socket option even with an HTTPS origin", () => {
+  const env = { WAYSTATION_URL: "https://example.invalid", WAYSTATION_PROJECT: "alpha" };
+  assert.throws(() => requireServiceConfig(serviceEnvironment({ serviceSocket: "/tmp/legacy.sock" }, env)),
+    /serviceSocket|WAYSTATION_SOCKET/);
 });

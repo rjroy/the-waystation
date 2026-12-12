@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import * as client from "../src/service-client.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "bin", "waystation.mjs");
@@ -15,13 +16,19 @@ const event = { ...scope, sessionId: selected.sessionId, publisherId: "publisher
 
 async function fixture(t) {
   const dir = mkdtempSync("/tmp/opencode/ws-selection-client-");
-  const socket = join(dir, "s");
+  let closeHttps;
+  t.after(async () => {
+    try {
+      await closeHttps?.();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   const requests = [];
-  const connections = new Set();
   let status = 200;
   let response = { selection: selected };
   let hang = false;
-  const server = createServer((req, res) => {
+  function handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -30,30 +37,16 @@ async function fixture(t) {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(typeof response === "string" ? response : JSON.stringify(response));
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  t.after(async () => {
-    try {
-      for (const connection of connections) connection.destroy();
-      if (server.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  await new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(socket, done);
-  });
+  }
+  const https = await startHttpsFixture({ after: (close) => { closeHttps = close; } }, dir, { handler });
+  trustFixtureAuthorities(t, https.ca);
   const env = {
     PATH: process.env.PATH, HOME: dir, WAYSTATION_MODE: "service",
-    WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha",
+    WAYSTATION_URL: https.url, NODE_EXTRA_CA_CERTS: https.caFile, WAYSTATION_PROJECT: "alpha",
     WAYSTATION_STORE: join(dir, "nonexistent-store"),
   };
   return {
-    dir, env, requests,
+    dir, env, requests, close: https.close,
     reply(value, code = 200) { response = value; status = code; hang = false; },
     hang() { hang = true; },
   };
@@ -104,7 +97,8 @@ test("selection clients use explicit service project and validate replies", asyn
   await assert.rejects(() => client.serviceReportSelection(event, f.env));
   f.reply({ ok: false });
   await assert.rejects(() => client.serviceReportSelection(event, f.env));
-  await assert.rejects(() => client.serviceLookupSelection(scope, { ...f.env, WAYSTATION_SOCKET: join(f.dir, "missing") }));
+  await f.close();
+  await assert.rejects(() => client.serviceLookupSelection(scope, f.env), { code: /^ECONN(?:REFUSED|RESET)$/ });
   await assert.rejects(() => client.serviceLookupSelection(scope, { WAYSTATION_MODE: "local" }));
 });
 
@@ -126,7 +120,8 @@ test("diagnostic selection CLI distinguishes empty, selected, and service errors
   assert.equal(result.signal, null, "client must enforce its own timeout");
   assert.equal(result.stdout.trim(), "");
   assert.match(result.stderr, /timed? ?out|timeout/i);
-  const { WAYSTATION_SOCKET: _socket, ...localEnv } = f.env;
+  assert.equal(existsSync(f.env.WAYSTATION_STORE), false);
+  const { WAYSTATION_URL: _url, ...localEnv } = f.env;
   result = await runCli(args, { ...localEnv, WAYSTATION_MODE: "local" }, f.dir);
   assert.notEqual(result.code, 0);
   assert.equal(result.stdout.trim(), "");

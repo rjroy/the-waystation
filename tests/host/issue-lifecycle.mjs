@@ -6,6 +6,8 @@ import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitSpec } from "../git-spec.mjs";
 import { parseHostVersion, resolveHostBin } from "../host-bin.mjs";
+import { hostClientEnv, startHostAuthority } from "./authority.mjs";
+import { installPackedHostPlugin } from "./offline-package.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const host = resolveHostBin();
@@ -90,11 +92,11 @@ export async function runIssueLifecycle(t, options = {}) {
     HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost",
   };
-  const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
-  const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
   const manifest = stagePackage(stage);
   let installedName = manifest.name;
   if (source === "git") {
+    const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
+    const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
     const spec = gitSpec(tag);
     assert.ok(spec, `git tag ${tag ?? "(default)"} is not present in the checkout`);
     installedName = spec.name;
@@ -103,17 +105,18 @@ export async function runIssueLifecycle(t, options = {}) {
     }));
     command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", spec.spec], project, npmEnv);
   } else {
-    const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], stage, npmEnv));
-    assert.equal(packed.length, 1);
     writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-    command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
+    installPackedHostPlugin({ directory: dir, project, stage, name: manifest.name, env });
   }
   command("git", ["init", "-q", project], project, env);
   command("git", ["init", "-q", other], other, env);
+  command("git", ["remote", "add", "origin", "https://github.com/fixture/alpha.git"], project, env);
+  command("git", ["remote", "add", "origin", "https://github.com/fixture/beta.git"], other, env);
   const admin = join(project, "node_modules", installedName, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
   command(process.execPath, [admin, "register", "beta", other], project, env);
+  const authority = await startHostAuthority(t, { store: env.WAYSTATION_STORE, applicationWrite: true });
 
   // This separate copy is only a setup and inspection oracle, not a host call.
   const fixture = join(project, "fixture");
@@ -157,7 +160,8 @@ export async function runIssueLifecycle(t, options = {}) {
   await new Promise((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
   t.after(() => new Promise((ok) => server.close(ok)));
   env.HOST_TEST_MODEL_URL = `http://127.0.0.1:${server.address().port}/v1`;
-  const api = (operation, ...args) => JSON.parse(command(host, ["api", "--standalone", operation, ...args], project, env));
+  const clientEnv = hostClientEnv(env, authority);
+  const api = (operation, ...args) => JSON.parse(command(host, ["api", "--standalone", operation, ...args], project, clientEnv));
   const createSession = (title) => api("session.create", "--data", JSON.stringify({ title, location: { directory: project } })).data;
   const a = createSession("issue fixture A");
   const b = createSession("issue fixture B");
@@ -172,7 +176,7 @@ export async function runIssueLifecycle(t, options = {}) {
 
   async function act(session, name, input) {
     action = { id: `call_issue_${++sequence}`, code: call(name, input), sent: false };
-    await runSession(session.id, project, env);
+    await runSession(session.id, project, clientEnv);
     assert.ok(action.sent, "host did not send its agent loop to the loopback model");
     const message = requests.flatMap((request) => request.messages ?? []).find((item) => item.role === "tool" && item.tool_call_id === action.id);
     assert.ok(message, `model never received host result for ${action.id}`);

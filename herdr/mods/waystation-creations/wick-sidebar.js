@@ -1,10 +1,11 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
 import { closeOverlay, layout, openOverlay, window } from "herdr";
+import { layoutService, sameService, scopedProject, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
 import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
-import { layoutWickAuthority, sameWickAuthority, wickCli, wickProject } from "./wick-cli.js";
+import { wickClient } from "./wick-cli.js";
 
 const BLOCK = "wick";
 const TITLE = "What's next?";
@@ -23,7 +24,7 @@ const visible = () => {
 };
 const active = () => {
   const win = window();
-  return win?.platform === "linux" && win.active !== false && win.visible !== false;
+  return supportedPlatform(win?.platform) && win.active !== false && win.visible !== false;
 };
 
 function button(t, id, label, onClick) {
@@ -63,18 +64,18 @@ export class WickSidebar {
 
   current(scope) {
     return !this.closed && this.scope === scope && visible() &&
-      sameWickAuthority(scope.authority, layoutWickAuthority());
+      sameService(scope.authority, layoutService());
   }
 
   visit(cx) {
     if (this.closed) return;
-    const authority = layoutWickAuthority();
-    if (!sameWickAuthority(authority, this.authority ?? null)) {
+    const authority = layoutService();
+    if (!sameService(authority, this.authority ?? null)) {
       this.authority = authority;
       this.scope = null;
       if (authority) {
         const scope = { authority };
-        scope.cli = wickCli(authority, () => this.current(scope));
+        scope.cli = wickClient(authority, () => this.current(scope));
         this.scope = scope;
       }
       cx.notify();
@@ -98,7 +99,7 @@ export class WickSidebar {
   load(scope, cx) {
     if (scope.loading) {
       // If reopening overlaps a poll, read again once it finishes rather than adopting
-      // a reply that may predate reopening or launching competing CLI batches.
+      // a reply that may predate reopening or launching competing read batches.
       scope.readAgain = true;
       return;
     }
@@ -143,7 +144,7 @@ export class WickSidebar {
   open(scope, row) {
     if (!this.current(scope) || !active() || !scope.rows?.includes(row)) return;
     openOverlay({ mod: "waystation-creations", kind: "dialog", width: 600, height: 480,
-      props: { wickDialog: true, wickAuthority: scope.authority, project: row.project } });
+      props: { wickDialog: true, waystationService: scope.authority, project: row.project } });
   }
 
   toggle(cx) {
@@ -159,7 +160,7 @@ export class WickSidebar {
     this.height.observe(block);
     const collapsed = this.height.collapsed(block);
     // A layout change can precede the next timer tick. Do not render old rows during that gap.
-    if (this.scope && !sameWickAuthority(this.scope.authority, layoutWickAuthority())) {
+    if (this.scope && !sameService(this.scope.authority, layoutService())) {
       this.scope = null;
       this.authority = null;
     }
@@ -205,10 +206,10 @@ export class WickDetail {
     this.overlay = options.overlay;
     this.scrollFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
-    const authority = layoutWickAuthority();
-    if (!authority || !wickProject(this.project) || !sameWickAuthority(authority, options.wickAuthority)) return;
+    const authority = layoutService();
+    if (!authority || !scopedProject(authority, this.project) || !sameService(authority, options.waystationService)) return;
     this.authority = authority;
-    this.cli = wickCli(authority, () => this.current());
+    this.cli = wickClient(authority, () => this.current());
     this.timer = cx.timer.every(1_000, cx => {
       if (this.current()) return;
       this.cancel();
@@ -249,7 +250,7 @@ export class WickDetail {
 
   current() {
     if (this.closed || !this.authority) return false;
-    if (visible() && sameWickAuthority(this.authority, layoutWickAuthority())) return true;
+    if (visible() && sameService(this.authority, layoutService())) return true;
     this.closed = true;
     this.answer = null;
     this.selected = null;

@@ -1,0 +1,815 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { connect, createServer } from "node:net";
+import { delimiter, join, win32 } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { startHttpsFixture } from "./https-fixture.mjs";
+
+const cli = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
+const adapter = fileURLToPath(new URL("../bin/waystation-herdr.mjs", import.meta.url));
+const service = new URL("../src/service-socket.mjs", import.meta.url).href;
+const exec = promisify(execFile);
+const alphaOrigin = "github.com/example/alpha";
+const betaOrigin = "github.com/example/beta";
+const windowsRoot = "C:\\Work\\Alpha";
+const windowsChild = `${windowsRoot}\\src`;
+const windowsHead = `${windowsRoot}\\Src`;
+
+function bounded(promise, milliseconds, message) {
+  let timer;
+  const deadline = new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(message)), milliseconds); });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+function writeProbeGuard(file, callerDir, log) {
+  writeFileSync(file, `
+const fs = require("node:fs");
+const { syncBuiltinESMExports } = require("node:module");
+const { fileURLToPath } = require("node:url");
+const { win32 } = require("node:path");
+const { appendFileSync } = fs;
+const caller = ${JSON.stringify(callerDir)};
+const windows = ${JSON.stringify(windowsRoot.toLowerCase())};
+function check(value) {
+  if (value instanceof URL && value.protocol === "file:") value = fileURLToPath(value);
+  if (Buffer.isBuffer(value)) value = value.toString();
+  const windowsPath = typeof value === "string" && win32.isAbsolute(value) ? win32.normalize(value).toLowerCase() : "";
+  if (value === caller || typeof value === "string" &&
+      (value.startsWith(caller + "/") || windowsPath === windows || windowsPath.startsWith(windows + win32.sep))) {
+    appendFileSync(${JSON.stringify(log)}, value + "\\n");
+    throw new Error("The authority inspected a caller checkout");
+  }
+}
+for (const name of ["access", "exists", "lstat", "open", "readdir", "readFile", "readlink", "realpath", "stat"]) {
+  for (const [object, key] of [[fs, name], [fs, name + "Sync"], [fs.promises, name]]) {
+    const original = object[key];
+    if (typeof original !== "function") continue;
+    const guarded = function (path, ...args) {
+      check(path);
+      return original.call(this, path, ...args);
+    };
+    if (typeof original.native === "function") {
+      guarded.native = function (path, ...args) {
+        check(path);
+        return original.native.call(this, path, ...args);
+      };
+    }
+    object[key] = guarded;
+  }
+}
+syncBuiltinESMExports();
+`);
+}
+
+function writeHerdr(file) {
+  writeFileSync(file, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const stateFile = process.env.FIXTURE_HERDR_STATE;
+const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+const root = ${JSON.stringify(windowsRoot)};
+const alias = state.alias ?? "workstation";
+const path = require("node:path").win32;
+const normalize = (folder) => {
+  const value = path.normalize(folder).replace(/[\\\\]+$/, "");
+  return value[0].toUpperCase() + value.slice(1);
+};
+const command = args.slice(args.indexOf("--") + 1);
+const folderArgs = command[3] === "--" ? command.slice(4) : command.slice(3);
+if (args[0] === "server" && args[1] === "status") {
+  console.log(JSON.stringify({ core: { id: state.localId } }));
+} else if (args[0] === "machine" && args[1] === "ls") {
+  console.log(JSON.stringify({ machines: [{ name: alias, id: state.remoteId, state: "connected", temporary: state.temporary ?? false }] }));
+} else if (args[0] === "exec" && args.includes("--json") && args[args.indexOf("--on") + 1] === alias &&
+    folderArgs.length === 1 && ["node", "bun", "node.exe", "bun.exe"].includes(path.basename(command[0])) &&
+    command[1] === "-e" && [root, ${JSON.stringify(windowsChild)}, ${JSON.stringify(windowsHead)}].includes(normalize(folderArgs[0]))) {
+  const cwd = args.includes("--cwd") ? args[args.indexOf("--cwd") + 1] : null;
+  fs.appendFileSync(process.env.FIXTURE_HERDR_PROBES, JSON.stringify({ alias, cwd, folder: folderArgs[0] }) + "\\n");
+  const proof = { root, systemId: state.reachedId ?? state.remoteId, origin: state.remoteOrigin };
+  if (state.swapAfterProbe) fs.writeFileSync(stateFile, JSON.stringify({ ...state, remoteId: "replacement-core" }));
+  console.log(JSON.stringify({ stdout: Buffer.from(JSON.stringify(proof) + "\\n").toString("base64"),
+    stderr: "", code: 0, timed_out: false, truncated: false }));
+} else process.exitCode = 2;
+`, { mode: 0o755 });
+}
+
+function post(tls, action, body) {
+  return new Promise((done, fail) => {
+    const req = httpsRequest(`${tls.url}/v1/creation/${action}`, {
+      method: "POST", ca: tls.ca, headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(5000),
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", fail);
+      res.on("end", () => {
+        try { done({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }); }
+        catch (error) { fail(error); }
+      });
+    });
+    req.on("error", fail);
+    req.end(JSON.stringify(body));
+  });
+}
+
+function writeFlockGate(file, socket) {
+  writeFileSync(file, `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const { connect } = require("node:net");
+const socket = ${JSON.stringify(socket)};
+function flock() {
+  const delimiter = ${JSON.stringify(delimiter)};
+  const PATH = process.env.PATH.split(delimiter).slice(1).join(delimiter);
+  const result = spawnSync("flock", process.argv.slice(2), { env: { ...process.env, PATH }, stdio: [0, 1, 2, 3] });
+  process.exitCode = result.status ?? 1;
+}
+if (!existsSync(socket)) {
+  flock();
+} else {
+  const gate = connect(socket);
+  let command = "";
+  gate.setEncoding("utf8");
+  gate.on("data", chunk => { command += chunk; });
+  gate.on("end", () => {
+    if (command === "release") flock();
+    else process.exitCode = 1;
+  });
+}
+`, { mode: 0o755 });
+}
+
+async function holdWorkerLocks(socket) {
+  let entered = 0;
+  const held = new Set();
+  const server = createServer((connection) => {
+    entered++;
+    held.add(connection);
+    connection.on("error", () => connection.destroy());
+    connection.once("close", () => held.delete(connection));
+  });
+  server.listen(socket);
+  await once(server, "listening");
+  let closed;
+  return {
+    get entered() { return entered; },
+    get held() { return held.size; },
+    async waitFor(count) {
+      // Each gate connection comes from a dispatched worker reaching its store lock.
+      while (entered < count) await once(server, "connection", { signal: AbortSignal.timeout(3000) });
+    },
+    finish(command = "release") {
+      if (!closed) {
+        closed = new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+        for (const connection of held) connection.end(command);
+        closed = bounded(closed, 5000, "worker lock gate did not close");
+      }
+      return closed;
+    },
+  };
+}
+
+async function fixture(t, { applicationWrite = true, seedMappings = true, gateWorkerLocks = false } = {}) {
+  const dir = mkdtempSync("/tmp/opencode/ws-creation-service-");
+  const store = join(dir, "authority-store");
+  const caller = join(dir, "caller");
+  const socket = join(dir, "s");
+  const callerBin = join(dir, "caller-bin");
+  const authorityBin = join(dir, "authority-bin");
+  const probes = join(dir, "authority-probes.log");
+  const remoteProbes = join(dir, "remote-probes.log");
+  const stateFile = join(dir, "herdr-state.json");
+  const otherStateFile = join(dir, "other-herdr-state.json");
+  const mappings = join(store, "creation-checkouts.json");
+  const gateSocket = join(dir, "gate");
+  let closeRelay, daemon, exited, ready, workerGate;
+  const relaySockets = new Set();
+  t.after(async () => {
+    try {
+      await workerGate?.finish();
+    } finally {
+      try {
+        const closed = closeRelay?.();
+        for (const socket of relaySockets) socket.destroy();
+        if (closed) await bounded(closed, 5000, "creation HTTPS relay did not close");
+      } finally {
+        try {
+          if (daemon) {
+            if (daemon.connected) daemon.disconnect();
+            let exit;
+            try {
+              exit = await bounded(exited, 5000, "creation authority did not exit after IPC shutdown");
+            } catch (error) {
+              daemon.kill("SIGKILL");
+              await bounded(exited, 2000, "creation authority did not exit after SIGKILL");
+              throw error;
+            }
+            if (ready) assert.deepEqual(exit, { code: 0, signal: null }, "creation authority must shut down cleanly");
+          }
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  });
+  for (const path of [caller, callerBin, authorityBin]) mkdirSync(path);
+  const base = { PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(dir, "no-global-config") };
+  const local = { ...base, WAYSTATION_MODE: "local", WAYSTATION_STORE: store };
+  const run = (file, args, env = base) => exec(file, args, { cwd: dir, env, timeout: 10000, killSignal: "SIGKILL" });
+  await run(process.execPath, [cli, "init"], local);
+  async function repo(folder, origin) {
+    await run("git", ["init", "-q", folder]);
+    await run("git", ["-C", folder, "remote", "add", "origin", `https://${origin}.git`]);
+  }
+  for (const [project, origin] of [["alpha", alphaOrigin], ["beta", betaOrigin]]) {
+    const registered = join(dir, `registered-${project}`);
+    await repo(registered, origin);
+    await run(process.execPath, [cli, "register", project, registered], local);
+  }
+  const alpha = join(caller, "alpha");
+  const beta = join(caller, "beta");
+  const childFolder = join(alpha, "src");
+  await repo(alpha, alphaOrigin);
+  await repo(beta, betaOrigin);
+  mkdirSync(childFolder);
+  const alphaRow = { project: "alpha", systemId: "linux-core", folder: alpha };
+  const betaRow = { project: "beta", systemId: "linux-core", folder: beta };
+  const remoteRow = { project: "alpha", systemId: "windows-core", folder: windowsRoot };
+  // Read cases use legacy rows; remember cases start without any saved spaces.
+  const stored = seedMappings ? JSON.stringify({ version: 1, checkouts: [
+    { ...alphaRow, github: alphaOrigin }, { ...betaRow, github: betaOrigin }, { ...remoteRow, github: alphaOrigin },
+  ] }) + "\n" : null;
+  if (stored !== null) writeFileSync(mappings, stored, { mode: 0o600 });
+  const savedFiles = () => Object.fromEntries(readdirSync(store, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .map((entry) => [entry.name, readFileSync(join(store, entry.name))]));
+  const state = (changes = {}, path = stateFile) => writeFileSync(path, JSON.stringify({
+    localId: "linux-core", remoteId: "windows-core", remoteOrigin: alphaOrigin, ...changes,
+  }));
+  state();
+  state({ localId: "other-client-core", alias: "windows-at-desk" }, otherStateFile);
+  writeHerdr(join(callerBin, "hc"));
+  for (const program of ["git", "hc"]) {
+    writeFileSync(join(authorityBin, program), `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(probes)}, ${JSON.stringify(program)} + "\\n");
+process.exitCode = 2;
+`, { mode: 0o755 });
+  }
+  if (gateWorkerLocks) writeFlockGate(join(authorityBin, "flock"), gateSocket);
+  const guard = join(dir, "guard.cjs");
+  writeProbeGuard(guard, caller, probes);
+  daemon = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { startService } from ${JSON.stringify(service)};
+    const server = await startService({ store: process.argv[1], socket: process.argv[2], applicationWrite: ${applicationWrite} });
+    process.once("disconnect", () => {
+      server.stopWorkers();
+      server.closeIdleConnections();
+      server.close((error) => {
+        if (error) {
+          console.error(error);
+          process.exitCode = 1;
+        }
+      });
+    });
+    process.send("ready");
+  `, store, socket], { cwd: dir, env: { ...base, PATH: `${authorityBin}:${base.PATH}`, NODE_OPTIONS: `--require=${guard}` },
+    stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  // Parent-initiated IPC disconnect can leave ChildProcess's "close" accounting
+  // waiting for IPC EOF even after the child exits. No stdio pipes need draining.
+  exited = new Promise((done) => {
+    daemon.once("exit", (code, signal) => done({ code, signal }));
+    daemon.once("error", (error) => done({ error }));
+  });
+  await Promise.race([
+    once(daemon, "message", { signal: AbortSignal.timeout(10000) }).then(([message]) => assert.equal(message, "ready")),
+    exited.then((exit) => assert.fail(`creation authority exited before listening: ${JSON.stringify(exit)}`)),
+  ]);
+  ready = true;
+  const initialFiles = savedFiles();
+
+  const requests = [];
+  let beforeReply;
+  // Register the relay's close callback with our ordered, bounded teardown.
+  const tls = await startHttpsFixture({ after(close) { closeRelay = close; } }, dir, {
+    async handler(req, res) {
+      const connection = req.socket;
+      if (!relaySockets.has(connection)) {
+        relaySockets.add(connection);
+        connection.once("close", () => relaySockets.delete(connection));
+      }
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const bytes = Buffer.concat(chunks);
+        requests.push({ method: req.method, path: req.url, body: JSON.parse(bytes.toString()) });
+        const upstream = httpRequest({
+          socketPath: socket, path: req.url, method: req.method, headers: req.headers, agent: false,
+          signal: AbortSignal.timeout(6000),
+        }, (response) => {
+          response.on("error", (error) => res.destroy(error));
+          const replacement = beforeReply?.(req.url, response.statusCode);
+          if (replacement === false) {
+            res.destroy();
+            response.destroy();
+            return;
+          }
+          if (replacement) {
+            res.writeHead(replacement.status, { "content-type": "application/json" });
+            res.end(JSON.stringify(replacement.body));
+            response.resume();
+            return;
+          }
+          res.writeHead(response.statusCode, response.headers);
+          response.pipe(res);
+        });
+        upstream.on("error", (error) => res.destroy(error));
+        res.once("close", () => upstream.destroy());
+        upstream.end(bytes);
+      } catch (error) {
+        res.destroy(error);
+      }
+    },
+  });
+  const decoy = join(dir, "client-must-not-use-store");
+  const client = { ...base, PATH: `${callerBin}:${base.PATH}`, FIXTURE_HERDR_STATE: stateFile, FIXTURE_HERDR_PROBES: remoteProbes,
+    WAYSTATION_STORE: decoy, NODE_EXTRA_CA_CERTS: tls.caFile };
+  const command = (args, project = "alpha") => run(process.execPath, [cli, "creation", ...args], {
+    ...client, WAYSTATION_MODE: "service", WAYSTATION_URL: tls.url, WAYSTATION_PROJECT: project,
+  });
+  const invoke = async (operation, params, project, env = client) => {
+    const response = await run(process.execPath, [adapter, JSON.stringify({ url: tls.url, operation, params, project })], env)
+      .catch((error) => {
+        if (typeof error.code !== "number") throw error;
+        return error;
+      });
+    assert.notEqual(response.stdout, "", `${operation}: ${response.stderr}`);
+    const envelope = JSON.parse(response.stdout);
+    if (envelope?.ok === true) assert.equal(response.code ?? 0, 0, response.stderr);
+    return envelope;
+  };
+  const noProbesOrFallback = () => {
+    assert.equal(existsSync(probes) ? readFileSync(probes, "utf8") : "", "", "authority probed a checkout or Herdr route");
+    assert.equal(existsSync(decoy), false, "client touched a local fallback store");
+  };
+  const noSideEffects = () => {
+    noProbesOrFallback();
+    assert.deepEqual(savedFiles(), initialFiles, "a rejected or read-only service command modified the mapping");
+  };
+  return {
+    store, tls, requests, command, invoke, state, run, childFolder, alphaRow, betaRow, remoteRow,
+    savedFiles, noSideEffects, noProbesOrFallback,
+    remoteProbes: () => readFileSync(remoteProbes, "utf8").trim().split("\n").map(JSON.parse),
+    other: (operation, params, project) => invoke(operation, params, project, { ...client, FIXTURE_HERDR_STATE: otherStateFile }),
+    beforeReply(callback) { beforeReply = callback; },
+    async holdWorkerLocks() {
+      assert.equal(gateWorkerLocks, true);
+      assert.equal(workerGate, undefined);
+      workerGate = await holdWorkerLocks(gateSocket);
+      return workerGate;
+    },
+  };
+}
+
+async function json(result) {
+  return JSON.parse((await result).stdout);
+}
+
+function ok(reply, result) {
+  assert.deepEqual(reply, { ok: true, result });
+}
+
+function denied(reply, code) {
+  assert.equal(reply?.ok, false, JSON.stringify(reply));
+  assert.match(reply.error?.code ?? "", /\S/);
+  if (code !== undefined) assert.equal(reply.error.code, code, JSON.stringify(reply));
+  assert.match(reply.error?.message ?? "", /\S/);
+}
+
+function clientError(result) {
+  return assert.rejects(result, (error) => {
+    assert.equal(error.code, 1, error.stderr);
+    assert.equal(error.stdout, "");
+    assert.match(error.stderr, /\S/);
+    return true;
+  });
+}
+
+test("creation CLI and adapter read the real HTTPS authority within the configured project", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t);
+  const sort = ({ checkouts }) => ({ checkouts: [...checkouts].sort((a, b) =>
+    a.project.localeCompare(b.project) || a.systemId.localeCompare(b.systemId)) });
+  const alpha = { checkouts: [f.alphaRow, f.remoteRow] };
+  assert.deepEqual(sort(await json(f.command(["list"]))), alpha);
+  assert.deepEqual(await json(f.command(["list"], "beta")), { checkouts: [f.betaRow] });
+  const all = await f.invoke("creation.list", {});
+  assert.equal(all.ok, true, JSON.stringify(all));
+  ok({ ...all, result: sort(all.result) }, { checkouts: [f.alphaRow, f.remoteRow, f.betaRow] });
+  const scoped = await f.invoke("creation.list", {}, "alpha");
+  assert.equal(scoped.ok, true, JSON.stringify(scoped));
+  ok({ ...scoped, result: sort(scoped.result) }, alpha);
+
+  const identify = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const identifyArgs = ["identify", "--folder", identify.folder, "--system-id", identify.systemId];
+  assert.deepEqual(await json(f.command(identifyArgs)), { project: "alpha" });
+  ok(await f.invoke("creation.identify", identify), { project: "alpha" });
+  denied(await f.invoke("creation.identify", identify, "beta"));
+  await clientError(f.command(identifyArgs, "beta"));
+
+  const local = { ...f.alphaRow, machine: null };
+  assert.deepEqual(await json(f.command(["resolve", "alpha", "linux-core"])), local);
+  ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }, "alpha"), local);
+  ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "windows-core" }),
+    { ...f.remoteRow, machine: "workstation" });
+  denied(await f.invoke("creation.resolve", { project: "beta", systemId: "linux-core" }, "alpha"));
+  await clientError(f.command(["resolve", "beta", "linux-core"]));
+
+  assert.ok(f.requests.some(({ method, path, body }) => method === "POST" && path === "/v1/creation/identify" &&
+    body.repository === alphaOrigin), "the client must send its verified canonical Git identity");
+  for (const { path, body } of f.requests) {
+    assert.ok(path.startsWith("/v1/creation/"), path);
+    assert.ok(!Object.hasOwn(body, "folder") && !Object.hasOwn(body, "machine"), JSON.stringify(body));
+  }
+  f.noSideEffects();
+});
+
+test("the creation authority treats folders as record keys and does not inspect them", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(await post(f.tls, "identify", { project: "alpha", repository: alphaOrigin }),
+    { status: 200, body: { project: "alpha" } });
+  assert.deepEqual(await post(f.tls, "resolve", { project: "alpha", systemId: "linux-core" }),
+    { status: 200, body: { ...f.alphaRow, repository: alphaOrigin } });
+  for (const [operation, body] of [
+    ["identify", { project: "beta", repository: alphaOrigin }],
+    ["identify", { project: "alpha", repository: alphaOrigin, folder: f.childFolder, machine: null, systemId: "linux-core" }],
+    ["identify", { project: "alpha", folder: f.childFolder, machine: null, systemId: "linux-core" }],
+    ["resolve", { project: "alpha", systemId: "linux-core", folder: f.childFolder }],
+    ["remember", { project: "alpha", repository: alphaOrigin, systemId: "linux-core", folder: f.childFolder, machine: null }],
+    ["remember", { project: "beta", repository: alphaOrigin, systemId: "linux-core", folder: f.childFolder }],
+    ["remember", { repository: "github.com/example/unknown", systemId: "linux-core", folder: f.childFolder }],
+    ["remember", { repository: alphaOrigin, systemId: "linux-core", folder: "relative/alpha" }],
+  ]) {
+    const result = await post(f.tls, operation, body);
+    assert.ok(result.status >= 400 && result.status < 500, `${operation}: ${JSON.stringify(result)}`);
+    assert.ok(!JSON.stringify(result.body).includes(f.childFolder), "error disclosed a caller path");
+  }
+  f.noSideEffects();
+});
+
+test("remember preserves observed directories across clients and resolves using the reopening client's route", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false });
+  const local = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const otherLocal = { ...local, folder: f.alphaRow.folder };
+  const remote = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
+  const localRow = { ...f.alphaRow, folder: local.folder };
+  const remoteRow = { ...f.remoteRow, folder: remote.folder };
+  ok(await f.other("creation.list", {}), { checkouts: [] });
+  ok(await f.invoke("creation.identify", local), { project: "alpha" });
+  ok(await f.other("creation.list", {}), { checkouts: [] });
+
+  denied(await f.invoke("creation.remember", local, "beta"));
+  const beforeMismatch = f.requests.filter(({ path }) => path === "/v1/creation/remember").length;
+  denied(await f.invoke("creation.remember", { ...local, systemId: "wrong-core" }));
+  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, beforeMismatch,
+    "a failed client core check must not submit a remembered path");
+  f.state({ swapAfterProbe: true });
+  denied(await f.invoke("creation.remember", remote));
+  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, beforeMismatch,
+    "a route changed during client verification must not submit a remembered path");
+  f.state({ temporary: true });
+  denied(await f.invoke("creation.remember", remote));
+  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, beforeMismatch,
+    "a temporary route must not publish a persistent Creation");
+  f.state();
+  f.noSideEffects();
+
+  ok(await f.invoke("creation.remember", local), localRow);
+  const first = f.savedFiles();
+  assert.notDeepEqual(first, {}, "remember must persist beyond the observing client process");
+  ok(await f.invoke("creation.remember", local), localRow);
+  assert.deepEqual(f.savedFiles(), first, "repeated observation must be idempotent");
+  ok(await f.invoke("creation.remember", otherLocal, "alpha"), f.alphaRow);
+  ok(await f.invoke("creation.remember", remote), remoteRow);
+
+  const found = await f.other("creation.list", {});
+  assert.equal(found.ok, true, JSON.stringify(found));
+  ok({ ...found, result: { checkouts: [...found.result.checkouts].sort((a, b) => a.folder.localeCompare(b.folder)) } },
+    { checkouts: [localRow, f.alphaRow, remoteRow].sort((a, b) => a.folder.localeCompare(b.folder)) });
+  ok(await f.other("creation.list", {}, "beta"), { checkouts: [] });
+  denied(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }));
+  const selector = { project: "alpha", systemId: "linux-core", folder: f.childFolder };
+  ok(await f.invoke("creation.resolve", selector), { ...localRow, machine: null });
+  assert.deepEqual(await json(f.command(["resolve", "alpha", "linux-core", "--folder", f.childFolder])),
+    { ...localRow, machine: null });
+  assert.deepEqual(await post(f.tls, "resolve", selector), { status: 200, body: { ...localRow, repository: alphaOrigin } });
+  ok(await f.other("creation.resolve", { project: "alpha", systemId: "windows-core" }),
+    { ...remoteRow, machine: "windows-at-desk" });
+  assert.ok(f.requests.some(({ method, path, body }) => method === "POST" && path === "/v1/creation/remember" &&
+    body.folder === remote.folder && body.repository === alphaOrigin && body.systemId === remote.systemId));
+  for (const { path, body } of f.requests) {
+    if (path === "/v1/creation/remember") {
+      assert.ok(Object.keys(body).every((key) => ["repository", "systemId", "folder", "project"].includes(key)),
+        JSON.stringify(body));
+    }
+  }
+  f.noProbesOrFallback();
+});
+
+test("shared remember merges legacy history into a separate v2 file without changing the rollback file", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  const legacyName = "creation-checkouts.json";
+  const legacyBytes = f.savedFiles()[legacyName];
+  const legacy = JSON.parse(legacyBytes.toString("utf8"));
+  assert.equal(legacy.version, 1);
+  assert.equal(new Set(legacy.checkouts.map(({ project, systemId }) => `${project}/${systemId}`)).size,
+    legacy.checkouts.length, "fixture must satisfy the previous binary's v1 key constraint");
+  const local = { ...f.alphaRow, folder: f.childFolder };
+  const remote = { ...f.remoteRow, folder: windowsChild };
+  ok(await f.invoke("creation.remember", { folder: local.folder, systemId: local.systemId, machine: null }), local);
+  const afterFirst = f.savedFiles();
+  ok(await f.other("creation.remember", { folder: remote.folder, systemId: remote.systemId, machine: "windows-at-desk" }), remote);
+  const afterSecond = f.savedFiles();
+
+  const checkouts = [f.alphaRow, local, f.remoteRow, remote, f.betaRow];
+  const sort = (rows) => [...rows].sort((a, b) => a.folder.localeCompare(b.folder));
+  const inventory = await f.other("creation.list", {});
+  assert.equal(inventory.ok, true, JSON.stringify(inventory));
+  assert.deepEqual(sort(inventory.result.checkouts), sort(checkouts));
+  assert.deepEqual(afterFirst[legacyName], legacyBytes, "initial v2 seeding must not overwrite rollback data");
+  assert.deepEqual(afterSecond[legacyName], legacyBytes, "subsequent shared writes must leave v1 byte-unchanged");
+  const newer = Object.entries(afterSecond)
+    .filter(([name]) => name !== legacyName)
+    .map(([, bytes]) => JSON.parse(bytes.toString("utf8")))
+    .filter(({ version }) => version === 2);
+  assert.equal(newer.length, 1, "shared history must persist in a separate v2 file");
+  assert.deepEqual(sort(newer[0].checkouts), sort(checkouts.map((row) =>
+    ({ ...row, github: row.project === "beta" ? betaOrigin : alphaOrigin }))));
+  f.noProbesOrFallback();
+});
+
+test("the service merges Windows drive and separator variants across clients without folding folder case", { timeout: 35000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false });
+  const equivalent = "c:/Work/Alpha/src/";
+  const alternate = "C:\\Work/Alpha\\src\\";
+  const first = { ...f.remoteRow, folder: windowsChild };
+  const distinct = { ...f.remoteRow, folder: windowsHead };
+  const options = { project: "alpha", systemId: "windows-core" };
+  const observe = (folder, machine) => ({ folder, systemId: options.systemId, machine });
+  const remember = (folder) => post(f.tls, "remember", { ...options, folder, repository: alphaOrigin });
+  const resolve = (folder) => post(f.tls, "resolve", { ...options, folder });
+
+  ok(await f.invoke("creation.remember", observe(windowsChild, "workstation")), first);
+  ok(await f.other("creation.remember", observe(equivalent, "windows-at-desk")), first);
+  assert.deepEqual(await remember(alternate), { status: 200, body: first }, "Windows alias matching must happen in the service");
+  ok(await f.other("creation.list", {}, "alpha"), { checkouts: [first] });
+  for (const folder of [windowsChild, equivalent, alternate]) {
+    assert.deepEqual(await resolve(folder), { status: 200, body: { ...first, repository: alphaOrigin } });
+  }
+  ok(await f.other("creation.resolve", options), { ...first, machine: "windows-at-desk" });
+  ok(await f.other("creation.resolve", { ...options, folder: equivalent }), { ...first, machine: "windows-at-desk" });
+
+  ok(await f.other("creation.remember", observe(windowsHead, "windows-at-desk")), distinct);
+  const listed = await f.invoke("creation.list", {}, "alpha");
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  const sort = (rows) => [...rows].sort((a, b) => a.folder < b.folder ? -1 : a.folder > b.folder ? 1 : 0);
+  assert.deepEqual(sort(listed.result.checkouts), sort([first, distinct]));
+  denied(await f.invoke("creation.resolve", options));
+  assert.deepEqual(await resolve("c:/Work/Alpha/Src/"), { status: 200, body: { ...distinct, repository: alphaOrigin } });
+  ok(await f.invoke("creation.resolve", { ...options, folder: alternate }), { ...first, machine: "workstation" });
+  f.noProbesOrFallback();
+});
+
+test("remote verification passes the observed folder as data, not as the probe working directory", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  ok(await f.invoke("creation.identify", { folder: windowsChild, machine: "workstation", systemId: "windows-core" }),
+    { project: "alpha" });
+  ok(await f.other("creation.resolve", { project: "alpha", systemId: "windows-core", folder: windowsRoot }),
+    { ...f.remoteRow, machine: "windows-at-desk" });
+  const probes = f.remoteProbes();
+  assert.deepEqual(probes.map(({ alias, folder }) => ({ alias, folder })), [
+    { alias: "workstation", folder: windowsChild }, { alias: "windows-at-desk", folder: windowsRoot },
+  ]);
+  for (const { cwd } of probes) {
+    if (cwd === null) continue;
+    assert.ok(win32.isAbsolute(cwd), `the remote probe cwd must be absolute: ${cwd}`);
+    const relative = win32.relative(windowsRoot, cwd);
+    assert.ok(relative === ".." || relative.startsWith(`..${win32.sep}`) || win32.isAbsolute(relative),
+      `the remote probe must not launch within ${windowsRoot}: ${cwd}`);
+  }
+  f.noSideEffects();
+});
+
+test("remember requires application writes while creation reads remain available", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { applicationWrite: false });
+  const response = await post(f.tls, "remember", {
+    project: "alpha", repository: alphaOrigin, systemId: "linux-core", folder: f.childFolder,
+  });
+  assert.deepEqual(response, { status: 403, body: { error: "write_disabled" } });
+  const rejected = await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha");
+  denied(rejected);
+  ok(await f.invoke("creation.identify", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"), { project: "alpha" });
+  ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }), { ...f.alphaRow, machine: null });
+  f.noSideEffects();
+  denied(rejected, "writes_disabled");
+});
+
+test("the adapter distinguishes a rejected project from a transient predispatch verification failure", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false });
+  const local = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const unavailable = await post(f.tls, "remember", {
+    project: "beta", folder: local.folder, repository: alphaOrigin, systemId: local.systemId,
+  });
+  assert.deepEqual(unavailable, { status: 404, body: { error: "project_unavailable" } });
+  const rejected = await f.invoke("creation.remember", local, "beta");
+  const sent = f.requests.length;
+  assert.equal(f.requests.at(-1)?.path, "/v1/creation/remember", "project rejection must come from the real authority");
+
+  f.state({ swapAfterProbe: true });
+  const stale = await f.invoke("creation.remember", { folder: windowsChild, machine: "workstation", systemId: "windows-core" });
+  assert.equal(f.requests.length, sent, "failed route verification must happen before dispatch");
+  f.noSideEffects();
+
+  assert.deepEqual([rejected.error?.code, stale.error?.code], ["unregistered", "verification_failed"],
+    JSON.stringify({ rejected, stale }));
+  denied(rejected, "unregistered");
+  denied(stale, "verification_failed");
+});
+
+test("a saturated creation daemon refuses remember before dispatch and accepts it after workers drain", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true });
+  const gate = await f.holdWorkerLocks();
+  const readers = Promise.allSettled(Array.from({ length: 4 }, () => post(f.tls, "list", { project: "alpha" })));
+  const params = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const remember = () => f.invoke("creation.remember", params, "alpha");
+  let refused, busy;
+  try {
+    await gate.waitFor(4);
+    [refused, busy] = await Promise.all([
+      post(f.tls, "remember", {
+        folder: params.folder, systemId: params.systemId, project: "alpha", repository: alphaOrigin,
+      }),
+      remember(),
+    ]);
+    assert.equal(gate.held, 4, "all worker slots must still be held when both remember replies arrive");
+    assert.equal(gate.entered, 4, "a refused remember must not reach a worker's store lock");
+    f.noSideEffects();
+  } finally {
+    await gate.finish();
+  }
+  for (const reader of await readers) {
+    assert.deepEqual(reader, { status: "fulfilled", value: { status: 200, body: { checkouts: [] } } });
+  }
+  f.noSideEffects();
+
+  const expected = { ...f.alphaRow, folder: params.folder };
+  ok(await remember(), expected);
+  ok(await f.invoke("creation.list", {}, "alpha"), { checkouts: [expected] });
+  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, 3,
+    "the adapter must not retry on its own");
+  f.noProbesOrFallback();
+  assert.deepEqual(refused, { status: 503, body: { error: "service_busy" } });
+  denied(busy, "service_busy");
+});
+
+test("a failed remember worker remains unknown after dispatch", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true });
+  const gate = await f.holdWorkerLocks();
+  const statuses = [];
+  f.beforeReply((path, status) => {
+    if (path === "/v1/creation/remember") statuses.push(status);
+  });
+  const remember = f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha");
+  const result = Promise.allSettled([remember]);
+  await gate.waitFor(1);
+  await gate.finish("fail");
+  const [reply] = await result;
+  assert.equal(reply.status, "fulfilled", JSON.stringify(reply));
+  assert.equal(gate.entered, 1, "the remember request reached a real worker before it failed");
+  assert.deepEqual(statuses, [503], "the daemon must not describe a dispatched worker failure as a refusal");
+  denied(reply.value, "write_outcome_unknown");
+  f.noSideEffects();
+});
+
+test("the adapter does not retry a committed remember when confirmation is replaced", { timeout: 30000 }, async (t) => {
+  for (const [name, replacement] of [
+    ["lost reply", false],
+    ["generic 503", { status: 503, body: { error: "service_unavailable" } }],
+  ]) {
+    await t.test(name, async (t) => {
+      const f = await fixture(t, { seedMappings: false });
+      const folder = f.childFolder;
+      const expected = { ...f.alphaRow, folder };
+      const statuses = [];
+      f.beforeReply((path, status) => {
+        if (path !== "/v1/creation/remember") return;
+        statuses.push(status);
+        return replacement;
+      });
+      const reply = await f.invoke("creation.remember", { folder, machine: null, systemId: "linux-core" }, "alpha");
+      assert.deepEqual(statuses, [200], "the relay must replace a real success reply after the authority commits");
+      ok(await f.invoke("creation.list", {}, "alpha"), { checkouts: [expected] });
+      assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, 1,
+        "the adapter must not retry an uncertain write");
+      denied(reply, "write_outcome_unknown");
+      f.noProbesOrFallback();
+    });
+  }
+});
+
+test("the adapter reports a refused connection as unreachable, not as an uncertain remember write", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false });
+  const params = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
+  ok(await f.invoke("creation.identify", params, "alpha"), { project: "alpha" });
+  const probeCount = f.remoteProbes().length;
+  const requests = [...f.requests];
+  const { hostname, port } = new URL(f.tls.url);
+  assert.equal(hostname, "127.0.0.1");
+  await bounded(f.tls.close(), 5000, "creation HTTPS listener did not close");
+  const socket = connect({ host: hostname, port: Number(port) });
+  try {
+    await assert.rejects(bounded(once(socket, "connect"), 2000, "closed loopback listener did not refuse the connection"),
+      { code: "ECONNREFUSED" });
+  } finally {
+    socket.destroy();
+  }
+
+  const reply = await f.invoke("creation.remember", params, "alpha");
+  assert.ok(f.remoteProbes().slice(probeCount).some(({ alias, folder }) => alias === params.machine && folder === params.folder),
+    "the adapter must reach the checkout probe before attempting HTTPS");
+  assert.deepEqual(f.requests, requests, "no write can reach the closed listener");
+  f.noSideEffects();
+  denied(reply, "service_unreachable");
+});
+
+test("creation clients fail closed on stale paths, conflicting origins, and changed Herdr routes", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t);
+  const resolveLocal = () => f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }, "alpha");
+  const resolveRemote = () => f.invoke("creation.resolve", { project: "alpha", systemId: "windows-core" }, "alpha");
+  const identifyLocal = (systemId = "linux-core") => f.invoke("creation.identify",
+    { folder: f.childFolder, machine: null, systemId }, "alpha");
+  const identifyRemote = () => f.invoke("creation.identify",
+    { folder: `${windowsRoot}\\src`, machine: "workstation", systemId: "windows-core" }, "alpha");
+  ok(await resolveLocal(), { ...f.alphaRow, machine: null });
+  ok(await resolveRemote(), { ...f.remoteRow, machine: "workstation" });
+  ok(await identifyRemote(), { project: "alpha" });
+  denied(await identifyLocal("other-core"));
+
+  const betaRecord = join(f.store, "projects", "beta.md");
+  const original = readFileSync(betaRecord, "utf8");
+  const duplicate = original.replace(betaOrigin, alphaOrigin);
+  assert.notEqual(duplicate, original, "fixture must produce a second pinned registration for the same Git identity");
+  writeFileSync(betaRecord, duplicate);
+  const collision = await post(f.tls, "identify", { project: "alpha", repository: alphaOrigin });
+  assert.ok(collision.status >= 400 && collision.status < 500, JSON.stringify(collision));
+  denied(await identifyLocal());
+  denied(await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"));
+  denied(await resolveLocal());
+  writeFileSync(betaRecord, original);
+  ok(await identifyLocal(), { project: "alpha" });
+
+  const alphaRecord = join(f.store, "projects", "alpha.md");
+  const registered = readFileSync(alphaRecord, "utf8");
+  writeFileSync(alphaRecord, registered.replace(alphaOrigin, "github.com/example/replacement"));
+  denied(await resolveLocal());
+  writeFileSync(alphaRecord, registered);
+
+  renameSync(f.alphaRow.folder, `${f.alphaRow.folder}-moved`);
+  assert.deepEqual(await post(f.tls, "resolve", { project: "alpha", systemId: "linux-core" }),
+    { status: 200, body: { ...f.alphaRow, repository: alphaOrigin } },
+    "the authority returns the mapping without probing the missing caller checkout");
+  denied(await resolveLocal());
+  await clientError(f.command(["resolve", "alpha", "linux-core"]));
+  renameSync(`${f.alphaRow.folder}-moved`, f.alphaRow.folder);
+  await f.run("git", ["-C", f.alphaRow.folder, "remote", "set-url", "origin", `git@github.com:${betaOrigin.slice("github.com/".length)}.git`]);
+  denied(await identifyLocal());
+  denied(await resolveLocal());
+
+  f.state({ remoteOrigin: betaOrigin });
+  denied(await resolveRemote());
+  f.state({ remoteId: "reassigned-core" });
+  denied(await resolveRemote());
+  f.state({ reachedId: "different-core" });
+  denied(await resolveRemote());
+  f.state({ temporary: true });
+  denied(await resolveRemote());
+  f.state({ swapAfterProbe: true });
+  denied(await resolveRemote());
+  f.state({ swapAfterProbe: true });
+  denied(await identifyRemote());
+  f.state();
+  let changedInFlight = false;
+  f.beforeReply((path) => {
+    if (path !== "/v1/creation/identify") return;
+    changedInFlight = true;
+    f.state({ remoteId: "replacement-core" });
+  });
+  denied(await identifyRemote());
+  assert.equal(changedInFlight, true, "fixture must swap the route while HTTPS identification is in flight");
+  f.noSideEffects();
+});

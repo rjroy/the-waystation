@@ -52,7 +52,7 @@ if (operation === "seed") {
   await seed();
 } else if (operation === "work") {
   const { snapshot } = await load("work-query.mjs");
-  // Exactly the same locked query called by the host's `waystation_work` tool.
+  // Independent authority-side comparison for the result OpenCode receives over HTTPS.
   const { project, inProgress, ready } = snapshot(process.cwd());
   console.log(JSON.stringify({
     project,

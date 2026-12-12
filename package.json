@@ -13,6 +13,7 @@
     "src/host-knowledge.mjs",
     "src/herdr-identity.mjs",
     "src/creation-checkouts.mjs",
+    "src/creation-client.mjs",
     "src/observation-cli.mjs",
     "src/observation-operation.mjs",
     "src/github-repository.mjs",
@@ -42,13 +43,15 @@
     "bin/waystation.mjs",
     "bin/waystation-service.mjs",
     "bin/waystation-backup.mjs",
-    "bin/waystation-migrate.mjs"
+    "bin/waystation-migrate.mjs",
+    "bin/waystation-herdr.mjs"
   ],
   "bin": {
     "waystation": "./bin/waystation.mjs",
     "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs",
-    "waystation-migrate": "./bin/waystation-migrate.mjs"
+    "waystation-migrate": "./bin/waystation-migrate.mjs",
+    "waystation-herdr": "./bin/waystation-herdr.mjs"
   },
   "dependencies": {
     "@opencode/client": "2.5.1",

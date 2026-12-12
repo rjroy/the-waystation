@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import plugin from "../src/server.mjs";
 import { workRpc } from "../src/work-rpc.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -14,22 +15,14 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
   const dir = mkdtempSync("/tmp/opencode/ws-plugin-knowledge-read-");
   const repo = join(dir, "repo");
   const store = join(dir, "decoy");
-  const socket = join(dir, "s");
   const saved = { ...process.env };
-  const connections = new Set();
-  let server;
-  t.after(async () => {
-    try {
-      for (const connection of connections) connection.destroy();
-      if (server?.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
-      Object.assign(process.env, saved);
-      rmSync(dir, { recursive: true, force: true });
-    }
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
   });
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_")) delete process.env[key];
+    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED") delete process.env[key];
   }
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
@@ -76,7 +69,7 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
   const repositoryRefresh = { work, issues: [], knowledge: [knowledge], missing: emptyMissing() };
   let malformed = false;
   let holdRefresh;
-  server = createServer((req, res) => {
+  const endpoint = await startHttpsFixture(t, dir, { handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -90,12 +83,8 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
       if (req.url === "/v1/refresh" && holdRefresh) holdRefresh(send);
       else send();
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  await new Promise((done, fail) => { server.once("error", fail); server.listen(socket, done); });
+  } });
+  trustFixtureAuthorities(t, endpoint.ca);
 
   async function mount(options = {}) {
     const tools = new Map();
@@ -114,19 +103,26 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
     });
     return { tools, registrations };
   }
-  const local = await mount({ store });
   process.env.WAYSTATION_STORE = store;
   process.env.WAYSTATION_MODE = "service";
-  process.env.WAYSTATION_SOCKET = socket;
+  process.env.WAYSTATION_URL = endpoint.url;
   process.env.WAYSTATION_PROJECT = "alpha";
   const service = await mount();
   const context = { sessionID: "host-session" };
 
-  await t.test("read schemas match local tools and existing work remains available", async () => {
-    for (const name of ["waystation_knowledge_get", "waystation_refresh"]) {
-      assert.ok(service.tools.has(name), `${name} missing`);
-      assert.deepEqual(service.tools.get(name).input, local.tools.get(name).input);
-    }
+  await t.test("public read schemas and the work RPC remain available", async () => {
+    const text = { type: "string" };
+    const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
+    const bounded = (items) => ({ type: "array", items, maxItems: 20 });
+    assert.deepEqual(service.tools.get("waystation_knowledge_get").input,
+      object({ scope: text, path: text }, ["scope", "path"]));
+    assert.deepEqual(service.tools.get("waystation_refresh").input, {
+      type: "object", additionalProperties: false, properties: {
+        issueIds: bounded(text), knowledgePaths: bounded(text),
+        issueRefs: bounded(object({ project: text, id: text }, ["project", "id"])),
+        knowledgeRefs: bounded(object({ scope: text, path: text }, ["scope", "path"])),
+      },
+    });
     assert.equal(service.registrations.length, 1);
     assert.equal(service.registrations[0].contract, workRpc);
     assert.deepEqual(Object.keys(service.registrations[0].handlers).sort(), ["issue", "work"]);
@@ -210,9 +206,11 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
 
   await t.test("unknown or changed host scope and daemon outage fail closed", async () => {
     process.env.WAYSTATION_PROJECT = "alpha";
-    for (const name of ["waystation_knowledge_get", "waystation_refresh"]) {
-      const tool = service.tools.get(name);
-      const input = name === "waystation_refresh" ? { knowledgePaths: ["guide.md"] } : { scope: "alpha", path: "guide.md" };
+    const calls = [
+      [service.tools.get("waystation_knowledge_get"), { scope: "alpha", path: "guide.md" }],
+      [service.tools.get("waystation_refresh"), { knowledgePaths: ["guide.md"] }],
+    ];
+    for (const [tool, input] of calls) {
       for (const sessionID of ["unknown", "elsewhere"]) {
         const count = requests.length;
         const result = await tool.execute(input, { sessionID });
@@ -220,11 +218,14 @@ test("service knowledge reads and refresh use the daemon and the host scope", { 
         assert.doesNotMatch(result.content, /decoy-only knowledge/);
         assert.equal(requests.length, count);
       }
-      process.env.WAYSTATION_SOCKET = join(dir, "missing");
+    }
+    await endpoint.close();
+    const count = requests.length;
+    for (const [tool, input] of calls) {
       const result = await tool.execute(input, context);
       assert.match(result.content, /fail|error|unavailable|cannot/i);
       assert.doesNotMatch(result.content, /decoy-only knowledge/);
-      process.env.WAYSTATION_SOCKET = socket;
+      assert.equal(requests.length, count);
     }
   });
 });

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import * as client from "../src/service-client.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const issue = {
   id: "alpha-123", name: "Authority work", priority: "P1", blocked: false,
@@ -12,17 +13,23 @@ const issue = {
 
 async function fixture(t) {
   const dir = mkdtempSync("/tmp/opencode/ws-work-client-");
-  const socket = join(dir, "s");
+  let closeHttps;
+  t.after(async () => {
+    try {
+      await closeHttps?.();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   const store = join(dir, "decoy");
   mkdirSync(store);
   const marker = join(store, "marker");
   writeFileSync(marker, "local decoy must remain untouched");
   const requests = [];
-  const connections = new Set();
   let status = 200;
   let response = issue;
   let onHeldRequest;
-  const server = createServer((req, res) => {
+  function handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -40,26 +47,12 @@ async function fixture(t) {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(typeof response === "string" ? response : JSON.stringify(response));
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  t.after(async () => {
-    try {
-      for (const connection of connections) connection.destroy();
-      if (server.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  await new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(socket, done);
-  });
+  }
+  const https = await startHttpsFixture({ after: (close) => { closeHttps = close; } }, dir, { handler });
+  trustFixtureAuthorities(t, https.ca);
   return {
-    dir, marker, requests,
-    env: { WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha", WAYSTATION_STORE: store },
+    marker, requests, close: https.close,
+    env: { WAYSTATION_MODE: "service", WAYSTATION_URL: https.url, WAYSTATION_PROJECT: "alpha", WAYSTATION_STORE: store },
     reply(body, code = 200) { response = body; status = code; },
     holdNext() {
       return new Promise((done) => {
@@ -126,7 +119,8 @@ test("work issue detail rejects invalid, wrong-issue, and failed service respons
   await assert.rejects(() => client.serviceWorkIssue(issue.id, f.env));
   f.reply({ error: "unavailable" }, 503);
   await assert.rejects(() => client.serviceWorkIssue(issue.id, f.env));
-  await assert.rejects(() => client.serviceWorkIssue(issue.id, { ...f.env, WAYSTATION_SOCKET: join(f.dir, "missing") }));
+  await f.close();
+  await assert.rejects(() => client.serviceWorkIssue(issue.id, f.env), { code: /^ECONN(?:REFUSED|RESET)$/ });
   assert.equal(readFileSync(f.marker, "utf8"), "local decoy must remain untouched");
 });
 

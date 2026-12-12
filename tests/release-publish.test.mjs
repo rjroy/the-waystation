@@ -22,7 +22,7 @@ function write(path, content, mode) {
 
 function writeArtifact(directory, source, { packageVersion, validShape = true, marker, variant = "original" }) {
   const bin = Object.fromEntries(
-    ["waystation", "waystation-service", "waystation-backup", "waystation-migrate"]
+    ["waystation", "waystation-service", "waystation-backup", "waystation-migrate", "waystation-herdr"]
       .map((name) => [name, `./bin/${name}.mjs`]),
   );
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };

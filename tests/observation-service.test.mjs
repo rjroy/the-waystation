@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { createServer, request as httpsRequest } from "node:https";
+import { request as httpsRequest } from "node:https";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +11,7 @@ import test from "node:test";
 import { runIssueOperationLocked } from "../src/issue-store.mjs";
 import { startService } from "../src/service-socket.mjs";
 import { withStoreLock } from "../src/store-init.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -75,16 +76,19 @@ function runCli(args, env, cwd) {
 test("observation operations reach one daemon over Unix and verified HTTPS", { timeout: 60000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-observation-service-");
   let daemon;
-  let proxy;
+  let closeHttps;
   t.after(async () => {
     try {
-      if (proxy?.listening) await new Promise((done, fail) => proxy.close((error) => error ? fail(error) : done()));
-      if (daemon?.listening) {
-        daemon.stopWorkers();
-        await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
-      }
+      await closeHttps?.();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        if (daemon?.listening) {
+          daemon.stopWorkers();
+          await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
   const store = join(dir, "store");
@@ -108,32 +112,14 @@ test("observation operations reach one daemon over Unix and verified HTTPS", { t
     description: "Description must not appear in collection rows", notes: "Private notes must not appear",
   })));
 
-  const key = join(dir, "key.pem");
-  const cert = join(dir, "cert.pem");
-  command("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-    "-keyout", key, "-out", cert], env, dir);
   const hostToken = "synthetic-loopback-host-token";
   const knowledgeHosts = { "fixture-host": createHash("sha256").update(hostToken).digest("hex") };
   daemon = await startService({ store, socket, observationWrite: true, applicationWrite: true, knowledgeHosts });
 
-  proxy = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (incoming, outgoing) => {
-    const upstream = httpRequest({
-      socketPath: socket, path: incoming.url, method: incoming.method, headers: incoming.headers,
-    }, (response) => {
-      outgoing.writeHead(response.statusCode, response.headers);
-      response.pipe(outgoing);
-    });
-    upstream.on("error", (error) => outgoing.destroy(error));
-    incoming.pipe(upstream);
-  });
-  await new Promise((done, fail) => {
-    proxy.once("error", fail);
-    proxy.listen(0, "127.0.0.1", done);
-  });
+  const { url, caFile, ca } = await startHttpsFixture({ after: (close) => { closeHttps = close; } }, dir, { socket });
   const transports = [
     ["Unix", { socketPath: socket }],
-    ["HTTPS", { hostname: "127.0.0.1", port: proxy.address().port, ca: readFileSync(cert), rejectUnauthorized: true }],
+    ["HTTPS", { hostname: "127.0.0.1", port: new URL(url).port, ca, rejectUnauthorized: true }],
   ];
   for (const [name, transport] of transports) {
     await t.test(name, async () => {
@@ -312,7 +298,8 @@ test("observation operations reach one daemon over Unix and verified HTTPS", { t
       assert.ok(readFileSync(issuePath).equals(before), "issue bytes changed");
     });
     await detailTest.test("CLI reports a definitive size error without writing", async () => {
-      const clientEnv = { ...env, WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha" };
+      const clientEnv = { ...env, WAYSTATION_MODE: "service", WAYSTATION_URL: url,
+        NODE_EXTRA_CA_CERTS: caFile, WAYSTATION_PROJECT: "alpha" };
       const result = await runCli(["patch", "--project", "alpha", "--id", original.id,
         "--revision", original.revision, "--text", "CLI must not commit"], clientEnv, dir);
       assert.ok(readFileSync(issuePath).equals(before), "CLI patch changed the issue");
@@ -351,8 +338,9 @@ test("service launcher denies observation writes by default", { timeout: 30000 }
   command("git", ["init", "-q", repo], env, dir);
   command(process.execPath, [admin, "init"], env, dir);
   command(process.execPath, [admin, "register", "alpha", repo], env, dir);
-  const original = JSON.parse(command(process.execPath, [admin, "observation", "create",
-    "--project", "alpha", "--text", "Existing observation"], env, dir));
+  const original = withStoreLock(store, () => runIssueOperationLocked(store, "create", {
+    project: "alpha", type: "task", status: "observation", name: "Existing observation",
+  }));
   child = spawn(process.execPath, [service], {
     cwd: dir, env: { ...env, WAYSTATION_SOCKET: socket, WAYSTATION_INGRESS: "local" },
     stdio: ["ignore", "ignore", "pipe"],
@@ -400,14 +388,19 @@ test("large observation lists remain bounded and complete", { timeout: 90000 }, 
   }
   Object.assign(env, { WAYSTATION_STORE: store, WAYSTATION_MODE: "local" });
   let daemon;
+  let closeHttps;
   t.after(async () => {
     try {
-      if (daemon?.listening) {
-        daemon.stopWorkers();
-        await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
-      }
+      await closeHttps?.();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        if (daemon?.listening) {
+          daemon.stopWorkers();
+          await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
   for (const project of ["alpha", "beta"]) {
@@ -466,7 +459,9 @@ test("large observation lists remain bounded and complete", { timeout: 90000 }, 
   });
 
   await t.test("service CLI list collects all pages", async () => {
-    const clientEnv = { ...env, WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha" };
+    const { url, caFile } = await startHttpsFixture({ after: (close) => { closeHttps = close; } }, dir, { socket });
+    const clientEnv = { ...env, WAYSTATION_MODE: "service", WAYSTATION_URL: url,
+      NODE_EXTRA_CA_CERTS: caFile, WAYSTATION_PROJECT: "alpha" };
     const result = await runCli(["list", "--project", "alpha"], clientEnv, dir);
     assert.equal(result.status, 0, `CLI failed (${result.signal ?? result.status}): ${result.stderr}`);
     const rows = JSON.parse(result.stdout).observations;

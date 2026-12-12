@@ -1,4 +1,3 @@
-import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -9,12 +8,17 @@ import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledg
 
 const timeoutMs = 5000;
 const maxResponseBytes = 1024 * 1024;
-const unknownObservationWrite = () => new Error("Observation write outcome unknown; re-read before retrying");
+const unknownObservationWrite = () => Object.assign(
+  new Error("Observation write outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
+const unknownCreationWrite = () => Object.assign(
+  new Error("Creation write outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
 
 export function serviceEnvironment(options = {}, env = process.env) {
+  if (options.serviceSocket !== undefined) {
+    throw new Error("serviceSocket is not supported; use serviceUrl or WAYSTATION_URL");
+  }
   const result = { ...env };
   if (options.serviceUrl !== undefined) result.WAYSTATION_URL = options.serviceUrl;
-  if (options.serviceSocket !== undefined) result.WAYSTATION_SOCKET = options.serviceSocket;
   if (options.project !== undefined) result.WAYSTATION_PROJECT = options.project;
   return result;
 }
@@ -25,49 +29,46 @@ export function serviceConfigurationKey(env) {
 
 export function serviceMode(env = process.env) {
   const mode = env.WAYSTATION_MODE;
-  const hasSocket = env.WAYSTATION_SOCKET !== undefined;
   const hasUrl = env.WAYSTATION_URL !== undefined;
   if (mode !== undefined && mode !== "local" && mode !== "service") {
     throw new Error("Invalid WAYSTATION_MODE; use local or service");
   }
-  if (hasSocket && !env.WAYSTATION_SOCKET.trim()) {
-    throw new Error("WAYSTATION_SOCKET must not be empty");
+  if (env.WAYSTATION_SOCKET !== undefined) {
+    throw new Error("WAYSTATION_SOCKET is not supported; use WAYSTATION_URL");
   }
-  if (mode === "local" && (hasSocket || hasUrl)) {
+  if (mode === "local" && hasUrl) {
     throw new Error("WAYSTATION_MODE=local conflicts with service transport");
   }
-  if (hasSocket && hasUrl) throw new Error("WAYSTATION_SOCKET conflicts with WAYSTATION_URL transport");
-  return mode === "service" || hasSocket || hasUrl;
+  return mode === "service" || hasUrl;
 }
 
 function serviceConfig(env) {
-  if (!serviceMode(env)) throw new Error("Service mode is no longer configured");
-  const socket = env.WAYSTATION_SOCKET;
+  serviceMode(env);
+  if (env.WAYSTATION_MODE === "local") {
+    throw new Error("WAYSTATION_MODE=local is not supported for service clients; unset WAYSTATION_MODE or set it to service, and set WAYSTATION_URL to an HTTPS origin");
+  }
   const configuredUrl = env.WAYSTATION_URL;
   const project = env.WAYSTATION_PROJECT;
+  if (configuredUrl === undefined) throw new Error("WAYSTATION_URL is required");
+  if (typeof configuredUrl !== "string" || !/^https:\/\/[^/?#\\\s@]+\/?$/i.test(configuredUrl)) {
+    throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
+  }
   let url;
-  if (configuredUrl !== undefined) {
-    if (!/^https:\/\/[^/?#\\\s@]+\/?$/i.test(configuredUrl)) {
-      throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
-    }
-    try { url = new URL(configuredUrl); }
-    catch { throw new Error("WAYSTATION_URL must be a valid HTTPS origin"); }
-    if (url.protocol !== "https:" || !url.hostname || url.username || url.password ||
-        url.pathname !== "/" || url.search || url.hash) {
-      throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
-    }
-  } else if (!socket || !isAbsolute(socket) || socket.includes("\0") || resolve(socket) !== socket) {
-    throw new Error("WAYSTATION_SOCKET must be an absolute, normalized socket path");
+  try { url = new URL(configuredUrl); }
+  catch { throw new Error("WAYSTATION_URL must be a valid HTTPS origin"); }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
   }
   if (project !== undefined && (!/^[a-z0-9]+$/.test(project) || project === "global")) {
     throw new Error("WAYSTATION_PROJECT must be a registered project slug");
   }
-  return { socket: url ? undefined : socket, url, project };
+  return { url, project };
 }
 
 // The credential is kept only in the plugin closure. Same-account processes are
-// not isolated by POSIX file or socket permissions.
-function trustedPath(path, leafType) {
+// not isolated by POSIX file permissions.
+function trustedFilePath(path) {
   const uid = process.getuid();
   const trustedOwner = (stat) => stat.uid === 0 || stat.uid === uid;
   const parts = path.split("/").filter(Boolean);
@@ -80,7 +81,7 @@ function trustedPath(path, leafType) {
     const stat = lstatSync(current);
     if (index < parts.length - 1) {
       if (!directorySafe(stat)) return false;
-    } else if (!trustedOwner(stat) || (leafType === "socket" ? !stat.isSocket() : !stat.isFile())) {
+    } else if (!trustedOwner(stat) || !stat.isFile()) {
       return false;
     }
   }
@@ -91,7 +92,7 @@ export function loadKnowledgeHost(file, env) {
   try {
     if (process.platform === "win32" || typeof process.getuid !== "function" ||
         process.getuid() !== process.geteuid() || typeof file !== "string" ||
-        !isAbsolute(file) || resolve(file) !== file || file.includes("\0") || !trustedPath(file, "file")) return null;
+        !isAbsolute(file) || resolve(file) !== file || file.includes("\0") || !trustedFilePath(file)) return null;
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let data;
     try {
@@ -108,28 +109,19 @@ export function loadKnowledgeHost(file, env) {
       if (size > 4096) return null;
       data = JSON.parse(buffer.subarray(0, size).toString("utf8"));
     } finally { closeSync(fd); }
-    const socket = exactKeys(data, ["hostId", "token", "serviceSocket"]);
-    if (!socket && !exactKeys(data, ["hostId", "token", "serviceUrl"])) return null;
+    if (!exactKeys(data, ["hostId", "token", "serviceUrl"])) return null;
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(data.hostId) || typeof data.hostId !== "string" ||
         typeof data.token !== "string" || !/^[A-Za-z0-9_-]{20,256}$/.test(data.token)) return null;
     const config = serviceConfig(env);
-    if (socket) {
-      if (typeof data.serviceSocket !== "string" || data.serviceSocket !== config.socket) return null;
-      if (!trustedPath(config.socket, "socket")) return null;
-    } else {
-      if (typeof data.serviceUrl !== "string" || !config.url ||
-          data.serviceUrl !== config.url.origin || data.serviceUrl !== new URL(data.serviceUrl).origin) return null;
-    }
-    return { hostId: data.hostId, token: data.token, socket: config.socket, origin: config.url?.origin };
+    if (data.serviceUrl !== config.url.origin) return null;
+    return { hostId: data.hostId, token: data.token, origin: config.url.origin };
   } catch { return null; }
 }
 
 export function knowledgeHostCurrent(host, env) {
   try {
     const config = serviceConfig(env);
-    if (host.socket !== config.socket || host.origin !== config.url?.origin) return false;
-    if (host.socket && !trustedPath(host.socket, "socket")) return false;
-    return true;
+    return host.origin === config.url.origin;
   } catch { return false; }
 }
 
@@ -137,7 +129,10 @@ export function requireServiceConfig(env = process.env) {
   serviceConfig(env);
 }
 
-function postService({ socket, url }, path, body, signal, observation = false, write = false, issue = false, host = null) {
+function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null) {
+  const creation = path.startsWith("/v1/creation/");
+  const resource = issue ? "issue" : observation ? "observation" : creation ? "creation" :
+    path.startsWith("/v1/wick/") ? "Wick" : "work";
   return new Promise((resolveResponse, reject) => {
     let req;
     let timer;
@@ -153,9 +148,11 @@ function postService({ socket, url }, path, body, signal, observation = false, w
       else resolveResponse(value);
     };
     const fail = (error, definitive = false) => {
-      const tlsNotAuthenticated = url && !connected && !receivedResponse;
+      const tlsNotAuthenticated = !connected && !receivedResponse;
       settle(write && attempted && !definitive && !tlsNotAuthenticated
-        ? host ? new Error("Knowledge write outcome unknown; re-read before retrying") : issue ? new Error("Issue write outcome unknown; re-read before retrying") : unknownObservationWrite()
+        ? host ? new Error("Knowledge write outcome unknown; re-read before retrying") :
+          issue ? new Error("Issue write outcome unknown; re-read before retrying") :
+            creation ? unknownCreationWrite() : unknownObservationWrite()
         : host ? new Error("Knowledge service request failed") : error);
       req?.destroy();
     };
@@ -203,14 +200,16 @@ function postService({ socket, url }, path, body, signal, observation = false, w
               }
             if (res.statusCode === 413 &&
                 (path === "/v1/observation/get" || path === "/v1/observation/patch")) {
-              let response;
-              try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
-              if (exactKeys(response, ["error"]) && response.error === "observation_detail_too_large") {
-                fail(new Error("Observation detail too large for service response"), true);
-                return;
-              }
-            }
-            if (write || host) {
+               let response;
+               try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
+               if (exactKeys(response, ["error"]) && response.error === "observation_detail_too_large") {
+                 fail(Object.assign(new Error("Observation detail too large for service response"), {
+                   code: response.error,
+                 }), true);
+                 return;
+               }
+             }
+             if (write || host || observation || creation) {
               let response;
               try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
               const known = host ? new Map([
@@ -223,47 +222,50 @@ function postService({ socket, url }, path, body, signal, observation = false, w
                 [404, ["issue_unavailable", "project_unregistered"]],
                 [409, ["claim_conflict", "revision_conflict", "transfer_conflict", "repository_ambiguous"]],
                 [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],
-              ]) : new Map([
-                [400, ["invalid_request"]], [403, ["write_disabled"]], [404, ["observation_unavailable", "project_unregistered"]],
-                [409, ["revision_conflict"]],
-              ]);
+               ]) : creation ? new Map([
+                 [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
+                 [404, ["project_unregistered", "project_unavailable",
+                   ...(path === "/v1/creation/resolve" ? ["checkout_unavailable"] : [])]],
+                 [409, ["repository_ambiguous", "project_changed",
+                   ...(path === "/v1/creation/resolve" ? ["checkout_ambiguous"] : [])]],
+                  [408, ["request_timeout"]], [413, ["body_too_large", "creation_history_capacity"]],
+                  [415, ["json_required"]],
+                  ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
+                ]) : new Map([
+                 [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
+                 [404, ["observation_unavailable", "project_unregistered"]], [409, ["revision_conflict"]],
+                 [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],
+               ]);
               const rejected = exactKeys(response, ["error"]) &&
                 known.get(res.statusCode)?.includes(response.error);
               if (host && rejected) {
                 settle(new Error(`Knowledge service rejected request (HTTP ${res.statusCode}: ${response.error})`));
                 return;
               }
-              const error = new Error(!issue && res.statusCode === 409 && rejected
-                ? "Revision conflict: observation has changed"
-                : `Service ${issue ? "issue" : "observation"} request failed (HTTP ${res.statusCode}${rejected ? `: ${response.error}` : ""})`);
-              fail(error, rejected);
-              return;
-            }
-            fail(new Error(observation && res.statusCode === 409
-              ? "Revision conflict: observation has changed"
-              : `Service ${issue ? "issue" : observation ? "observation" : path.startsWith("/v1/wick/") ? "Wick" : "work"} request failed (HTTP ${res.statusCode})`));
+               const conflict = observation && res.statusCode === 409 && (rejected || !write);
+               const error = new Error(conflict ? "Revision conflict: observation has changed"
+                 : `Service ${resource} request failed (HTTP ${res.statusCode}${rejected && (write || creation) ? `: ${response.error}` : ""})`);
+               if (rejected && (observation || creation)) error.code = response.error;
+               fail(error, rejected);
+               return;
+             }
+             fail(new Error(`Service ${resource} request failed (HTTP ${res.statusCode})`));
             return;
           }
           try { settle(null, JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
           catch { fail(new Error("Invalid service response")); }
         });
       };
-      req = url
-        ? httpsRequest(new URL(path, url), { ...options, rejectUnauthorized: true }, onResponse)
-        : httpRequest({ ...options, socketPath: socket, path }, onResponse);
+      req = httpsRequest(new URL(path, url), { ...options, rejectUnauthorized: true }, onResponse);
       if (host) req.setHeader("authorization", `Waystation-Host ${host.hostId}.${host.token}`);
       req.on("socket", (connection) => {
         const markConnected = () => { connected = true; };
         // HTTPS cannot send the request until certificate authentication succeeds.
         // A reused socket has already emitted secureConnect for an earlier request.
-        if (url ? req.reusedSocket || connection.authorized : !connection.connecting) markConnected();
-        else connection.once(url ? "secureConnect" : "connect", markConnected);
+        if (req.reusedSocket || connection.authorized) markConnected();
+        else connection.once("secureConnect", markConnected);
       });
-      req.on("error", (error) => {
-        const notConnected = !connected && !receivedResponse &&
-          ["ENOENT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(error.code);
-        fail(error, notConnected);
-      });
+      req.on("error", (error) => fail(error));
       req.on("close", () => {
         if (!receivedResponse) fail(new Error("Service request closed before response"));
       });
@@ -609,21 +611,34 @@ export async function serviceIssueList({ project, repository, ...filters }, env 
 
 export async function serviceObservation(operation, input, env = process.env) {
   const config = serviceConfig(env);
-  if (!config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
-  if (operation === "projects") {
-    await serviceObservation("overview", {}, env);
-    return { projects: [config.project] };
+  const inventory = operation === "projects" || operation === "overview";
+  if (!inventory && !config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
+  if (!["projects", "overview", "list", "get", "create", "patch"].includes(operation)) {
+    throw new Error("Invalid observation operation");
   }
-  if (!["overview", "list", "get", "create", "patch"].includes(operation)) throw new Error("Invalid observation operation");
+  if (inventory && !exactKeys(input, []) && !exactKeys(input, ["project"])) {
+    throw new Error("Invalid observation inventory input");
+  }
   if (input.project !== undefined && input.project !== config.project) {
     throw new Error("Observation project must match WAYSTATION_PROJECT");
   }
   const project = config.project;
+  const scope = project === undefined ? {} : { project };
+  if (operation === "projects") {
+    const result = await postService(config, "/v1/observation/projects", scope, undefined, true);
+    if (!exactKeys(result, ["projects"]) || !Array.isArray(result.projects) ||
+        !result.projects.every(projectSlug) || new Set(result.projects).size !== result.projects.length ||
+        (project !== undefined && (result.projects.length !== 1 || result.projects[0] !== project))) {
+      throw new Error("Invalid service observation projects response");
+    }
+    return result;
+  }
   const write = operation === "create" || operation === "patch";
   const id = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
   const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const row = (item, status) => item && typeof item === "object" && !Array.isArray(item) &&
-    id(item.id) && item.project === project && typeof item.name === "string" && !!item.name.trim() &&
+    id(item.id) && (project === undefined ? projectSlug(item.project) : item.project === project) &&
+    typeof item.name === "string" && !!item.name.trim() &&
     item.status === status && revision(item.revision);
   const full = (item, status) => row(item, status) &&
     typeof item.type === "string" && !!item.type.trim() &&
@@ -672,7 +687,8 @@ export async function serviceObservation(operation, input, env = process.env) {
       clearTimeout(timer);
     }
   }
-  const result = await postService(config, `/v1/observation/${operation}`, { ...input, project }, undefined, true, write);
+  const body = operation === "overview" ? scope : { ...input, project };
+  const result = await postService(config, `/v1/observation/${operation}`, body, undefined, true, write);
   let valid;
   if (operation === "overview") {
     valid = exactKeys(result, ["observations", "total"]) && Number.isSafeInteger(result.total) && result.total >= 0 &&
@@ -685,6 +701,59 @@ export async function serviceObservation(operation, input, env = process.env) {
       (!input.text || result.name === input.text);
   }
   if (!valid) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
+  return result;
+}
+
+const creationFields = new Map([
+  ["list", ["project"]],
+  ["identify", ["repository", "project"]],
+  ["remember", ["repository", "systemId", "folder", "project"]],
+  ["resolve", ["project", "systemId", "folder"]],
+]);
+const windowsDrive = /^[A-Za-z]:[\\/]/;
+const creationFolder = (value) => typeof value === "string" && value.length <= 4096 &&
+  !/[\0\r\n]/.test(value) && (value.startsWith("/") || windowsDrive.test(value));
+
+// Match the authority's lexical Windows key without changing the returned spelling.
+function creationFolderKey(folder) {
+  return windowsDrive.test(folder)
+    ? folder[0].toUpperCase() + folder.slice(1).replace(/[\\/]+/g, "/").replace(/\/+$/, "")
+    : folder;
+}
+
+export async function serviceCreation(operation, input, env = process.env) {
+  const config = serviceConfig(env);
+  const fields = creationFields.get(operation);
+  if (!fields || !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some((key) => !fields.includes(key))) throw new Error("Invalid creation operation input");
+  if (input.project !== undefined && (!projectSlug(input.project) ||
+      (config.project !== undefined && input.project !== config.project))) throw new Error("Invalid creation project scope");
+  const project = config.project ?? input.project;
+  const remember = operation === "remember";
+  const resolveCheckout = operation === "resolve";
+  if (((operation === "identify" || remember) && !isCanonicalGitHubRepository(input.repository)) ||
+      ((remember || resolveCheckout) && !identifier(input.systemId)) ||
+      ((remember || input.folder !== undefined) && !creationFolder(input.folder)) ||
+      (resolveCheckout && project === undefined)) throw new Error("Invalid creation operation input");
+
+  const body = project === undefined ? { ...input } : { ...input, project };
+  const result = await postService(config, `/v1/creation/${operation}`, body, undefined, false, remember);
+  const inScope = (slug) => projectSlug(slug) && (project === undefined || slug === project);
+  const rowFields = ["project", "systemId", "folder"];
+  const row = (item) => inScope(item.project) && identifier(item.systemId) && creationFolder(item.folder);
+  let valid;
+  if (operation === "list") {
+    valid = exactKeys(result, ["checkouts"]) && Array.isArray(result.checkouts) &&
+      result.checkouts.every((item) => exactKeys(item, rowFields) && row(item));
+  } else if (operation === "identify") {
+    valid = exactKeys(result, ["project"]) && inScope(result.project);
+  } else {
+    valid = exactKeys(result, resolveCheckout ? [...rowFields, "repository"] : rowFields) &&
+      row(result) && result.systemId === input.systemId &&
+      (input.folder === undefined || creationFolderKey(result.folder) === creationFolderKey(input.folder)) &&
+      (!resolveCheckout || isCanonicalGitHubRepository(result.repository));
+  }
+  if (!valid) throw remember ? unknownCreationWrite() : new Error("Invalid creation service response");
   return result;
 }
 

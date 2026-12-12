@@ -13,22 +13,24 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   but its raw `done` is not an unread completion. Herdr owns acknowledgement.
   Each section remembers its own collapsed state for the layout. Its count
   stays visible, and folding the rows does not resize the sidebar split.
-- **Creations** keeps native Spaces and their controls. If checkout recognition
-  is enabled on the Linux authority, it remembers registered checkouts
-  automatically. They stay in the same list after their last matching Space
+- **Creations** keeps native Spaces and their controls. Clients using the same
+  Waystation service share workspace history for registered repositories.
+  A Space’s starting folder stays in the list after the last matching Space
   closes.
 - **Observations** is a dedicated section below Possibilities with its own `+`
   capture action, which works even when its heading is folded. It shows at
-  most eight notes across registered Creations; clicking a preview opens
-  the full note. Use **Browse all** when more notes are available.
-  On the Linux authority, capture uses the verified focused checkout root or
-  an explicit registered-project chooser. The approved local actions do not
-  start or contact an agent. There is no Paused group.
+  most eight notes in the configured scope; clicking a preview opens the full
+  note. Use **Browse all** when more notes are available. Capture uses the
+  configured project if pinned. Otherwise, it uses the focused terminal’s
+  current working directory to suggest a project if the repository can be
+  verified. If not, it asks you to choose a registered project.
+  These actions do not start an agent. There is no Paused group.
 - **What’s next?** is a collapsible section below Observations. It shows one
   preview per project with a saved Wick answer. Open a preview to read the
   full answer. Opening the section or a preview does not ask Wick to run again.
-  Without a Wick configuration, the section starts folded. If it becomes
-  unavailable while open, you can still fold it without making a Wick request.
+  Without a configured Waystation service, the section starts folded. If it
+  becomes unavailable while open, you can still fold it without making a Wick
+  request.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
   opens idle pane agents and lets you unpin pinned rows. These controls need
@@ -54,7 +56,7 @@ inputs, so Creations starts with separate machine-row fold and reconnect
 preferences rather than inheriting them from the stock sidebar.
 
 In the expanded sidebar, **Open** lists live Spaces above **Closed**, which
-lists remembered checkouts without a matching Space on that machine. Each
+lists remembered folders without a matching Space on that machine. Each
 section groups rows by system, with **This computer** first and named remote
 systems after it. A project can be open on one machine and closed on another.
 Unavailable systems are labeled in **Closed**. The folded rail keeps the
@@ -64,7 +66,7 @@ including in the rail.
 
 With letter marks enabled, open rows keep their native Space colors and
 letters even when the row shows a project name. A closed row shows the last
-known native mark for that checkout, saved in the sidebar's local preferences.
+known native mark for that folder, saved in the sidebar's local preferences.
 If no mark was observed, it uses the project initial. Reopening creates a
 Space with Herdr's normal appearance; the remembered mark identifies the
 closed row but does not set the new Space's color or letter.
@@ -78,141 +80,87 @@ sandbox. Record the new source version with the copy. Keep the layout and
 the three mods together when rolling back to an earlier revision; use
 [Revert](#revert) to return to stock Herdr.
 
-### Configure Windows observation capture through the service
+### Configure the Waystation service
 
-Windows capture uses the `observationService` prop on the layout’s `spaces`
-block. `command` is the local native Node executable; `args` is the literal
-absolute path to the packaged Waystation CLI script. `url` must be an HTTPS
-origin, and `project` one registered project slug. The adapter runs the CLI
-locally with these values as argv flags; it does not pass `--store` or fall
-back to direct store access. Missing or invalid configuration disables capture.
-The checked-in layout has no service defaults: configure this only in the
-installed layout.
+On Linux and Windows, Creations, Observations, and What’s next? use the same
+`waystationService` prop on the installed layout’s `spaces` block. The
+checked-in layout does not supply a host or a project. Use the
+[standalone installer](../docs/waystation-installer.md#describe-the-host)
+where applicable. If configuring the installed layout yourself, use the
+absolute path to the local Node executable as `command`. Set `args` to the
+one absolute path to the packaged `bin/waystation-herdr.mjs` on that machine.
+For example, on Linux:
 
 ```json
 {
   "part": "spaces",
-  "observationService": {
-    "command": "C:\\Program Files\\nodejs\\node.exe",
-    "args": ["C:\\ProgramData\\Waystation\\bin\\waystation.mjs"],
+  "waystationService": {
+    "command": "/usr/bin/node",
+    "args": ["/absolute/path/to/release/app/bin/waystation-herdr.mjs"],
     "url": "https://waystation.example.ts.net",
     "project": "orchard"
   }
 }
 ```
 
-The daemon must be started with `WAYSTATION_OBSERVATION_WRITE=1` to enable
-observation writes. Without it, existing read-only service deployments remain
-read-only. This setting does not authorize changing a live Serve endpoint, ACL,
-or store; obtain separate approval before any such change. The configuration
-and behavior are covered by
-[`herdr/tests/waystation-sidebar.test.mjs`](tests/waystation-sidebar.test.mjs).
-Separate native Windows acceptance is still outstanding.
+On Windows, use native paths such as `C:\\Program Files\\nodejs\\node.exe`
+and `C:\\ProgramData\\Waystation\\bin\\waystation-herdr.mjs` in the JSON.
+`url` is the approved HTTPS origin; TLS is verified. Specify `project` to
+limit the layout to one registered project, or omit it to use the registered
+projects on that service. These settings do not provision ingress or grant
+write access. The adapter runs locally and does not fall back to a Unix socket
+or direct store access. Without valid service settings, native Spaces still
+work. Separate native Windows acceptance is still outstanding.
 
-### Enable automatic checkout recognition on the Linux authority
+For an existing profile, replace `creationCli`, `creationStore`,
+`observationService`, and `wickSocket` with `waystationService`. A managed
+update does this in the installed layout. Keep the layout and its mods
+together. Before enabling Observation writes with
+`WAYSTATION_OBSERVATION_WRITE=1` on the daemon, follow the
+[reader rollout guard](../README.md#observation-reader-rollout).
 
-In the **installed copy** of `layouts/waystation.json`, set these props on the
-`spaces` block, keeping `part: "spaces"`:
+### Remember and reopen checkouts
 
-This opt-in also exposes the Herdr Observation writer. Before applying or
-reapplying it to a live layout, wait until compatible canonical-store readers
-and the observation CLI are deployed on the authority. See the
-[reader rollout guard](../README.md#observation-reader-rollout). Herdr capture
-uses the exact verified focused checkout root by default, or an explicitly
-chosen registered project; it does not infer a project from a title or path.
+The Waystation service remembers workspace entries by project, permanent Herdr
+machine ID, and folder. Clients configured against the same service read that
+history within their configured scope. With `WAYSTATION_APPLICATION_WRITE=1`
+on the daemon, a client automatically saves a Space’s machine and starting
+folder when it recognizes a registered GitHub repository. No manual link is
+required. With writes disabled, clients can still read existing history.
 
-```json
-{
-  "part": "spaces",
-  "creationCli": "/absolute/path/to/bin/waystation.mjs",
-  "creationStore": "/absolute/path/to/the/authority/store"
-}
-```
-
-Use a trusted, executable Waystation CLI installed on the Linux authority.
-`creationCli` can also be `waystation` if Herdr's environment finds the correct
-version. Set `creationStore` to the absolute path to the authority store, or
-omit it if Herdr's environment already selects that store. The checked-in
-layout does not opt in. Do not enable this on a service client. Remote
-inspection and reopening use the existing Herdr connection over Tailscale;
-the target needs `node`, `git`, and `hc`. The mappings are saved on the
-authority, not on the target.
-
-1. Focus a terminal in a registered Git checkout and leave it there briefly.
-   Creations checks the terminal's reported working directory in the
-   background, even if the Space started in a different folder. Waystation
-   verifies the checkout's GitHub origin and machine before remembering it.
-   Unregistered or conflicting checkouts remain ordinary Spaces with no prompt.
-2. When one live Space matches a saved checkout, its row in **Creations** shows
+1. Open a Space with its starting folder inside a registered Git checkout.
+   Creations checks the repository’s GitHub origin and the machine identity
+   before saving that folder through the service. The folder can be the
+   repository root or a subdirectory. Changing directories in a terminal
+   does not change what Creations remembers. Unknown repositories stay native
+   Spaces.
+2. When one live Space matches a saved folder, its row in **Creations** shows
    the project name. Click to select that exact Space, right-click for its
    native menu, or drag it to reorder in the expanded sidebar. If several
    Spaces match, each keeps its own native row and name. Creations does not
    pick one for you.
-3. Close the last matching Space on a machine. The project moves to that
-   machine's group under **Closed** and stays reachable in the folded rail.
-   Click the row for the machine you want to reopen a native Space at the
-   verified checkout root, not at the last terminal's subdirectory. If that
-   machine is offline or the checkout cannot be verified, Creations stops
-   rather than guessing a route, opening elsewhere, or cloning a repository.
+3. Close the last Space matching a saved folder. Its row moves to that
+   machine’s group under **Closed** and stays reachable in the folded rail.
+   Select the entry you want. The reopening client uses its Herdr connection
+   to verify the saved machine and that the folder still belongs to the
+   expected repository. It opens at that folder. If the machine is offline
+   or the folder cannot be verified, Creations stops rather than opening
+   elsewhere or cloning a repository.
 
-There is one saved checkout per project and permanent Herdr machine ID.
-Automatic recognition never replaces an existing mapping. Older project
-registrations without a pinned GitHub identity can match if Waystation can
-verify the origin from the Git directory in the registration; this does not
-rewrite the registration.
+For remote checkout inspection, the target needs `node`, `git`, and `hc`.
 
 For Windows targets, the sidebar accepts drive-letter case, slash direction,
 and trailing separator variations when comparing a Space's starting folder
-with the saved root. Directory case alone is not proof of a match. Recognition
-from a terminal in a different folder requires Herdr to report that focused
-terminal's working directory; reopening still requires the authority to
-verify the exact saved root and machine.
+with the saved folder. Directory case alone is not proof of a match.
 
-#### Deliberately pin or replace a checkout
-
-No CLI step is required for normal recognition. To inspect mappings, pin a
-checkout without opening it, or deliberately replace a moved checkout or
-changed origin, run the CLI on the Linux authority:
-
-```bash
-waystation creation --store "$store" list
-waystation creation --store "$store" link --folder "$local_checkout"
-waystation creation --store "$store" link --folder "$remote_checkout" \
-  --machine "$current_alias" --system-id "$permanent_core_id" --replace
-```
-
-Use absolute paths native to the target machine. Pass `--replace` only when
-you intend to overwrite that project's mapping on the selected machine.
-`hc machine ls --json` lists current remote aliases and permanent IDs. The
-CLI checks the origin again before saving a replacement. Relaunch or remount
-the sidebar to read mappings changed outside it.
-
-To disable checkout recognition while keeping the rest of the profile,
-remove both props from the installed layout and remount it. To roll back to a
-previous release, restore the backed-up layout and mods together. Neither
-operation erases `creation-checkouts.json` from the authority store or changes
-the normal Space lifecycle.
+Removing `waystationService` from the installed layout disables its Waystation
+features without erasing shared history or changing native Spaces.
 
 ### Configure Wick in Herdr
 
-On the Linux machine that hosts the local Creations store, [check the Wick
-prerequisites and enable it on the Waystation service](../README.md#wick-whats-next).
-In the **installed copy** of `layouts/waystation.json`, add `wickSocket` to
-the existing `spaces` block, preserving its local Creations settings:
-
-```json
-{
-  "part": "spaces",
-  "creationCli": "/absolute/path/to/bin/waystation.mjs",
-  "creationStore": "/absolute/path/to/the/authority/store",
-  "wickSocket": "/absolute/path/to/private/run/service.sock"
-}
-```
-
-Use the service's actual absolute Unix socket path. There is no default
-socket and no remote fallback. Keep the Herdr process in local mode:
-`wickSocket` applies only to Wick reads, while `creation list` still needs
-direct access to the local authority store.
+[Check the Wick prerequisites and enable it on the Waystation service](../README.md#wick-whats-next).
+The Herdr panel reads saved answers within the scope of `waystationService`.
+It does not need a separate socket or any Creations history.
 
 ## Files (the complete deployment manifest)
 
@@ -320,16 +268,21 @@ the stock Spaces operations and that search, the header, and an ordinary shell
 still work. Switch to `main` and check that it still shows **Spaces**. Local
 sandbox verification does not verify a remote connection.
 
-To verify automatic recognition, opt in only in the sandbox layout and point
-it at a disposable authority store with a registered local Git checkout.
-Focus an existing Space in that checkout, wait for recognition, and check
-that the project has one row under **Open** and **This computer**, with its
-native mark, selection, and context menu. Close the last matching Space,
-check that its row and mark move to **Closed**, then reopen and verify the
-checkout root. Repeat with the sidebar folded. Also check two Spaces
-at the same checkout: both should be individually selectable. A local
-sandbox or VM test does not prove Windows remote behavior. Verify that
-separately on an approved Windows target before relying on it.
+To verify automatic recognition, point the sandbox layout at a disposable
+HTTPS service with a known GitHub repository and application writes enabled.
+Open a Space with its starting folder set to a subdirectory of that checkout.
+Wait for recognition and check that the project has a row under **Open** and
+**This computer**, with its native mark, selection, and context menu. In the
+terminal, change to a different directory before closing the last matching
+Space. Check that its row and mark move to **Closed** and that the terminal’s
+new directory was not added to the history. Check that a second sandbox client
+using the same service can read the remembered entry. On a client with a
+route to that machine, reopen the row and verify that the new Space starts
+in the original subdirectory. Repeat with the sidebar folded. Also check two
+Spaces with the same starting folder:
+both should be individually selectable. A local sandbox or VM test does
+not prove Windows remote behavior. Verify that separately on an approved
+Windows target before relying on it.
 
 The repository's sidebar behavior tests can also be run from the root:
 
@@ -344,9 +297,9 @@ copy: that would overwrite live layout properties. First confirm the
 plan before applying it. The installer moves the consecutive `spaces`,
 `agents`, and `observations` blocks of a standard flat `sidebar-lists` into
 the weighted `sidebar-upper` column. It keeps `wick` immediately after that
-column, adding it if missing without enabling it. Existing block sizes,
-`spaces` props (including authority configuration), other layout properties,
-and Herdr session and state files are preserved. If the installer rejects
+column, adding it if missing. It updates the managed `spaces` routing to
+`waystationService`; unrelated props, existing block sizes, and Herdr session
+and state files are preserved. If the installer rejects
 your custom layout as ambiguous, back it up using the
 [migration backup](#migrate-an-existing-custom-profile) procedure and reconcile
 the sidebar structure in a sandbox before updating it.
@@ -387,6 +340,10 @@ Do not restart `herdr-core` for a layout change.
    follow [Revert](#revert) before reselecting the recorded layout ID with
    `herdr-app do layout.switch --name "$selected_id"` and checking
    `herdr-app status`.
+
+The layout migration does not rewrite shared Creations history. If also
+rolling back the daemon, see the [installer rollback notes](../docs/waystation-installer.md#roll-back)
+for which history the older binary can read.
 
 ## Revert
 

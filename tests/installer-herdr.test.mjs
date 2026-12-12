@@ -6,12 +6,7 @@ import {
 import { dirname, join } from "node:path";
 import test from "node:test";
 
-const plannerModule = new URL("../scripts/waystation-herdr.mjs", import.meta.url);
-const { planHerdr } = await import(plannerModule.href).catch((error) => {
-  if (error.code !== "ERR_MODULE_NOT_FOUND" || error.url !== plannerModule.href) throw error;
-  // Before the helper exists, report missing actions against the same fixtures.
-  return { planHerdr: () => ({ changes: [] }) };
-});
+import { planHerdr } from "../scripts/waystation-herdr.mjs";
 
 const layoutPath = "layouts/waystation.json";
 const modFiles = {
@@ -98,10 +93,11 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const artifact = join(root, "release");
   const herdrHome = join(root, "profile");
-  const wickSocket = join(root, "run/service.sock");
-  const creationCli = join(root, "local cli/waystation");
-  const creationStore = join(root, "authority");
-  const localAuthority = { creationCli, creationStore };
+  const waystationService = {
+    command: process.execPath,
+    args: [join(artifact, "app/bin/waystation-herdr.mjs")],
+    url: "https://waystation.fixture.invalid:8443",
+  };
   const packaged = layoutFixture();
   const managed = new Map([[layoutPath, json(packaged)]]);
   for (const [name, assets] of Object.entries(modFiles)) {
@@ -134,14 +130,14 @@ function fixture(t) {
     }
   }
 
-  return { root, wickSocket, localAuthority, packaged, managed, source, target, installed, plan };
+  return { root, waystationService, packaged, managed, source, target, installed, plan };
 }
 
 function bytes(image) {
   return Buffer.from(image.bytes, "base64");
 }
 
-test("plans a fresh profile from the packaged layout and approved mods without opting into Wick", (t) => {
+test("plans the packaged profile and approved mods without introducing a client by default", (t) => {
   const f = fixture(t);
   const expectedFiles = new Map([...f.managed].map(([path, bytes]) => [f.target(path), bytes]));
   const changes = f.plan();
@@ -162,29 +158,16 @@ test("rejects a flat packaged layout even though legacy installed layouts can be
   assert.throws(() => f.plan(), /sidebar-upper|nested|sidebar-lists/i);
 });
 
-test("opts a fresh profile into Wick only with an explicit local CLI and store", (t) => {
+test("configures one shared HTTPS client in a fresh profile, with optional project", (t) => {
   const f = fixture(t);
-  const requested = { wickSocket: f.wickSocket, ...f.localAuthority };
-  const layout = f.plan(requested).find(({ path }) => path === f.target(layoutPath));
+  const layout = f.plan({ waystationService: f.waystationService }).find(({ path }) => path === f.target(layoutPath));
   const expected = structuredClone(f.packaged);
-  Object.assign(spaceProps(expected), requested);
+  spaceProps(expected).waystationService = f.waystationService;
   assert.equal(layout.before, null);
   assert.deepEqual(JSON.parse(bytes(layout.after).toString("utf8")), expected);
 });
 
-test("rejects a requested Wick socket without both local authority paths", (t) => {
-  const f = fixture(t);
-  const { creationCli, creationStore } = f.localAuthority;
-  assert.throws(() => f.plan({ wickSocket: f.wickSocket, creationCli }), /creationStore|local authority/i);
-  assert.throws(() => f.plan({ wickSocket: f.wickSocket, creationStore }), /creationCli|local authority/i);
-
-  const live = structuredClone(f.packaged);
-  spaceProps(live).creationCli = creationCli;
-  f.installed(live);
-  assert.throws(() => f.plan({ wickSocket: f.wickSocket }), /creationStore|local authority/i);
-});
-
-test("migrates a legacy flat layout and updates only changed mod files", (t) => {
+test("migrates a legacy flat layout and client together, preserving unrelated local properties", (t) => {
   const f = fixture(t);
   const live = layoutFixture({ flat: true });
   live.title = "Custom profile";
@@ -197,7 +180,8 @@ test("migrates a legacy flat layout and updates only changed mod files", (t) => 
   const observations = findNode(live, "observations");
   observations.size.px = 200;
   Object.assign(spaceProps(live), {
-    ...f.localAuthority,
+    creationCli: join(f.root, "local cli/waystation"),
+    creationStore: join(f.root, "authority"),
     observationService: {
       command: "fixture-observation-cli", args: [], url: "https://observations.invalid", project: "fixture",
     },
@@ -210,11 +194,15 @@ test("migrates a legacy flat layout and updates only changed mod files", (t) => 
   const oldModule = Buffer.from("// Old installed Wick module\n");
   write(f.target(wickModule), oldModule);
 
-  const changes = f.plan();
+  const waystationService = { ...f.waystationService, project: "fixture" };
+  const changes = f.plan({ waystationService });
   assert.deepEqual(changes.map(({ path }) => path).sort(), [layoutPath, wickModule].map(f.target).sort());
   const layout = changes.find(({ path }) => path === f.target(layoutPath));
   assert.deepEqual(bytes(layout.before), Buffer.from(json(live)));
   const expected = structuredClone(live);
+  findNode(expected, "spaces").content.props = {
+    part: "spaces", localOptions: { keep: ["this", "also"] }, waystationService,
+  };
   const legacyChildren = sections(expected);
   legacyChildren.splice(0, 3, {
     ...findNode(f.packaged, "sidebar-upper"), children: legacyChildren.slice(0, 3),
@@ -243,74 +231,46 @@ test("legacy flat migration preserves an existing Wick block and becomes a no-op
   assert.deepEqual(f.plan(), []);
 });
 
-test("installs Wick as the nested upper column's sibling and uses the nested Spaces authority", (t) => {
+test("installs Wick as the nested upper column's sibling and puts the client on Spaces", (t) => {
   const f = fixture(t);
   const live = structuredClone(f.packaged);
   const localBlock = { id: "local-notes", type: "block", content: { mod: "my-notes" } };
   sections(live).splice(1, 1, localBlock);
   findNode(live, "observations").size.px = 212;
-  Object.assign(spaceProps(live), f.localAuthority, { localOptions: { keep: true } });
+  spaceProps(live).localOptions = { keep: true };
   f.installed(live);
 
-  const changes = f.plan({ wickSocket: f.wickSocket });
+  const changes = f.plan({ waystationService: f.waystationService });
   assert.deepEqual(changes.map(({ path }) => path), [f.target(layoutPath)]);
   const [change] = changes;
   assert.deepEqual(bytes(change.before), Buffer.from(json(live)));
   const expected = structuredClone(live);
   sections(expected).splice(1, 0, findNode(f.packaged, "wick"));
-  spaceProps(expected).wickSocket = f.wickSocket;
+  spaceProps(expected).waystationService = f.waystationService;
   assert.deepEqual(JSON.parse(bytes(change.after).toString("utf8")), expected);
 });
 
-test("opts an existing local authority into Wick without rewriting a matching profile", (t) => {
+test("leaves a matching configured profile byte-for-byte unchanged", (t) => {
   const f = fixture(t);
   const live = structuredClone(f.packaged);
   findNode(live, "wick").size.px = 96;
-  Object.assign(spaceProps(live), f.localAuthority);
+  spaceProps(live).waystationService = f.waystationService;
   f.installed(live);
-  assert.deepEqual(f.plan(), []);
-
-  const [change, ...rest] = f.plan({ wickSocket: f.wickSocket });
-  assert.deepEqual(rest, []);
-  assert.equal(change.path, f.target(layoutPath));
-  assert.deepEqual(bytes(change.before), Buffer.from(json(live)));
-  spaceProps(live).wickSocket = f.wickSocket;
-  assert.deepEqual(JSON.parse(bytes(change.after).toString("utf8")), live);
-
   // Use different JSON formatting to distinguish correctness from byte equality for layouts.
   write(f.target(layoutPath), JSON.stringify(live));
-  assert.deepEqual(f.plan({ wickSocket: f.wickSocket, ...f.localAuthority }), []);
+  assert.deepEqual(f.plan({ waystationService: f.waystationService }), []);
 });
 
-test("rejects redirecting an explicitly configured Wick socket", (t) => {
+test("repoints a previously configured client to the approved release without retaining stale authority", (t) => {
   const f = fixture(t);
   const live = structuredClone(f.packaged);
-  Object.assign(spaceProps(live), f.localAuthority, { wickSocket: join(f.root, "other-authority/service.sock") });
+  spaceProps(live).waystationService = {
+    ...f.waystationService, args: [join(f.root, "previous/app/bin/waystation-herdr.mjs")], project: "old",
+  };
   f.installed(live);
-  assert.throws(() => f.plan({ wickSocket: f.wickSocket }), /wickSocket|Wick socket/i);
-});
-
-test("rejects opting into Wick with a conflicting CLI or store", (t) => {
-  const f = fixture(t);
-  const live = structuredClone(f.packaged);
-  Object.assign(spaceProps(live), f.localAuthority);
-  f.installed(live);
-  for (const field of ["creationCli", "creationStore"]) {
-    const requested = { wickSocket: f.wickSocket, ...f.localAuthority, [field]: join(f.root, "other", field) };
-    assert.throws(() => f.plan(requested), new RegExp(`${field}|local authority`, "i"));
-  }
-});
-
-test("rejects a Wick opt-in when explicit remote Observations would take precedence", (t) => {
-  const f = fixture(t);
-  const live = structuredClone(f.packaged);
-  Object.assign(spaceProps(live), f.localAuthority, {
-    observationService: {
-      command: "fixture-observation-cli", args: [], url: "https://observations.invalid", project: "fixture",
-    },
-  });
-  f.installed(live);
-  assert.throws(() => f.plan({ wickSocket: f.wickSocket }), /observationService|remote Observations/i);
+  const [change] = f.plan({ waystationService: f.waystationService });
+  spaceProps(live).waystationService = f.waystationService;
+  assert.deepEqual(JSON.parse(bytes(change.after).toString("utf8")), live);
 });
 
 test("rejects ambiguous or conflicting layout anchors instead of guessing", async (t) => {

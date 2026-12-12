@@ -9,7 +9,7 @@ See the [standalone installer runbook](waystation-installer.md).
 ## Run the CI gates locally
 
 Use Linux x64 with Node.js 26.14.0 and its npm, Git 2.31 or newer, tar,
-gzip, util-linux `flock`, and `/usr/bin/python3`. GitHub Actions builds and
+gzip, util-linux `flock`, OpenSSL, and `/usr/bin/python3`. GitHub Actions builds and
 smoke-tests the dependency payload on Ubuntu 24.04 Linux x64. Other operating
 systems and architectures have not been verified. The scripts run from the
 repository root without Actions.
@@ -30,12 +30,16 @@ The build uses the package's npm file selection and lockfile and bundles the
 Herdr payload. npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
 checksum, validates and stages the artifact through the installer, and
-checks the staged candidate in scratch space. It never activates the
-candidate. Keep the archive and checksum together.
+checks the staged candidate in scratch space. It plans HTTPS settings for
+OpenCode and the packaged Herdr adapter without contacting that origin, and
+probes the staged daemon over its private Unix socket. It does not activate the
+candidate or verify deployed HTTPS ingress. Keep the archive and checksum
+together.
 
-The focused test runner uses disposable stores and Unix sockets, doubles
-for host-management commands and GitHub publication, and the Herdr mod
-fixture with `--experimental-vm-modules`. Its explicit test list covers
+The focused test runner uses disposable stores, private Unix sockets and
+loopback HTTPS fixtures, doubles for host-management commands and GitHub
+publication, and the Herdr mod fixture with `--experimental-vm-modules`.
+Its explicit test list covers
 installation and activation logic, artifact build and validation, release
 publishing, service operations, and Herdr. It creates `/tmp/opencode` with
 private permissions if absent and leaves an existing safe directory
@@ -47,7 +51,7 @@ The focused runner is not the full suite. Real OpenCode host tests are
 separate because they need a compatible native `opencode` executable and
 some install packages from the public npm registry. Set `OPENCODE_HOST_BIN`
 if the executable is not on `PATH`. The full `node --test tests/*.test.mjs`
-run also includes the HTTPS loopback fixtures and real TUI tests. The
+run also includes real TUI tests. The
 latter require Linux `bwrap` with unprivileged user and network namespaces,
 `tmux`, Python 3, and the native OpenCode executable; see the
 [TUI fixture guide](../tests/tui/README.md). Create a private `/tmp/opencode`

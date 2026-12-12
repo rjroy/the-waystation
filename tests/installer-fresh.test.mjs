@@ -8,10 +8,12 @@ import {
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import jsonc from "jsonc-parser";
 
 const installer = new URL("../scripts/waystation-install.mjs", import.meta.url);
 const unitName = "waystation-service.service";
 const secret = "fixture-only-existing-opencode-auth";
+const desktopClient = { url: "https://waystation.fixture.invalid:8443", project: "fixture" };
 const originalJsonc = `{
   // Preserve unrelated entries and existing options.
   "plugins": [{"package":"fixture-tool","options":{"token":"${secret}"}},],
@@ -27,6 +29,7 @@ function writeArtifact(path, marker) {
   const bin = {
     waystation: "./bin/waystation.mjs", "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs", "waystation-migrate": "./bin/waystation-migrate.mjs",
+    "waystation-herdr": "./bin/waystation-herdr.mjs",
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   write(join(path, "app/package.json"), JSON.stringify({ name: "the-waystation", version: "3.1.0", type: "module", bin, exports }));
@@ -61,7 +64,7 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
 }
 
-function fixture(t, { existingConfig = false, herdr = false } = {}) {
+function fixture(t, { existingConfig = false, herdr = false, waystationService = desktopClient } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-fresh-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
@@ -90,7 +93,10 @@ function fixture(t, { existingConfig = false, herdr = false } = {}) {
   mkdirSync(dirname(service.socket), { recursive: true, mode: 0o700 });
   symlinkSync("/usr/bin/flock", join(binPath, "flock"));
   writeArtifact(artifact, marker);
-  write(config, JSON.stringify({ appDir: null, openCodeConfig, herdrHome, activation: { cli, ...(herdr ? { herdr } : {}) }, service }));
+  write(config, JSON.stringify({
+    appDir: null, openCodeConfig, herdrHome, activation: { cli, ...(herdr ? { herdr } : {}) }, service,
+    ...(waystationService === null ? {} : { waystationService }),
+  }));
   if (existingConfig) write(openCodeConfig, originalJsonc);
   const untouched = [
     [join(dirname(openCodeConfig), "providers.json"), "independent provider state"],
@@ -217,10 +223,24 @@ for (const existingConfig of [false, true]) {
     assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
     assert.match(readFileSync(f.service.unitSource, "utf8"), /^RuntimeDirectoryPreserve=yes$/m);
     const text = readFileSync(f.openCodeConfig, "utf8");
-    assert.ok(text.includes(JSON.stringify(f.app)) && text.includes(JSON.stringify(f.service.store)));
+    const registered = jsonc.parse(text).plugins.find(({ package: path }) => path === f.app);
+    assert.deepEqual(registered, {
+      package: f.app, options: { serviceUrl: desktopClient.url, project: desktopClient.project },
+    });
+    assert.ok(!text.includes(f.service.socket) && !text.includes(f.service.store));
     if (existingConfig) assert.equal(text.includes(secret) && text.includes("// Preserve unrelated entries"), true);
     else {
       assert.ok(lstatSync(layout).isFile(), "Herdr must publish after service readiness");
+      const [upper, wick] = JSON.parse(readFileSync(layout, "utf8")).children[0].children;
+      const [spaces, , observations] = upper.children;
+      assert.deepEqual(spaces.content.props, {
+        part: "spaces",
+        waystationService: {
+          command: f.service.node, args: [join(f.app, "bin/waystation-herdr.mjs")], ...desktopClient,
+        },
+      });
+      assert.deepEqual(observations.content.props, { part: "observation-sidebar" });
+      assert.deepEqual(wick.content.props, { part: "wick-sidebar" });
       const asset = join(f.herdrHome, "mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf");
       assert.equal(lstatSync(asset).nlink, 1, "a new published binary must have a single link");
       const icon = "mods/waystation-activity/icons/inbox.svg";
@@ -250,6 +270,52 @@ for (const existingConfig of [false, true]) {
     }
   });
 }
+
+test("fresh daemon and local admin activation does not alter desktop clients without an origin", (t) => {
+  const f = fixture(t, { existingConfig: true, waystationService: null });
+  const { digest } = plan(f);
+  const applied = command(f, "apply", digest);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.deepEqual(applied.body.calls.at(-1), ["start", expectedTarget(f), true]);
+  assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
+  assert.equal(readFileSync(f.openCodeConfig, "utf8"), originalJsonc);
+  assert.equal(lstatSync(f.herdrHome, { throwIfNoEntry: false }), undefined);
+  assert.equal(command(f, "rollback", digest).status, 0);
+  assertRemoved(f);
+  assert.equal(readFileSync(f.openCodeConfig, "utf8"), originalJsonc);
+});
+
+test("fresh desktop configuration requires an explicit HTTPS origin", async (t) => {
+  for (const [name, waystationService] of [
+    ["missing Herdr origin", null],
+    ["HTTP", { url: "http://waystation.fixture.invalid" }],
+    ["credentials", { url: "https://user@waystation.fixture.invalid" }],
+    ["path", { url: "https://waystation.fixture.invalid/api" }],
+    ["query", { url: "https://waystation.fixture.invalid/?key=value" }],
+    ["fragment", { url: "https://waystation.fixture.invalid/#api" }],
+  ]) {
+    await t.test(name, (subtest) => {
+      const f = fixture(subtest, { herdr: true, waystationService });
+      const before = snapshot(f.dir);
+      const { status, body } = run(f, [fileURLToPath(installer), "plan", "--config", f.config, "--artifact", f.artifact]);
+      assert.notEqual(status, 0, JSON.stringify(body));
+      assert.match(JSON.stringify(body.errors), /waystationService|HTTPS origin/i);
+      assert.deepEqual(snapshot(f.dir), before);
+    });
+  }
+});
+
+test("fresh Herdr activation refuses a release missing its packaged client", (t) => {
+  const f = fixture(t, { herdr: true });
+  const entrypoint = join(f.app, "bin/waystation-herdr.mjs");
+  unlinkSync(entrypoint);
+  const before = snapshot(f.dir);
+  const { status, body } = run(f, [fileURLToPath(installer), "plan", "--config", f.config, "--artifact", f.artifact]);
+  assert.notEqual(status, 0, JSON.stringify(body));
+  assert.ok(body.errors?.some((error) => error.path === entrypoint),
+    "the installer must diagnose the missing packaged Herdr client");
+  assert.deepEqual(snapshot(f.dir), before);
+});
 
 test("fresh manager drift blocks activation before lock or receipt writes", (t) => {
   const f = fixture(t);

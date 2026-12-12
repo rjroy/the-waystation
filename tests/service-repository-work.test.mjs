@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseDocument } from "yaml";
 import { startService } from "../src/service-socket.mjs";
 import { canonicalGitHubRepository, isCanonicalGitHubRepository, repositoryForLocation } from "../src/github-repository.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -39,15 +40,20 @@ async function fixture(t) {
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = join(dir, "absent-gitconfig");
   let server;
+  let closeHttps;
   t.after(async () => {
     try {
-      if (server) {
-        server.stopWorkers();
-        server.closeIdleConnections();
-        await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-      }
+      await closeHttps?.();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        if (server) {
+          server.stopWorkers();
+          server.closeIdleConnections();
+          await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
   const run = (executable, args) => command(dir, env, executable, args);
@@ -62,7 +68,11 @@ async function fixture(t) {
     return repo;
   };
   const start = async () => { server = await startService({ store, socket }); };
-  return { dir, env, store, socket, register, run, start };
+  const startHttps = async () => {
+    await start();
+    return startHttpsFixture({ after: (close) => { closeHttps = close; } }, dir, { socket });
+  };
+  return { dir, env, store, socket, register, run, start, startHttps };
 }
 
 function post(socketPath, body, path = "/v1/work") {
@@ -349,7 +359,7 @@ test("the same service-mode server plugin resolves each calling session without 
   f.run("git", ["-C", unlinked, "remote", "add", "origin", "git@github.com:Acme/Unregistered.git"]);
   writeFileSync(join(f.store, "issues", "alpha-one.md"),
     "---\nid: alpha-one\nproject: alpha\nstatus: open\nname: ALPHA FIXTURE ONLY\n---\n");
-  await f.start();
+  const https = await f.startHttps();
   const script = `
     import plugin from ${JSON.stringify(pathToFileURL(join(root, "src", "server.mjs")).href)};
     import { workRpc } from ${JSON.stringify(pathToFileURL(join(root, "src", "work-rpc.mjs")).href)};
@@ -366,7 +376,10 @@ test("the same service-mode server plugin resolves each calling session without 
           registered++;
         } },
         tool: { async transform(fn) { fn({ add(tool) { tools.set(tool.name, tool); } }); } },
-        session: { async get({ sessionID }) { return { id: sessionID, location: { directory: directories[sessionID] } }; } },
+        session: {
+          async hook() {},
+          async get({ sessionID }) { return { id: sessionID, location: { directory: directories[sessionID] } }; },
+        },
       };
       await plugin.setup(ctx);
       if (registered !== 1) throw new Error("work RPC not registered exactly once");
@@ -383,10 +396,11 @@ test("the same service-mode server plugin resolves each calling session without 
       console.log(JSON.stringify({ first, second, mismatch }));
     } catch (error) { console.log(JSON.stringify({ error: error.message })); }
   `;
-  const env = { ...process.env, WAYSTATION_MODE: "service", WAYSTATION_SOCKET: f.socket,
-    FIXTURE_ALPHA: alpha, FIXTURE_UNLINKED: unlinked };
-  for (const key of ["WAYSTATION_PROJECT", "WAYSTATION_URL", "WAYSTATION_SELECTION", "WAYSTATION_STORE",
-    "GIT_DIR", "GIT_WORK_TREE"]) delete env[key];
+  const env = { ...f.env, FIXTURE_ALPHA: alpha, FIXTURE_UNLINKED: unlinked, NODE_EXTRA_CA_CERTS: https.caFile };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("WAYSTATION_")) delete env[key];
+  }
+  Object.assign(env, { WAYSTATION_MODE: "service", WAYSTATION_URL: https.url });
   const result = await new Promise((done, fail) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd: root, env });
     let stdout = "";
@@ -417,20 +431,23 @@ test("options-only service exposes session-checked work RPC and re-resolves a ch
     writeFileSync(join(f.store, "issues", `${project}-one.md`),
       `---\nid: ${project}-one\nproject: ${project}\nstatus: open\nname: ${title}\n---\n\n${title} DETAIL\n`);
   }
-  await f.start();
+  const https = await f.startHttps();
   const script = `
     import { spawnSync } from "node:child_process";
     import plugin from ${JSON.stringify(pathToFileURL(join(root, "src", "server.mjs")).href)};
     const directory = process.env.FIXTURE_ALPHA;
     let handlers;
     const ctx = {
-      options: { serviceSocket: process.env.FIXTURE_SOCKET },
+      options: { serviceUrl: process.env.FIXTURE_URL },
       location: { directory },
       tool: { async transform(fn) { fn({ add() {} }); } },
       rpc: { async register(_contract, implementation) { handlers = implementation; } },
-      session: { async get({ sessionID }) {
-        return { id: sessionID === "bad" ? "different" : sessionID, location: { directory } };
-      } },
+      session: {
+        async hook() {},
+        async get({ sessionID }) {
+          return { id: sessionID === "bad" ? "different" : sessionID, location: { directory } };
+        },
+      },
     };
     const context = { signal: AbortSignal.timeout(5000), error(type) { throw new Error(type); } };
     const safely = async (fn) => { try { return await fn(); } catch (error) { return { error: error.message }; } };
@@ -453,9 +470,9 @@ test("options-only service exposes session-checked work RPC and re-resolves a ch
       console.log(JSON.stringify({ first, firstDetail, second, staleDetail, secondDetail, missing, invalidSession }));
     } catch (error) { console.log(JSON.stringify({ error: error.message })); }
   `;
-  const env = { ...process.env, FIXTURE_ALPHA: alpha, FIXTURE_SOCKET: f.socket };
+  const env = { ...f.env, FIXTURE_ALPHA: alpha, FIXTURE_URL: https.url, NODE_EXTRA_CA_CERTS: https.caFile };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_")) delete env[key];
+    if (key.startsWith("WAYSTATION_")) delete env[key];
   }
   const result = await new Promise((done, fail) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd: root, env });

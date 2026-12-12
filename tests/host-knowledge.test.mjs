@@ -7,7 +7,9 @@ import { createServer as netServer } from "node:net";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
+import { resolveHostBin } from "./host-bin.mjs";
+import { hostClientEnv, startHostAuthority } from "./host/authority.mjs";
+import { installPackedHostPlugin } from "./host/offline-package.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const host = resolveHostBin();
@@ -127,20 +129,24 @@ test("host dispatcher binds independent review workers and revokes replaced auth
     HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost,127.0.0.1",
   };
-  const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
-  const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
-  const manifest = packageFixture(join(dir, "stage"));
-  const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], join(dir, "stage"), npmEnv));
-  assert.equal(packed.length, 1);
+  const stage = join(dir, "stage");
+  const manifest = packageFixture(stage);
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
+  installPackedHostPlugin({ directory: dir, project, stage, name: manifest.name, env });
   command("git", ["init", "-q", project], project, env);
+  command("git", ["remote", "add", "origin", "https://github.com/fixture/alpha.git"], project, env);
   const admin = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
+  const authority = await startHostAuthority(t, {
+    store: env.WAYSTATION_STORE, applicationWrite: true, protectedKnowledge: true,
+  });
   mkdirSync(join(project, "observer"));
   copyFileSync(join(root, "tests", "host", "knowledge-observer.js"), join(project, "observer", "index.js"));
-  writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugins: [`./node_modules/${manifest.name}`, "./observer"] }));
+  writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugins: [{
+    package: `./node_modules/${manifest.name}`,
+    options: { knowledgeHostFile: authority.knowledgeHostFile },
+  }, "./observer"] }));
 
   let action;
   let sequence = 0;
@@ -177,9 +183,10 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   await new Promise((ok, fail) => { model.once("error", fail); model.listen(0, "127.0.0.1", ok); });
   t.after(() => new Promise((ok) => model.close(ok)));
   env.HOST_TEST_MODEL_URL = `http://127.0.0.1:${model.address().port}/v1`;
+  const clientEnv = hostClientEnv(env, authority);
   const hostPort = await port();
   const base = `http://127.0.0.1:${hostPort}`;
-  let server = await startHost(project, env, hostPort);
+  let server = await startHost(project, clientEnv, hostPort);
   t.after(async () => stopHost(server));
   const api = async (path, options = {}) => {
     const response = await fetch(`${base}${path}`, {
@@ -199,7 +206,7 @@ test("host dispatcher binds independent review workers and revokes replaced auth
 
   async function act(session, code) {
     action = { session, id: `call_knowledge_${++sequence}`, code, sent: false };
-    await runSession(session, project, env, base);
+    await runSession(session, project, clientEnv, base);
     assert.ok(action.sent, `host did not execute action in native session ${session}`);
     const result = received.flatMap((request) => request.messages ?? []).find((message) => message.role === "tool" && message.tool_call_id === action.id);
     assert.ok(result, `missing real host tool result ${action.id}`);
@@ -221,6 +228,14 @@ test("host dispatcher binds independent review workers and revokes replaced auth
     const context = (await api(`/api/session/${session}/context`)).data;
     assert.ok(Array.isArray(context) && context.length, "worker must have a host-admitted prompt");
   }
+  function nativeID(grant, role) {
+    assert.ok(grant?.session && grant.generation > 0 && grant.revision, `${role} must have a durable grant`);
+    const prefix = `host:${authority.hostId}:`;
+    assert.ok(grant.session.startsWith(prefix), `${role} grant must be qualified by the authenticated host`);
+    const id = grant.session.slice(prefix.length);
+    assert.match(id, /^ses_[A-Za-z0-9_-]+$/);
+    return id;
+  }
   const proposalFile = () => {
     const files = readdirSync(join(env.WAYSTATION_STORE, "proposals"));
     assert.equal(files.length, 1, "import must create exactly one durable proposal");
@@ -237,11 +252,11 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   assert.equal(first.metadata.status, "pending");
   assert.equal(existsSync(target), false, "import must not publish accepted knowledge");
   const original = first.metadata.assignments.curator;
-  assert.ok(original?.session && original.generation > 0 && original.revision, "trusted dispatcher must bind a curator");
-  assert.notEqual(original.session, ordinary.id);
-  assert.notEqual(original.session, stranger.id);
-  assert.equal((await api(`/api/session/${original.session}`)).data.id, original.session, "curator must be a native host session");
-  await dispatched(original.session);
+  const originalID = nativeID(original, "curator");
+  assert.notEqual(originalID, ordinary.id);
+  assert.notEqual(originalID, stranger.id);
+  assert.equal((await api(`/api/session/${originalID}`)).data.id, originalID, "curator must be a native host session");
+  await dispatched(originalID);
 
   const changes = [{ operation: "add", scope: "alpha", path: "reviewed.md", content: candidate }];
   const edit = { proposal: first.metadata.id, generation: original.generation, revision: original.revision, changes };
@@ -249,14 +264,14 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   assert.match(denied, /denied|assignment|authoriz|forbidden|permission|missing from (?:the )?workers roster/i);
   assert.deepEqual(proposalFile(), first, "wrong-role edit must not change the proposal or its candidates");
   assert.equal(existsSync(target), false, "wrong-role edit must not publish knowledge");
-  const selfAccept = await act(original.session, tool("waystation_knowledge_accept", {
+  const selfAccept = await act(originalID, tool("waystation_knowledge_accept", {
     proposal: first.metadata.id, generation: original.generation, revision: original.revision,
   }));
   assert.match(selfAccept, /denied|assignment|independent|reviewer|forbidden|permission/i);
-  const direct = await act(original.session, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
+  const direct = await act(originalID, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
   assert.match(direct, /denied|worker|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const staged = await act(original.session, tool("waystation_knowledge_proposal_edit", edit));
+  const staged = await act(originalID, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(staged, /pending|candidate|revision/i);
   const pending = proposalFile().metadata;
   assert.equal(pending.status, "pending");
@@ -266,11 +281,13 @@ test("host dispatcher binds independent review workers and revokes replaced auth
 
   await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
   const firstReviewer = proposalFile().metadata.assignments.reviewer;
-  assert.ok(firstReviewer?.session && firstReviewer.session !== original.session && firstReviewer.session !== ordinary.id);
+  const firstReviewerID = nativeID(firstReviewer, "reviewer");
+  assert.notEqual(firstReviewerID, originalID);
+  assert.notEqual(firstReviewerID, ordinary.id);
   assert.ok(firstReviewer.generation > original.generation && firstReviewer.revision);
-  assert.equal((await api(`/api/session/${firstReviewer.session}`)).data.id, firstReviewer.session);
-  await dispatched(firstReviewer.session);
-  const rejected = await act(firstReviewer.session, tool("waystation_knowledge_reject", {
+  assert.equal((await api(`/api/session/${firstReviewerID}`)).data.id, firstReviewerID);
+  await dispatched(firstReviewerID);
+  const rejected = await act(firstReviewerID, tool("waystation_knowledge_reject", {
     proposal: pending.id, generation: firstReviewer.generation, revision: firstReviewer.revision,
     reason: "Fixture review requires a revised candidate.",
   }));
@@ -280,18 +297,19 @@ test("host dispatcher binds independent review workers and revokes replaced auth
 
   await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "curator" }));
   const replaced = proposalFile().metadata.assignments.curator;
-  assert.ok(replaced?.session && replaced.session !== original.session && replaced.generation > original.generation, "redispatch must create a replacement curator");
-  assert.equal((await api(`/api/session/${replaced.session}`)).data.id, replaced.session);
-  await dispatched(replaced.session);
+  const replacedID = nativeID(replaced, "replacement curator");
+  assert.ok(replacedID !== originalID && replaced.generation > original.generation, "redispatch must create a replacement curator");
+  assert.equal((await api(`/api/session/${replacedID}`)).data.id, replacedID);
+  await dispatched(replacedID);
   await stopHost(server);
-  server = await startHost(project, env, hostPort);
-  const obsolete = await act(original.session, tool("waystation_knowledge_proposal_edit", edit));
+  server = await startHost(project, clientEnv, hostPort);
+  const obsolete = await act(originalID, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(obsolete, /denied|assignment|stale|revok|authoriz|forbidden|permission/i, "old curator must remain revoked after restart");
-  const obsoleteDirect = await act(original.session, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
+  const obsoleteDirect = await act(originalID, tool("waystation_knowledge_add", { scope: "alpha", path: "reviewed.md", content: candidate }));
   assert.match(obsoleteDirect, /denied|worker|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
 
-  const revised = await act(replaced.session, tool("waystation_knowledge_proposal_edit", {
+  const revised = await act(replacedID, tool("waystation_knowledge_proposal_edit", {
     proposal: pending.id, generation: replaced.generation, revision: replaced.revision, changes,
   }));
   assert.match(revised, /pending|candidate|revision/i);
@@ -299,20 +317,20 @@ test("host dispatcher binds independent review workers and revokes replaced auth
   assert.equal(existsSync(target), false);
   await act(ordinary.id, tool("waystation_knowledge_redispatch", { proposal: pending.id, role: "reviewer" }));
   const reviewer = proposalFile().metadata.assignments.reviewer;
-  assert.ok(reviewer?.session && reviewer.session !== original.session && reviewer.session !== replaced.session &&
-    reviewer.session !== ordinary.id && reviewer.session !== firstReviewer.session);
+  const reviewerID = nativeID(reviewer, "replacement reviewer");
+  assert.ok(![originalID, replacedID, ordinary.id, firstReviewerID].includes(reviewerID));
   assert.ok(reviewer.generation > replaced.generation && reviewer.revision);
-  assert.equal((await api(`/api/session/${reviewer.session}`)).data.id, reviewer.session);
-  await dispatched(reviewer.session);
-  const oldReview = await act(firstReviewer.session, tool("waystation_knowledge_accept", {
+  assert.equal((await api(`/api/session/${reviewerID}`)).data.id, reviewerID);
+  await dispatched(reviewerID);
+  const oldReview = await act(firstReviewerID, tool("waystation_knowledge_accept", {
     proposal: pending.id, generation: firstReviewer.generation, revision: firstReviewer.revision,
   }));
   assert.match(oldReview, /denied|assignment|stale|revok|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const wrongRole = await act(reviewer.session, tool("waystation_knowledge_proposal_edit", edit));
+  const wrongRole = await act(reviewerID, tool("waystation_knowledge_proposal_edit", edit));
   assert.match(wrongRole, /denied|assignment|curator|authoriz|forbidden|permission/i);
   assert.equal(existsSync(target), false);
-  const accepted = await act(reviewer.session, tool("waystation_knowledge_accept", {
+  const accepted = await act(reviewerID, tool("waystation_knowledge_accept", {
     proposal: pending.id, generation: reviewer.generation, revision: reviewer.revision,
   }));
   assert.match(accepted, /accepted/i);

@@ -1,8 +1,8 @@
 # Real terminal and RPC fixture
 
 Run from the repository root with installed package dependencies, the
-installed native OpenCode binary, and Linux `bwrap`, `tmux`, Python 3, and
-Git. `bwrap` needs unprivileged user and network namespaces. The harness
+installed native OpenCode binary, and Linux `bwrap`, `tmux`, Python 3, Git,
+and OpenSSL. `bwrap` needs unprivileged user and network namespaces. The harness
 resolves the installed `opencode` from PATH, following symlinks and bin
 shims to the real executable; set `OPENCODE_HOST_BIN` to override with an
 absolute path.
@@ -22,7 +22,11 @@ the package into a disposable `node_modules`, and loads it through `plugins` in
 the fixture's `opencode.json`. No registry access is needed. The server listens
 on an ephemeral loopback port inside a network namespace. Both the server and
 the PTY see only fixture config, session storage, a disposable Git repository,
-and read-only runtime dependencies. The tests do not submit model prompts.
+and read-only runtime dependencies. Product tests start a disposable Waystation
+authority with a loopback HTTPS ingress in the same namespace. OpenCode gets
+only the HTTPS origin and fixture CA, not `WAYSTATION_STORE` or the authority's
+Unix socket. Fixture admin commands still use the store for seeding and
+comparison. The tests do not submit model prompts.
 
 The compatibility package exports `.` and `./tui` with `Plugin.define` for
 each host. It registers a JSON Schema `Rpc.define` contract with `methods`
@@ -52,3 +56,11 @@ switches to Beta before releasing the lock, then checks that only Beta
 issues appear in the final panel and the intervening PTY output. It keeps
 the session IDs, directories, pane identity and lock waiter in
 `switch-evidence.json` when the fixture is kept.
+
+To check the actual TUI selection reporter against the HTTPS authority and
+reject legacy socket and untrusted TLS settings:
+
+```sh
+OPENCODE_HOST_BIN=/absolute/path/to/opencode \
+  node --test tests/tui-selection.test.mjs
+```

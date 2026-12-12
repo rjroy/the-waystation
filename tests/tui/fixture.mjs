@@ -80,6 +80,7 @@ function gitFixtures(fixture, env) {
   const git = (...args) => command("git", args, fixture, env);
   for (const project of ["alpha", "beta", "empty"]) {
     git("init", "-q", join(fixture, project));
+    git("-C", join(fixture, project), "remote", "add", "origin", `git@github.com:fixture/${project}.git`);
     git("-C", join(fixture, project), "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
       "commit", "-q", "--allow-empty", "-m", "Fixture start");
   }
@@ -123,7 +124,9 @@ export function runFixture(t, mode, { target = "installed", source = "pack", tag
     OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_PASSWORD: "disposable-tui-fixture",
     WAYSTATION_STORE: join(fixture, "store"),
+    OPENSSL_CONF: join(fixture, "openssl.cnf"),
   };
+  writeFileSync(env.OPENSSL_CONF, "[req]\ndistinguished_name = dn\n[dn]\n");
   gitFixtures(fixture, env);
   const installed = mode === "probe" || source === "pack"
     ? packPlugin(fixture, env, mode === "probe")
@@ -150,6 +153,7 @@ export function runFixture(t, mode, { target = "installed", source = "pack", tag
     ...(checkout ? ["--ro-bind", root, repo] : []),
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--ro-bind", helpers, "/tui",
+    "--ro-bind", join(root, "tests", "https-fixture.mjs"), "/https-fixture.mjs",
     "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode, installed,
   ], 100_000);
   if (output.trim()) t.diagnostic(output.trim());

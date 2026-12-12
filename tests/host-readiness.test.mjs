@@ -9,6 +9,9 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { hostClientEnv } from "./host/authority.mjs";
+import { installPackedHostPlugin } from "./host/offline-package.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const host = resolveHostBin();
@@ -93,8 +96,6 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
     HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost,127.0.0.1",
   };
-  // npm needs the public registry; OpenCode below receives the blocked proxy.
-  const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
   const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
   const manifestPath = join(root, "package.json");
   const present = existsSync(manifestPath);
@@ -111,24 +112,34 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   }
   assert.ok(manifest.name, "production manifest needs a package name");
   if (!present) writeFileSync(join(stage, "package.json"), JSON.stringify(manifest));
-  const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], stage, npmEnv));
-  assert.equal(packed.length, 1);
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
+  installPackedHostPlugin({ directory: dir, project, stage, name: manifest.name, env });
   if (present) {
     command("git", ["init", "-q", project], project, env);
-    env.WAYSTATION_STORE = join(dir, "store");
-    const cli = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
-    command(process.execPath, [cli, "init"], project, env);
-    command(process.execPath, [cli, "register", "alpha", project], project, env);
-    mkdirSync(join(env.WAYSTATION_STORE, "issues"), { recursive: true });
-    writeFileSync(join(env.WAYSTATION_STORE, "issues", "alpha-a1.md"), "---\nid: alpha-a1\nproject: alpha\nstatus: in-progress\nname: Host fixture task\n---\n");
+    command("git", ["remote", "add", "origin", "https://github.com/fixture/alpha.git"], project, env);
   }
   mkdirSync(join(project, "observer"));
   copyFileSync(join(root, "tests", "host", "observer.js"), join(project, "observer", "index.js"));
   writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugins: [`./node_modules/${manifest.name}`, "./observer"] }));
 
   const requests = [];
+  const serviceRequests = [];
+  const authority = await startHttpsFixture(t, dir, { handler(req, res) {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      serviceRequests.push({ method: req.method, path: req.url, body });
+      if (req.method !== "POST" || req.url !== "/v1/work" || body.repository !== "github.com/fixture/alpha") {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ project: "alpha", ready: [], inProgress: [
+        { id: "alpha-a1", name: "Host fixture task", priority: null, blocked: false },
+      ] }));
+    });
+  } });
   let toolCallSent = false;
   const server = createServer((req, res) => {
     const chunks = [];
@@ -158,7 +169,7 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
   });
   t.after(() => new Promise((resolveClose) => server.close(resolveClose)));
   env.HOST_TEST_MODEL_URL = `http://127.0.0.1:${server.address().port}/v1`;
-  await runHost(project, env);
+  await runHost(project, hostClientEnv(env, authority));
   assert.ok(requests.some((request) => request.path === "/v1/chat/completions"), "real host did not reach the test model");
   assert.ok(existsSync(env.HOST_TEST_TOOLS), "observer did not load in host");
   assert.ok(existsSync(env.HOST_TEST_CONTEXT), "host did not execute session context hook");
@@ -198,5 +209,8 @@ test("packed plugin contributes tools and a primer to a real OpenCode 2.4 sessio
     assert.match(result, /waystation_work/i, "help result missing");
     assert.match(result, /Project: alpha/);
     assert.match(result, /alpha-a1.*Host fixture task/);
+    assert.ok(serviceRequests.some(({ method, path, body }) =>
+      method === "POST" && path === "/v1/work" && body.repository === "github.com/fixture/alpha" && !Object.hasOwn(body, "project")),
+    "the native host must read work from the HTTPS authority in its checkout's scope");
   });
 });

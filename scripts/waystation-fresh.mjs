@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import jsonc from "jsonc-parser";
-import { cleanAbsolute, fileState, inspectPath, PlanError } from "./waystation-install.mjs";
+import { appendJsonc, cleanAbsolute, desktopPluginOptions, fileState, inspectPath, PlanError } from "./waystation-install.mjs";
 
 const drift = "target_drift";
 const unitName = "waystation-service.service";
@@ -20,7 +20,7 @@ function within(path, parent) {
 }
 
 function freshPaths({ host, config, directory }) {
-  const { appDir, openCodeConfig, herdrHome, activation, service } = host;
+  const { appDir, openCodeConfig, herdrHome, activation, service, waystationService } = host;
   if (appDir !== null || !activation || service?.ingress !== "local" ||
       Object.hasOwn(service, "environmentFile")) {
     fail("activation_unsupported", config, "Fresh activation requires an explicit absent application and local linked service.");
@@ -56,6 +56,7 @@ function freshPaths({ host, config, directory }) {
   }
   return {
     app, openCodeConfig, cli, cliTarget, unit, unitSource, wants, runtimeDir, runtimeName, store, socketParent,
+    waystationService,
     readiness: { unit, unitSource, node, entrypoint, socket },
   };
 }
@@ -194,23 +195,8 @@ function inspectPluginOverlays(root, config, app, inspectLocal) {
   }
 }
 
-function appendJsonc(text, container, value) {
-  const close = container.offset + container.length - 1;
-  const last = container.children.at(-1);
-  const lastEnd = last ? last.offset + last.length : close;
-  const scanner = jsonc.createScanner(text, true);
-  scanner.setPosition(lastEnd);
-  const comma = last && scanner.scan() !== jsonc.SyntaxKind.CommaToken ? "," : "";
-  const lineStart = text.lastIndexOf("\n", close - 1) + 1;
-  const indent = text.slice(lineStart, close);
-  // Add only new bytes, even when a trailing comment or a trailing comma precedes the closing token.
-  const addition = lineStart > container.offset && /^[ \t]*$/.test(indent)
-    ? `  ${value}${text[lineStart - 2] === "\r" ? "\r\n" : "\n"}${indent}` : value;
-  return text.slice(0, lastEnd) + comma + text.slice(lastEnd, close) + addition + text.slice(close);
-}
-
-function openCodeImage(config, before, app, store, owner, inspectLocal) {
-  const plugin = { package: app, options: { store } };
+function openCodeImage(config, before, app, store, owner, service, inspectLocal) {
+  const plugin = { package: app, options: desktopPluginOptions(service) };
   if (before === null) {
     return { text: JSON.stringify({ plugins: [plugin] }, null, 2) + "\n", mode: 0o600, ...owner };
   }
@@ -232,8 +218,8 @@ function openCodeImage(config, before, app, store, owner, inspectLocal) {
   inspectPluginOverlays(root, config, app, checkLocal);
   const value = JSON.stringify(plugin);
   return {
-    text: bom + (pluginProperty ? appendJsonc(source, pluginProperty.children[1], value)
-      : appendJsonc(source, root, `"plugins": [${value}]`)),
+    text: bom + (pluginProperty ? appendJsonc(jsonc, source, pluginProperty.children[1], value)
+      : appendJsonc(jsonc, source, root, `"plugins": [${value}]`)),
     mode, uid, gid,
   };
 }
@@ -259,11 +245,12 @@ function unitImage({ store, runtimeName, readiness: { socket, node, entrypoint }
 }
 
 function coreChanges(paths, before, inspectLocal) {
-  const { openCodeConfig, app, cli, cliTarget, unitSource, unit, wants, store } = paths;
+  const { openCodeConfig, app, cli, cliTarget, unitSource, unit, wants, store, waystationService } = paths;
   const owner = { uid: process.geteuid(), gid: process.getegid() };
   const link = (path, target) => ({ kind: "link", path, before: null, after: { target, ...owner } });
   return [
-    { kind: "file", path: openCodeConfig, before, after: openCodeImage(openCodeConfig, before, app, store, owner, inspectLocal) },
+    ...(waystationService ? [{ kind: "file", path: openCodeConfig, before,
+      after: openCodeImage(openCodeConfig, before, app, store, owner, waystationService, inspectLocal) }] : []),
     link(cli, cliTarget),
     { kind: "file", path: unitSource, before: null, after: { text: unitImage(paths), mode: 0o644, ...owner } },
     link(unit, unitSource),
@@ -273,8 +260,10 @@ function coreChanges(paths, before, inspectLocal) {
 
 export function planFreshCore(input) {
   const paths = freshPaths(input);
-  const { openCodeConfig, cli, unitSource, unit, wants, runtimeDir, store, socketParent, cliTarget, readiness } = paths;
-  for (const parent of new Set([openCodeConfig, cli, unitSource, unit, wants].map(dirname))) ownerDirectory(parent);
+  const { openCodeConfig, cli, unitSource, unit, wants, runtimeDir, store, socketParent,
+    cliTarget, readiness, waystationService } = paths;
+  const targets = [cli, unitSource, unit, wants, ...(waystationService ? [openCodeConfig] : [])];
+  for (const parent of new Set(targets.map(dirname))) ownerDirectory(parent);
   for (const path of [cli, unitSource, unit, wants]) absent(path);
   ownerDirectory(store, { privateOnly: true });
   ownerDirectory(runtimeDir);
@@ -285,7 +274,7 @@ export function planFreshCore(input) {
   absent(readiness.socket);
   executable(readiness.node, drift);
   executable(cliTarget, "artifact_incompatible");
-  const configEntry = inspectPath(openCodeConfig, "file", { code: drift, optional: true });
+  const configEntry = waystationService && inspectPath(openCodeConfig, "file", { code: drift, optional: true });
   if (configEntry && configEntry.nlink !== 1) fail(drift, openCodeConfig, "Expected a single-link OpenCode file.");
   const before = configEntry ? fileState(openCodeConfig, drift) : null;
   return { changes: coreChanges(paths, before, localWaystationManifest), readiness };
@@ -293,9 +282,9 @@ export function planFreshCore(input) {
 
 // Rebuild from the approved preimage, not from any current targets or artifact files.
 export function freshCoreChangesMatch({ host, config, directory, changes }) {
-  if (!Array.isArray(changes) || changes.length !== 5) return false;
+  if (!Array.isArray(changes) || changes.length !== (host.waystationService ? 5 : 4)) return false;
   try {
-    const before = changes[0]?.before;
+    const before = host.waystationService ? changes[0]?.before : null;
     if (before !== null &&
         (!before || !isDeepStrictEqual(Object.keys(before).sort(), ["gid", "mode", "text", "uid"]))) return false;
     return isDeepStrictEqual(changes, coreChanges(freshPaths({ host, config, directory }), before));

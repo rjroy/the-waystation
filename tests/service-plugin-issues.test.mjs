@@ -1,39 +1,43 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import plugin from "../src/server.mjs";
 import { workRpc } from "../src/work-rpc.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const issueNames = [
   "claim", "create", "find", "get", "patch", "release", "takeover",
   "transfer_confirm", "transfer_preview",
 ].map((name) => `waystation_issue_${name}`);
+const publicInputs = {
+  claim: [["id"], ["id"]],
+  create: [["type", "name"], ["type", "name", "project", "parent", "blocked_by", "priority", "status", "description", "notes"]],
+  find: [[], ["query", "project"]],
+  get: [["id"], ["id"]],
+  patch: [["id", "revision", "changes"], ["id", "revision", "changes"]],
+  release: [["id", "epoch", "generation"], ["id", "epoch", "generation"]],
+  takeover: [["id", "previousSession", "epoch", "generation"], ["id", "previousSession", "epoch", "generation"]],
+  transfer_confirm: [["id", "destination", "token"], ["id", "destination", "token"]],
+  transfer_preview: [["id", "destination"], ["id", "destination"]],
+};
 
 test("service issue tools use host session and service authority", { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-plugin-issues-");
   const repo = join(dir, "repo");
   const store = join(dir, "decoy");
-  const socket = join(dir, "s");
   const saved = { ...process.env };
-  let server;
-  const connections = new Set();
-  t.after(async () => {
-    try {
-      for (const connection of connections) connection.destroy();
-      if (server?.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
-      Object.assign(process.env, saved);
-      rmSync(dir, { recursive: true, force: true });
-    }
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
   });
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_")) delete process.env[key];
+    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED") delete process.env[key];
   }
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
@@ -64,15 +68,18 @@ test("service issue tools use host session and service authority", { timeout: 30
   const legacyIssue = { ...claimedIssue, claim: { ...claimedIssue.claim, session: "runner:123" } };
   const legacyPatched = { ...legacyIssue, name: "Legacy edited", revision: "a".repeat(64) };
   const issuePath = join(store, "issues", `${issue.id}.md`);
-  const before = readFileSync(issuePath);
+  const beforeIssueBytes = readFileSync(issuePath);
   const requests = [];
+  const row = { id: issue.id, name: "HTTPS-only row", priority: null, blocked: false };
+  const work = { project: "alpha", ready: [row], inProgress: [] };
+  const workIssue = { ...row, status: "open", description: "HTTPS-only detail", notes: "" };
   let legacyResponse = false;
   let holdWork;
   const clippedFind = { project: "alpha", truncated: false, issues: [{
     id: issue.id, name: " ".repeat(512), type: " ".repeat(128),
     status: "open", priority: null, parent: null,
   }] };
-  server = createServer((req, res) => {
+  const endpoint = await startHttpsFixture(t, dir, { handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -83,19 +90,16 @@ test("service issue tools use host session and service authority", { timeout: 30
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      if (req.url === "/v1/work") res.end(JSON.stringify({ project: "alpha", ready: [], inProgress: [] }));
+      if (req.url === "/v1/work") res.end(JSON.stringify(work));
+      else if (req.url === "/v1/work/issue") res.end(JSON.stringify(workIssue));
       else if (req.url === "/v1/issue/find") res.end(JSON.stringify(clippedFind));
       else if (legacyResponse && req.url === "/v1/issue/get") res.end(JSON.stringify(legacyIssue));
       else if (legacyResponse && req.url === "/v1/issue/patch") res.end(JSON.stringify(legacyPatched));
       else res.end(JSON.stringify(req.url === "/v1/issue/claim" ? claimedIssue :
         req.url === "/v1/issue/patch" ? { ...serviceIssue, name: "Edited" } : serviceIssue));
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  await new Promise((done, fail) => { server.once("error", fail); server.listen(socket, done); });
+  } });
+  trustFixtureAuthorities(t, endpoint.ca);
 
   async function mount(options = {}) {
     const tools = new Map();
@@ -107,6 +111,8 @@ test("service issue tools use host session and service authority", { timeout: 30
       session: {
         async get({ sessionID }) {
           if (sessionID === "unknown") return null;
+          if (sessionID === "forged") return { id: "different-session", location: { directory: repo } };
+          if (sessionID === "other-checkout") return { id: sessionID, location: { directory: dir } };
           return { id: sessionID, location: { directory: repo } };
         },
         async hook() {},
@@ -116,11 +122,9 @@ test("service issue tools use host session and service authority", { timeout: 30
     return { tools, registrations };
   }
 
-  // Capture the existing public schemas from the local adapter, not knowledge tools.
-  const local = await mount({ store });
   process.env.WAYSTATION_STORE = store;
   process.env.WAYSTATION_MODE = "service";
-  process.env.WAYSTATION_SOCKET = socket;
+  process.env.WAYSTATION_URL = endpoint.url;
   process.env.WAYSTATION_PROJECT = "alpha";
   const service = await mount();
   const context = { sessionID: "host-session" };
@@ -128,12 +132,56 @@ test("service issue tools use host session and service authority", { timeout: 30
 
   await t.test("registers existing issue schemas and preserves the work RPC", () => {
     assert.deepEqual([...service.tools.keys()].filter((name) => name.startsWith("waystation_issue_")).sort(), issueNames);
-    for (const name of issueNames) assert.deepEqual(service.tools.get(name).input, local.tools.get(name).input, name);
+    for (const [operation, [required, properties]] of Object.entries(publicInputs)) {
+      const schema = service.tools.get(`waystation_issue_${operation}`).input;
+      assert.equal(schema.type, "object", operation);
+      assert.equal(schema.additionalProperties, false, operation);
+      assert.deepEqual([...schema.required].sort(), required.sort(), operation);
+      assert.deepEqual(Object.keys(schema.properties).sort(), properties.sort(), operation);
+    }
+    const changes = service.tools.get("waystation_issue_patch").input.properties.changes;
+    assert.equal(changes.additionalProperties, false);
+    assert.deepEqual(Object.keys(changes.properties).sort(),
+      ["blocked_by", "description", "name", "notes", "parent", "priority", "status", "type"]);
+    assert.deepEqual(service.tools.get("waystation_issue_release").input.properties.generation, { type: "integer", minimum: 1 });
     assert.deepEqual([...service.tools.keys()].filter((name) =>
       name.startsWith("waystation_knowledge_") && name !== "waystation_knowledge_get"), []);
     assert.equal(service.registrations.length, 1);
     assert.equal(service.registrations[0].contract, workRpc);
     assert.deepEqual(Object.keys(service.registrations[0].handlers).sort(), ["issue", "work"]);
+  });
+
+  await t.test("the TUI RPC reads work and issue detail over HTTPS using the host checkout", async () => {
+    delete process.env.WAYSTATION_PROJECT;
+    try {
+      const { registrations } = await mount();
+      const handlers = registrations[0].handlers;
+      const rpcContext = {
+        signal: new AbortController().signal,
+        error: (type, message) => ({ type, message }),
+      };
+      const before = requests.length;
+      for (const sessionID of ["unknown", "forged", "other-checkout"]) {
+        const rejected = await handlers.work({ sessionID }, rpcContext);
+        assert.match(rejected.type, /read_failed|session_unavailable|location_mismatch/);
+      }
+      assert.equal(requests.length, before);
+      const input = { sessionID: "host-session" };
+      assert.deepEqual(await handlers.work(input, rpcContext), work);
+      assert.deepEqual(await handlers.issue({ ...input, id: issue.id, project: "alpha" }, rpcContext), workIssue);
+      const rejected = await handlers.issue({ ...input, id: issue.id, project: "beta" }, rpcContext);
+      assert.equal(rejected.type, "issue_unavailable");
+      const repository = "github.com/acme/alpha";
+      assert.deepEqual(requests.slice(before), [
+        { method: "POST", path: "/v1/work", body: { repository } },
+        { method: "POST", path: "/v1/work", body: { repository } },
+        { method: "POST", path: "/v1/work/issue", body: { repository, expectedProject: "alpha", id: issue.id } },
+        { method: "POST", path: "/v1/work", body: { repository } },
+      ]);
+      assert.deepEqual(readFileSync(issuePath), beforeIssueBytes);
+    } finally {
+      process.env.WAYSTATION_PROJECT = "alpha";
+    }
   });
 
   await t.test("claim and revision patch send actual session and explicit scope", async () => {
@@ -224,7 +272,8 @@ test("service issue tools use host session and service authority", { timeout: 30
     try {
       const pending = repositoryService.tools.get("waystation_issue_claim")
         .execute({ id: issue.id }, { ...context, signal: controller.signal });
-      const response = await pendingWork;
+      const response = await Promise.race([pendingWork, pending.then(() => null)]);
+      assert.ok(response, "claim must resolve scope through the HTTPS service");
       controller.abort();
       if (!response.destroyed) {
         response.writeHead(200, { "content-type": "application/json" });
@@ -240,11 +289,11 @@ test("service issue tools use host session and service authority", { timeout: 30
 
   await t.test("outage fails without writing the local decoy", async () => {
     process.env.WAYSTATION_PROJECT = "alpha";
-    process.env.WAYSTATION_SOCKET = join(dir, "missing");
+    await endpoint.close();
     const count = issueRequests().length;
     const result = await service.tools.get("waystation_issue_claim").execute({ id: issue.id }, context);
     assert.match(result.content, /fail|error|unavailable|cannot/i);
     assert.equal(issueRequests().length, count);
-    assert.deepEqual(readFileSync(issuePath), before);
+    assert.deepEqual(readFileSync(issuePath), beforeIssueBytes);
   });
 });

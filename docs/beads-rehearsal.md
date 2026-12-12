@@ -9,6 +9,10 @@ It never points at a live Beads database or Waystation store. Do not substitute 
 existing checkout, source, repository, or stage. The reproduction runs in a
 clean environment, excluding inherited Beads, Git, and Waystation routing overrides.
 
+Migration and candidate read-back here are authority-local operations. The
+local issue helper checks the isolated stage directly; this does not exercise
+the HTTPS application clients or make the staged store available to them.
+
 Verified with `bd version 1.2.2 (6c124203e)` and Node.js v26. The export is
 JSONL, not a full Beads database backup: it omits history and non-issue tables.
 See `bd export --help` and `bd init --help` for version-specific behavior.

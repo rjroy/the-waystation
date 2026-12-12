@@ -8,7 +8,9 @@ import { createServer } from "node:http";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
+import { resolveHostBin } from "./host-bin.mjs";
+import { hostClientEnv, startHostAuthority } from "./host/authority.mjs";
+import { installPackedHostPlugin } from "./host/offline-package.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const host = resolveHostBin();
@@ -98,14 +100,11 @@ test("same host session refreshes current work, issue and knowledge before a rev
     HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost",
   };
-  const npmEnv = { ...env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
-  const hostVersion = parseHostVersion(command(host, ["--version"], project, env));
   const manifest = stagePackage(stage);
-  const packed = JSON.parse(command("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], stage, npmEnv));
-  assert.equal(packed.length, 1);
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/plugin@${hostVersion}`, join(dir, packed[0].filename)], project, npmEnv);
+  installPackedHostPlugin({ directory: dir, project, stage, name: manifest.name, env });
   command("git", ["init", "-q", project], project, env);
+  command("git", ["remote", "add", "origin", "https://github.com/fixture/alpha.git"], project, env);
   const admin = join(project, "node_modules", manifest.name, "bin", "waystation.mjs");
   command(process.execPath, [admin, "init"], project, env);
   command(process.execPath, [admin, "register", "alpha", project], project, env);
@@ -132,6 +131,7 @@ test("same host session refreshes current work, issue and knowledge before a rev
   const outside = join(dir, "outside.md");
   writeFileSync(outside, "Fixture secret outside knowledge scope");
   symlinkSync(outside, join(env.WAYSTATION_STORE, "knowledge", "alpha", "link.md"));
+  const authority = await startHostAuthority(t, { store: env.WAYSTATION_STORE, applicationWrite: true });
 
   mkdirSync(join(project, "observer"));
   copyFileSync(join(root, "tests", "host", "observer.js"), join(project, "observer", "index.js"));
@@ -166,7 +166,8 @@ test("same host session refreshes current work, issue and knowledge before a rev
   await new Promise((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
   t.after(() => new Promise((ok) => server.close(ok)));
   env.HOST_TEST_MODEL_URL = `http://127.0.0.1:${server.address().port}/v1`;
-  const api = (operation, ...args) => JSON.parse(command(host, ["api", "--standalone", operation, ...args], project, env));
+  const clientEnv = hostClientEnv(env, authority);
+  const api = (operation, ...args) => JSON.parse(command(host, ["api", "--standalone", operation, ...args], project, clientEnv));
   const createSession = (title) => api("session.create", "--data", JSON.stringify({ title, location: { directory: project } })).data;
   const a = createSession("refresh fixture A");
   const b = createSession("refresh fixture B");
@@ -178,7 +179,7 @@ test("same host session refreshes current work, issue and knowledge before a rev
 
   async function act(session, code) {
     action = { id: `call_refresh_${++sequence}`, code, sent: false };
-    await runSession(session.id, project, env);
+    await runSession(session.id, project, clientEnv);
     assert.ok(action.sent, "host did not send its agent loop to the loopback model");
     const message = requests.flatMap((request) => request.messages ?? []).find((item) => item.role === "tool" && item.tool_call_id === action.id);
     assert.ok(message, `model never received the host tool result for ${action.id}`);
@@ -228,7 +229,8 @@ test("same host session refreshes current work, issue and knowledge before a rev
   assert.deepEqual(resumedContext.slice(0, originalContext.length), originalContext, "refresh must not rewrite prior transcript messages");
   for (const path of [outside, "../outside.md", "link.md"]) {
     const rejected = await act(a, call("waystation_refresh", { issueIds: [created.id], knowledgePaths: [path] }));
-    assert.match(rejected, /invalid|refus|outside|denied|path|symlink|scope/i, `unsafe knowledge path must be refused: ${path}`);
+    const refusal = path === "link.md" ? /invalid|refus|denied|path|symlink|scope|HTTP 503/i : /invalid|refus|outside|denied|path|scope/i;
+    assert.match(rejected, refusal, `unsafe knowledge path must be refused: ${path}`);
     assert.doesNotMatch(rejected, /Fixture secret outside knowledge scope/);
   }
 

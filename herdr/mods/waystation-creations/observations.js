@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, setShared, shared } from "herdr";
-import { ObservationConflict, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
+import { ObservationConflict, ObservationRefusal, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
 
 const SAVE = "Save observation";
 const PROMOTE = "Promote to issue";
@@ -299,7 +299,10 @@ export class Observations {
           this.unknownWrite = true;
           signalObservationChange();
           this.error = "The save outcome is unknown. Check the observations before making another change.";
-        } else if (detail && error instanceof ObservationConflict) detail.conflict = true;
+        } else if (detail && error instanceof ObservationConflict) {
+          detail.conflict = true;
+          if (error.message) this.error = error.message;
+        } else if (error instanceof ObservationRefusal) this.error = error.message;
         else this.error = status === "open" ? "Can’t promote this observation. Your note is still here."
           : status === "closed" ? "Can’t close this observation. Your note is still here."
             : "Can’t save this observation. Your note is still here.";
