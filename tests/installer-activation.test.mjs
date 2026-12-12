@@ -297,7 +297,7 @@ const restartEdit = "// User edit while the injected runtime was restarting\n";
 
 function lifecycleDriver(f, command, {
   approve, failRestart = false, editDuringRestart = false, pauseAtRestart = false, failReadiness = false,
-  publicCommand = false, failPreflight = false, failActivation = false, editDuringVerify = false,
+  publicCommand = false, failPreflight = false, activationFailures = [], editDuringVerify = false,
 } = {}) {
   assert.ok(lstatSync(lifecycleModule, { throwIfNoEntry: false })?.isFile(),
     "Missing installer upgrade transaction boundary: scripts/waystation-lifecycle.mjs");
@@ -311,7 +311,7 @@ function lifecycleDriver(f, command, {
     import { appendFileSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
     import { join } from "node:path";
     import { applyUpgrade, rollbackUpgrade } from ${JSON.stringify(lifecycleModule.href)};
-    import { runInstaller } from ${JSON.stringify(pathToFileURL(installer).href)};
+    import { PlanError, runInstaller } from ${JSON.stringify(pathToFileURL(installer).href)};
     ${snapshot.toString()}
     ${snapshotToken.toString()}
     const herdrUnchanged = () =>
@@ -320,6 +320,7 @@ function lifecycleDriver(f, command, {
     let restarts = 0;
     let readinessChecks = 0;
     let activations = 0;
+    const activationFailures = ${JSON.stringify(activationFailures)};
     const runtime = {
       ${publicCommand ? `
       async inspectUserUnit(target) { operations.push(["inspect", target]); },
@@ -336,7 +337,11 @@ function lifecycleDriver(f, command, {
       },
       async activateUserUnit(target) {
         operations.push(["activate", target, readlinkSync(${JSON.stringify(f.cli)})]);
-        if (++activations === 1 && ${failActivation}) throw new Error("fixture: activation failed");
+        const code = activationFailures[activations++];
+        if (code) {
+          throw new PlanError(code, ${JSON.stringify(`/fixture/${authSecret}`)},
+            ${JSON.stringify(`fixture: unverified service argv contains ${unitSecret}`)});
+        }
       },
       ` : ""}
       reloadUserManager() { operations.push(["reload"]); },
@@ -370,7 +375,7 @@ function lifecycleDriver(f, command, {
         : `await run(${JSON.stringify(args)}, runtime)`};
       console.log(JSON.stringify({ result, operations }));
     } catch (error) {
-      console.log(JSON.stringify({ error: { code: error.code, path: error.path }, operations }));
+      console.log(JSON.stringify({ error: { code: error.code, path: error.path, message: error.message }, operations }));
       process.exitCode = 1;
     }
   `;
@@ -794,16 +799,64 @@ test("public apply rejects an unverified old service before writing anything", (
   assert.deepEqual(snapshot(f.dir), before, "a failed running-service preflight must not create a lock or receipt");
 });
 
-test("public apply requests readiness of the restored service after a failed activation", (t) => {
+test("public apply restores the service and reports only the safe runtime failure code", (t) => {
   const f = lifecycleFixture(t);
-  const applied = publicCommand(f, "apply", { approve: approvedDigest(f), failActivation: true });
+  const applied = publicCommand(f, "apply", {
+    approve: approvedDigest(f), activationFailures: ["runtime_service_unverified"],
+  });
   assert.equal(applied.status, 1);
   assert.equal(applied.body.error.code, "activation_failed");
+  assert.equal(applied.body.error.path, f.service.unit);
+  assert.match(applied.body.error.message, /\bruntime_service_unverified\b/);
   assert.deepEqual(applied.body.operations.slice(2), [
     ["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")],
     ["activate", readinessTarget(f, f.appDir), f.before.cli],
   ]);
   assertRestored(f);
+});
+
+test("public apply reports both safe cause codes when activation and recovery fail", (t) => {
+  const f = lifecycleFixture(t);
+  const applied = publicCommand(f, "apply", {
+    approve: approvedDigest(f),
+    activationFailures: ["runtime_service_unverified", "runtime_socket_unverified"],
+  });
+
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "activation_failed");
+  assert.equal(applied.body.error.path, f.receipt);
+  assert.match(applied.body.error.message, /\bruntime_service_unverified\b/);
+  assert.match(applied.body.error.message, /\bruntime_socket_unverified\b/);
+  assert.deepEqual(applied.body.operations.slice(2), [
+    ["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")],
+    ["activate", readinessTarget(f, f.appDir), f.before.cli],
+  ]);
+  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).phase, "recovery_required");
+});
+
+test("public rollback reports only allowlisted runtime failure codes and retains the recovery receipt", async (t) => {
+  const cases = [
+    { name: "allowlisted code", code: "runtime_manager_failed", reported: true },
+    { name: "unrecognized code", code: "runtime_fixture_unknown", reported: false },
+  ];
+  for (const { name, code, reported } of cases) {
+    await t.test(name, (subtest) => {
+      const f = lifecycleFixture(subtest);
+      const approve = approvedDigest(f);
+      assert.equal(publicCommand(f, "apply", { approve }).status, 0);
+      const rolledBack = publicCommand(f, "rollback", { approve, activationFailures: [code] });
+
+      assert.equal(rolledBack.status, 1);
+      assert.equal(rolledBack.body.error.code, "rollback_failed");
+      assert.equal(rolledBack.body.error.path, f.receipt);
+      assert.equal(rolledBack.body.error.message.includes(code), reported);
+      assert.deepEqual(rolledBack.body.operations, [
+        ["inspect", { unit: f.service.unit, unitSource: f.service.unitSource }],
+        ["activate", readinessTarget(f, f.appDir), f.before.cli],
+      ]);
+      assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).phase, "recovery_required");
+    });
+  }
 });
 
 test("public verify rejects target drift during its awaited service check", (t) => {

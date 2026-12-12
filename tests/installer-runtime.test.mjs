@@ -44,6 +44,14 @@ function unixTable(...records) {
   return ["Num       RefCount Protocol Flags    Type St Inode Path", ...records, ""].join("\n");
 }
 
+function typeSimpleArgv(node, entrypoint, socket) {
+  return [
+    ["/usr/lib/systemd/systemd-executor", "--deserialize", "3"],
+    ["/usr/bin/env", "-i", `WAYSTATION_SOCKET=${socket}`, node, entrypoint],
+    [node, entrypoint],
+  ];
+}
+
 function fixture(t, { registered = true } = {}) {
   const directory = mkdtempSync("/tmp/opencode/ws-runtime-");
   const unit = join(directory, "config/systemd/user", unitName);
@@ -125,7 +133,7 @@ function fixture(t, { registered = true } = {}) {
       },
       async readProcessArgs(pid) {
         calls.push(["readProcessArgs", pid]);
-        return args;
+        return typeof args === "function" ? args(pid) : args;
       },
       async readSocketProof(pid) {
         calls.push(["readSocketProof", pid]);
@@ -235,14 +243,20 @@ test("pending fresh recovery may inspect manager absence with only an owner-cont
   unsafe.assertCalls([]);
 });
 
-test("fresh start reloads, checks the effective unit, starts only Waystation, and verifies readiness", async (t) => {
+test("fresh start checks the effective unit and waits for Node before verifying readiness", async (t) => {
   const { unit, unitSource, node, entrypoint, socket, listen, fakeRuntime } = fixture(t);
   await listen();
-  const { runtime, assertCalls } = fakeRuntime([stopped, {}]);
+  const argv = typeSimpleArgv(node, entrypoint, socket);
+  const { runtime, assertCalls } = fakeRuntime([stopped, {}, {}, {}], () => argv.shift(), {
+    readinessAttempts: 3,
+  });
 
   await runtime.startFreshUserUnit({ unit, unitSource, node, entrypoint, socket });
 
-  assertCalls([reload, freshShow, start, freshShow, readArgs, readProof, ["readSocketPeer", socket]]);
+  assertCalls([
+    reload, freshShow, start, freshShow, readArgs, retryWait, freshShow, readArgs,
+    retryWait, freshShow, readArgs, readProof, ["readSocketPeer", socket],
+  ]);
 });
 
 test("fresh start refuses a changed effective fragment, drop-in, or already-active unit after reload", async (t) => {
@@ -406,6 +420,35 @@ test("runtime retries transient startup and verifies the listener against the ne
   ]);
 });
 
+test("runtime waits for a Type=simple MainPID to exec Node before verifying its socket", async (t) => {
+  const { unit, unitSource, node, entrypoint, socket, listen, fakeRuntime } = fixture(t);
+  await listen();
+  const cases = [
+    { name: "exec with matching peer", peerPid: mainPid },
+    { name: "exec with wrong peer", peerPid: mainPid + 1, code: "runtime_socket_unverified" },
+  ];
+  for (const { name, peerPid, code } of cases) {
+    await t.test(name, async () => {
+      const argv = typeSimpleArgv(node, entrypoint, socket);
+      // The executor can overwrite argv before launching env.
+      argv.splice(1, 0, ["(env)"]);
+      const { runtime, assertCalls } = fakeRuntime([{}, {}, {}, {}, {}, {}], () => argv.shift(), {
+        readinessAttempts: 4,
+        socketPeer: { pid: peerPid, uid: process.getuid(), gid: process.getgid() },
+      });
+      const activate = () => runtime.activateUserUnit({ unit, unitSource, node, entrypoint, socket });
+
+      if (code) await assert.rejects(activate, { code });
+      else await activate();
+
+      assertCalls([
+        show, reload, show, restart, show, readArgs, retryWait, show, readArgs,
+        retryWait, show, readArgs, retryWait, show, readArgs, readProof, ["readSocketPeer", socket],
+      ]);
+    });
+  }
+});
+
 test("runtime stops after the configured readiness attempts if the socket never appears", async (t) => {
   const { unit, unitSource, node, entrypoint, socket, fakeRuntime } = fixture(t);
   const { runtime, assertCalls } = fakeRuntime([{}, {}, {}, {}], undefined, { readinessAttempts: 2 });
@@ -425,6 +468,20 @@ test("runtime can verify readiness without reloading or restarting the unit", as
   await runtime.verifyUserUnit({ unit, unitSource, node, entrypoint, socket });
 
   assertCalls([show, readArgs, readProof, ["readSocketPeer", socket]]);
+});
+
+test("standalone verification rejects executor and env argv without waiting for Node", async (t) => {
+  const { unit, unitSource, node, entrypoint, socket, listen, fakeRuntime } = fixture(t);
+  await listen();
+  const [executorArgs, envArgs] = typeSimpleArgv(node, entrypoint, socket);
+  for (const args of [executorArgs, envArgs]) {
+    const { runtime, assertCalls } = fakeRuntime([{}], args, { readinessAttempts: 3 });
+
+    await assert.rejects(() => runtime.verifyUserUnit({ unit, unitSource, node, entrypoint, socket }),
+      { code: "runtime_service_unverified" });
+
+    assertCalls([show, readArgs]);
+  }
 });
 
 test("runtime rejects a service that is not actively running after restart", async (t) => {
@@ -448,22 +505,26 @@ test("runtime rejects a service that is not actively running after restart", asy
   }
 });
 
-test("runtime requires the expected interpreter and the exact artifact in the script position", async (t) => {
+test("runtime exhausts post-restart retries without probing the socket for persistent wrong argv", async (t) => {
   const { unit, unitSource, node, entrypoint, oldEntrypoint, socket, listen, fakeRuntime } = fixture(t);
   await listen();
   const cases = [
     ["stale entrypoint with the expected path in another argument", [node, oldEntrypoint, entrypoint]],
     ["different interpreter", ["/fixture/bin/other-node", entrypoint]],
+    ["extra argument after the expected entrypoint", [node, entrypoint, "--unexpected"]],
+    ["persistent env wrapper", typeSimpleArgv(node, entrypoint, socket)[1]],
   ];
   for (const [name, args] of cases) {
     await t.test(name, async () => {
-      const { runtime, assertCalls } = fakeRuntime([{}, {}, {}], args, { readinessAttempts: 2 });
+      const { runtime, assertCalls } = fakeRuntime([{}, {}, {}, {}, {}], args, { readinessAttempts: 3 });
 
       await assert.rejects(async () => runtime.activateUserUnit({
         unit, unitSource, node, entrypoint, socket,
       }), { code: "runtime_service_unverified" });
 
-      assertCalls([show, reload, show, restart, show, readArgs]);
+      assertCalls([
+        show, reload, show, restart, show, readArgs, retryWait, show, readArgs, retryWait, show, readArgs,
+      ]);
     });
   }
 });

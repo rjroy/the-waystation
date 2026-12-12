@@ -14,6 +14,10 @@ const drift = "target_drift";
 const invalidReceipt = "receipt_invalid";
 const digestPattern = /^[a-f0-9]{64}$/;
 const recoverablePhases = ["applying", "rolling_back", "recovery_required", "fresh_removing"];
+const safeFailureCodes = new Set([
+  drift, invalidReceipt, "runtime_manager_failed", "runtime_unit_unsupported",
+  "runtime_unit_drift", "runtime_service_unverified", "runtime_socket_unverified",
+]);
 
 function isFresh(transaction) {
   return transaction.kind === "fresh";
@@ -21,6 +25,12 @@ function isFresh(transaction) {
 
 function fail(code, path, message) {
   throw new PlanError(code, path, message);
+}
+
+function failureDetail(operation, error) {
+  if (!(error instanceof PlanError)) return "";
+  const { code } = error;
+  return safeFailureCodes.has(code) ? ` ${operation} cause: ${code}.` : "";
 }
 
 function assertRuntime(runtime) {
@@ -622,14 +632,16 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       }
       mark(journal, "applied");
       return { status: "applied", receipt };
-    } catch {
+    } catch (error) {
+      const cause = failureDetail("Activation", error);
       try {
         await undoInstall(transaction, journal, runtime, unitName, "known");
-      } catch {
+      } catch (recoveryError) {
         markRecovery(journal);
-        fail("activation_failed", receipt, "Activation failed and recovery is still required.");
+        fail("activation_failed", receipt, "Activation failed and recovery is still required." +
+          cause + failureDetail("Recovery", recoveryError));
       }
-      fail("activation_failed", transaction.unit, "Activation failed and the previous state was restored.");
+      fail("activation_failed", transaction.unit, "Activation failed and the previous state was restored." + cause);
     }
   });
 }
@@ -655,11 +667,12 @@ export async function rollbackUpgrade({ config, receipt, approve }, runtime) {
     try {
       await undoInstall(transaction, journal, runtime, unitName, required);
       return { status: "rolled_back", receipt };
-    } catch {
+    } catch (error) {
       // A fresh manager refusal before recording removal leaves the previous
       // durable receipt intact; it is already sufficient to retry or inspect.
       if (!fresh || journal.record.phase !== phase) markRecovery(journal);
-      fail("rollback_failed", receipt, "Rollback did not complete; the receipt remains available for recovery.");
+      fail("rollback_failed", receipt, "Rollback did not complete; the receipt remains available for recovery." +
+        failureDetail("Rollback", error));
     }
   });
 }
