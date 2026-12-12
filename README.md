@@ -12,6 +12,8 @@ opencode plugin add github:rjroy/the-waystation#v1.2.0
 
 The command shims `waystation`, `waystation-backup` and `waystation-migrate` ship with the same release. [docs/ai-install.md](docs/ai-install.md) is the full runbook: the shared store, the configuration entry, and the development channel.
 
+For an operator-managed Linux user service, CLI, OpenCode plugin, and Herdr profile from a versioned artifact, see the [standalone installer](docs/waystation-installer.md).
+
 ## Development
 
 Develop against the suite. It loads the working tree itself, drives a real OpenCode host and a real terminal, and keeps its own store. Nothing is released, nothing deployed, nothing shared:
