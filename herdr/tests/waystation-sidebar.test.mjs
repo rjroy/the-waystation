@@ -38,7 +38,8 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 });
 
 function makeElement() {
-  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null };
+  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null,
+    tabStop: false, focusHandle: null, keyDown: null };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -56,6 +57,9 @@ function makeElement() {
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
+        if (key === "tab_stop") target.tabStop = args[0];
+        if (key === "track_focus") target.focusHandle = args[0];
+        if (key === "on_key_down") target.keyDown = args[0];
         if (key === "disabled") target.isDisabled = args[0];
         if (key === "when" && args[0]) args[1](proxy);
         return proxy;
@@ -122,13 +126,14 @@ async function host(state, target = mod) {
   });
   const isCreations = target === "waystation-creations";
   let rendering = false;
+  let focusedHandle = null;
   const cx = {
     notify() { if (rendering) throw new Error("cx.notify() is not allowed during the render phase"); },
     stop_propagation() {},
     write_to_clipboard: value => clipboard.push(value),
     focus_handle() {
-      let focused = false;
-      return { focus: () => { focused = true; }, is_focused: () => focused };
+      const handle = { focus: () => { focusedHandle = handle; }, is_focused: () => focusedHandle === handle };
+      return handle;
     },
     // Native spawn enters the callback synchronously, up to its first await.
     spawn: task => pending.push((async () => task(cx))()),
@@ -1062,6 +1067,272 @@ async function visit(h, turns = 5) {
   }
   return h.view.render();
 }
+
+const wickIssue = "orchard-1";
+const wickUnresolved = "orchard-missing";
+const wickOpening = "Inspect the grafts before the next harvest.";
+const wickEnding = "Finally, record what the grafts need next season.";
+const wickProse = "Compare the two grain samples before making any changes.";
+const wickProseEnding = "Finally, keep the comparison for the next milling session.";
+const wickIssueDetail = {
+  id: wickIssue, name: "Check the young branches", priority: "P2", blocked: true, status: "closed",
+  description: "Inspect the graft points with the orchard crew.", notes: "Keep the old reading for comparison.",
+};
+const unmappedWick = {
+  project: "nursery",
+  opening: "Check the starter trays before moving the seedlings.",
+  issue: {
+    id: "nursery-1", name: "Count the healthy seedlings", priority: "P3", blocked: false, status: "open",
+    description: "Count the seedlings that survived the cold night.", notes: "",
+  },
+};
+
+async function wickHost({ configured = true, includeUnmappedProject = false } = {}) {
+  const configuredLayout = structuredClone(layout);
+  const spaces = find(configuredLayout, "spaces");
+  const cli = "/opt/Waystation Tools/waystation";
+  const store = "/tmp/store with spaces";
+  const socket = "/tmp/waystation fixture.sock";
+  spaces.content.props = { ...spaces.content.props, creationCli: cli, creationStore: store };
+  if (configured) spaces.content.props.wickSocket = socket;
+  const lists = find(configuredLayout, "sidebar-lists").children;
+  const observations = lists.findIndex(node => node.id === "observations");
+  assert.ok(observations >= 0, "the sidebar includes Observations");
+  const section = lists[observations + 1];
+  assert.equal(section?.content?.mod, "waystation-creations", "What's next? must be a Creations section immediately below Observations");
+  assert.notEqual(section.content.props?.part, lists[observations].content.props.part,
+    "What's next? is independent from the Observations section");
+  // Configured scenarios start with a previously expanded section.
+  if (configured && section.size.px <= section.min) section.size.px = section.min + 100;
+
+  const checkouts = [repo, ...["mill", "press"].map(project => ({
+    ...repo, project, folder: `/checkout/${project}`,
+  }))];
+  const registered = checkouts.map(row => row.project);
+  const answers = new Map([
+    [repo.project, {
+      text: [wickOpening, `Start with ${wickIssue}. The old reference ${wickUnresolved} is not needed.`,
+        ...Array.from({ length: 24 }, (_, i) => `Inspection point ${i + 1}: Check the young branches for signs of damage.`),
+        wickEnding].join("\n\n"),
+      issueIds: [wickIssue],
+    }],
+    ["mill", {
+      text: [wickProse, ...Array(24).fill("Set aside a sample and compare its color and texture."),
+        wickProseEnding].join("\n\n"),
+      issueIds: [],
+    }],
+  ]);
+  const issueDetails = new Map([[repo.project, wickIssueDetail]]);
+  if (includeUnmappedProject) {
+    const { project, opening, issue } = unmappedWick;
+    registered.push(project);
+    answers.set(project, { text: `${opening}\n\nStart with ${issue.id}.`, issueIds: [issue.id] });
+    issueDetails.set(project, issue);
+  }
+  const invocations = [];
+  const state = {
+    liveCreations: true, layout: configuredLayout, creationProps: section.content.props,
+    agents: [], terminals: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    hc: args => {
+      const command = [...args].filter(arg => arg !== "--json").join(" ");
+      if (command === "server status") return json({ core: { id: repo.systemId, name: "workstation" } });
+      if (command === "machine ls") return json({ machines: [] });
+      throw new Error(`Unexpected hc command: ${command}`);
+    },
+    exec(file, args, options) {
+      const argv = [...args];
+      const call = { file, argv, on: options?.on ?? null };
+      invocations.push(call);
+      if (file === cli && call.on === null) {
+        if (argv[0] === "creation") {
+          assert.deepEqual(argv, ["creation", "--store", store, "list"]);
+          call.read = "inventory";
+          return json({ checkouts });
+        }
+        if (argv[0] === "observation") {
+          assert.deepEqual(argv, ["observation", "--store", store, "--format", "summary", "projects"]);
+          call.read = "inventory";
+          return json({ projects: [...registered].sort() });
+        }
+        if (argv[0] === "service" && argv[1] === "wick") {
+          const operation = argv[2];
+          const project = argv[argv.indexOf("--project") + 1];
+          assert.ok(registered.includes(project), "Wick reads use registered project scope");
+          assertFlag(argv, "--service-socket", socket);
+          if (operation === "latest") {
+            assert.equal(argv.length, 7, "latest takes only project and socket options");
+            call.read = "latest";
+            const answer = answers.get(project) ?? null;
+            return json({ project, answer, status: answer ? "ready" : "pending" });
+          }
+          if (operation === "issue") {
+            assert.equal(argv.length, 9, "issue takes only project, socket and ID options");
+            const issue = issueDetails.get(project);
+            assert.ok(issue, "details are only available for approved issues in scope");
+            assertFlag(argv, "--id", issue.id);
+            call.read = "issue";
+            return json(issue);
+          }
+        }
+      }
+      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+    },
+  };
+  const sidebar = await host(state, section.content.mod);
+  const first = await visit(sidebar);
+  const heading = tree => actionableRows(tree, "What's next?")[0] ?? actionableRows(tree, "What’s next?")[0];
+  assert.ok(heading(first), "What's next? has its own collapsible heading");
+  if (configured && !text(first).includes(wickOpening) && !text(first).includes(wickProse)) {
+    await clickRow(sidebar, heading(first));
+    await visit(sidebar);
+  }
+  return { sidebar, state, heading, invocations, section, answers };
+}
+
+async function clickRow(h, row) {
+  if (row.click) await row.click({}, h.cx);
+  else {
+    await row.down.left({}, h.cx);
+    await row.up.left({}, h.cx);
+  }
+  await h.settle();
+}
+
+async function openWickAnswer({ sidebar, state }, preview) {
+  const row = actionableRows(sidebar.view.render(), preview)[0];
+  assert.ok(row, `expected an actionable preview for ${preview}`);
+  const before = sidebar.calls.length;
+  await clickRow(sidebar, row);
+  const overlay = sidebar.calls.slice(before).find(call => call.command === "overlay");
+  assert.equal(overlay?.args.kind, "dialog", "the preview opens an answer detail dialog");
+  const detail = await host({ ...state, creationProps: overlay.args.props }, overlay.args.mod);
+  return { detail, tree: await visit(detail) };
+}
+
+function assertWickReadsOnly(h, { resizes = [], details = [] } = {}) {
+  assert.deepEqual(h.invocations.filter(call => !call.read), [],
+    "viewing recommendations may only read inventory, persisted answers and approved issue details");
+  const resizeCalls = h.sidebar.calls.filter(call => call.command === "layout.resize");
+  assert.deepEqual(resizeCalls.map(({ args }) => ({ ...args })),
+    resizes.map(px => ({ id: h.section.id, px })), "only folding this section may resize the native layout");
+  assert.deepEqual(h.sidebar.calls.filter(call => !["overlay", "layout.resize"].includes(call.command)), [],
+    "viewing recommendations must not launch an agent or run terminal actions");
+  for (const view of details) {
+    assert.deepEqual(view.calls.filter(call => call.command !== "overlay"), [],
+      "viewing recommendation details must not launch an agent or run terminal actions");
+  }
+}
+
+test("What's next? below Observations collapses and restores its project previews", async () => {
+  const h = await wickHost();
+  const { sidebar, heading, invocations, section, answers } = h;
+  function assertPreviews(tree, orchardOpening = wickOpening) {
+    for (const [project, opening] of [[repo.project, orchardOpening], ["mill", wickProse]]) {
+      const rows = actionableRows(tree, opening);
+      assert.equal(rows.length, 1, `${project} has one actionable preview`);
+      assert.match(`${text(rows[0])} ${rows[0].label ?? ""}`, new RegExp(`\\b${project}\\b`),
+        "the preview identifies its project");
+    }
+    assert.doesNotMatch(text(tree), /\bpress\b/, "projects without an answer do not get a preview");
+    assert.ok(!text(tree).includes(wickEnding), "the preview does not render the full long answer");
+  }
+  const expandedHeight = section.size.px;
+  const expanded = sidebar.view.render();
+  assertPreviews(expanded);
+  await clickRow(sidebar, heading(expanded));
+  section.size.px = section.min;
+  const collapsed = sidebar.view.render();
+  assert.ok(heading(collapsed), "the heading remains actionable when collapsed");
+  assert.ok(!text(collapsed).includes(wickOpening) && !text(collapsed).includes(wickProse),
+    "collapsing the section hides both previews");
+  const fresh = "Review the nursery inventory before ordering more grafts.";
+  answers.set(repo.project, { text: fresh, issueIds: [] });
+  await clickRow(sidebar, heading(collapsed));
+  section.size.px = expandedHeight;
+  await sidebar.tick(0);
+  const reopened = sidebar.view.render();
+  assert.ok(text(reopened).includes(fresh), "reopening reads the newly saved answer before the next poll");
+  assert.ok(!text(reopened).includes(wickOpening), "the old cached preview does not survive reopening");
+  assertPreviews(reopened, fresh);
+  assert.ok(invocations.some(call => call.read === "inventory"), "previews use the local project inventory");
+  assertWickReadsOnly(h, { resizes: [section.min, expandedHeight] });
+});
+
+test("What's next? uses only the header footprint by default without a configured socket", async () => {
+  const h = await wickHost({ configured: false });
+  assert.ok(h.heading(h.sidebar.view.render()), "the unconfigured layout retains the section heading");
+  assert.equal(h.section.size.px, h.section.min, "the unconfigured layout reserves only the collapsed header height");
+  assert.deepEqual(h.invocations, [], "an unconfigured section does not read local authority");
+  assertWickReadsOnly(h);
+});
+
+test("What's next? opens a scrollable full answer, including plain prose without issue links", async () => {
+  const h = await wickHost();
+  const linked = await openWickAnswer(h, wickOpening);
+  const answer = elements(linked.tree, node => node.hasScrollbar === true)
+    .find(node => text(node).includes(wickOpening) && text(node).includes(wickEnding));
+  assert.ok(answer, "the scrollable answer shows the opening and end of the long recommendation");
+  const link = actionableRows(answer, wickIssue)[0];
+  assert.ok(link, "the resolved issue reference is actionable");
+  assert.ok(text(answer).includes(wickUnresolved), "unresolved issue references remain visible");
+  assert.equal(actionableRows(answer, wickUnresolved).length, 0, "unresolved references are not links");
+  assert.ok(!h.invocations.some(call => call.read === "issue"), "showing the answer does not fetch issue detail");
+  await clickRow(linked.detail, link);
+  const issueTree = linked.detail.view.render();
+  assert.ok(text(issueTree).includes(wickIssueDetail.description), "the link opens real scoped issue details");
+  assert.match(text(issueTree), /\bclosed\b/i, "a closed issue stays closed in detail");
+  assert.equal(h.invocations.filter(call => call.read === "issue").length, 1);
+  const back = actionableRows(issueTree, "Back to recommendation")[0];
+  assert.ok(back, "issue detail can return to the recommendation");
+  await clickRow(linked.detail, back);
+  assert.ok(text(linked.detail.view.render()).includes(wickEnding), "returning shows the original full answer");
+
+  const prose = await openWickAnswer(h, wickProse);
+  const proseBody = elements(prose.tree, node => node.hasScrollbar === true)
+    .find(node => text(node).includes(wickProse) && text(node).includes(wickProseEnding));
+  assert.ok(proseBody, "long no-ID prose appears in the full detail's scroll area");
+  // The description host can verify the affordance and focus request, not native focus arbitration or scrolling.
+  assert.ok(elements(prose.tree, node => node.tabStop === true || (node.focusHandle && node.keyDown))
+    .some(node => elements(node, child => child === proseBody).length),
+    "long no-ID prose has a keyboard-focusable scroll region");
+  assert.equal(proseBody.focusHandle?.is_focused(), true,
+    "opening the answer dialog requests initial focus on the scroll region without a click");
+  assert.equal(actionableRows(prose.tree, "Open issue").length, 0, "no-ID prose is not an issue link");
+  assertWickReadsOnly(h, { details: [linked.detail, prose.detail] });
+});
+
+test("What's next? presents a registered project without a Creations checkout mapping", async () => {
+  const h = await wickHost({ includeUnmappedProject: true });
+  assert.ok(actionableRows(h.sidebar.view.render(), unmappedWick.opening).length,
+    "registered projects with saved answers have a preview even without a Creations checkout mapping");
+  assert.ok(h.invocations.some(call => call.read === "inventory" && call.argv[0] === "observation"),
+    "the unmapped project comes from the registered-project list");
+  assert.ok(h.invocations.some(({ read, argv }) => read === "latest" &&
+    argv[argv.indexOf("--project") + 1] === unmappedWick.project),
+    "the unmapped project uses the same scoped latest read");
+  const { detail, tree } = await openWickAnswer(h, unmappedWick.opening);
+  const link = actionableRows(tree, unmappedWick.issue.id)[0];
+  assert.ok(link, "the unmapped project's approved issue is actionable in the full answer");
+  assert.ok(!h.invocations.some(call => call.read === "issue"), "issue detail is not fetched before opening the link");
+  await clickRow(detail, link);
+  assert.ok(text(detail.view.render()).includes(unmappedWick.issue.description),
+    "the link reads detail in the unmapped project's own scope");
+  const issueReads = h.invocations.filter(call => call.read === "issue");
+  assert.equal(issueReads.length, 1);
+  assertFlag(issueReads[0].argv, "--project", unmappedWick.project);
+  assertWickReadsOnly(h, { details: [detail] });
+});
+
+test("What's next? drops cached local previews when a distinct remote authority is configured", async () => {
+  const h = await wickHost();
+  assert.ok(text(h.sidebar.view.render()).includes(wickOpening), "the local authority supplies the opening preview");
+  const before = h.invocations.length;
+  find(h.state.layout, "spaces").content.props.observationService = windowsObservationService;
+  assert.ok(!text(h.sidebar.view.render()).includes(wickOpening), "old authority data is hidden immediately");
+  assert.ok(!text(await visit(h.sidebar)).includes(wickProse), "no local previews return after polling");
+  assert.equal(h.invocations.length, before, "an explicit remote authority does not fall back to local Wick reads");
+  assertWickReadsOnly(h);
+});
 
 test("Creations section headings independently collapse and restore rows in one scroll area", async () => {
   const h = await creationsHost({ checkouts: [repo] });

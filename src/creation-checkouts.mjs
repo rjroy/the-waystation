@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { canonicalGitHubRepository, isCanonicalGitHubRepository, repositoryForGitDirectory } from "./github-repository.mjs";
 import { resolveStore } from "./store-config.mjs";
-import { withStoreLock } from "./store-init.mjs";
+import { withStoreLock, withStoreLockTimeout } from "./store-init.mjs";
 import { projectRecords, storePath } from "./work-query.mjs";
 
 const filename = "creation-checkouts.json";
@@ -211,6 +211,86 @@ function checkedProject(records, row) {
 
 function locked(store, action) {
   return withStoreLock(store, () => action(projectRecords(store), readMappings(store)));
+}
+
+function wickGit(folder, args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const result = spawnSync("git", ["-C", folder, ...args], {
+    encoding: "utf8", env: { ...env, GIT_TERMINAL_PROMPT: "0" }, timeout: 900, maxBuffer: 16 * 1024,
+  });
+  return result.status === 0 && !result.stderr ? result.stdout : null;
+}
+
+function verifiedWickCommon(folder, github) {
+  if (!isAbsolute(folder) || /[\0\r\n]/.test(folder)) return null;
+  try {
+    if (realpathSync(folder) !== folder) return null;
+    const paths = wickGit(folder, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
+    const match = paths && /^([^\r\n]+)\n([^\r\n]+)\n$/.exec(paths);
+    if (!match || realpathSync(match[1]) !== folder) return null;
+    const origin = wickGit(folder, ["remote", "get-url", "--all", "origin"]);
+    if (origin === null || !/^[^\r\n]+\n$/.test(origin) ||
+        canonicalGitHubRepository(origin.slice(0, -1)) !== github) return null;
+    return realpathSync(match[2]);
+  } catch {
+    return null;
+  }
+}
+
+function wickLocalSystemId() {
+  const result = spawnSync("hc", ["server", "status", "--json"], {
+    encoding: "utf8", timeout: 900, maxBuffer: 64 * 1024,
+  });
+  try {
+    const id = result.status === 0 ? JSON.parse(result.stdout)?.core?.id : null;
+    return safeId(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+// Never visit remote cores. Probe only locations proved by current store records,
+// outside the store lock, then recheck the relevant authority under that lock.
+export function resolveWickCheckout(store, project) {
+  const readLocked = (action) => withStoreLockTimeout(store, () => action(projectRecords(store)), 1);
+  const initial = readLocked((records) => {
+    const record = records.find(({ slug }) => slug === project);
+    return record ? { record, records, mappings: readMappings(store).filter((row) => row.project === project) } : null;
+  });
+  if (!initial) return null;
+  const { record, mappings } = initial;
+  let effective, github;
+  try {
+    effective = effectiveRecords(initial.records);
+    github = effective.find(({ slug }) => slug === project)?.github;
+    if (!github) return null;
+    checkedProject(effective, { project, github });
+  } catch {
+    // An unavailable or ambiguous legacy origin cannot establish authority.
+    return null;
+  }
+  function originsUnchanged() {
+    try { return sameRecords(effective, effectiveRecords(initial.records)); }
+    catch { return false; }
+  }
+  const registeredRoot = basename(record.common) === ".git" ? dirname(record.common) : null;
+  if (registeredRoot && verifiedWickCommon(registeredRoot, github) === record.common) {
+    if (!originsUnchanged()) return null;
+    return readLocked((records) => sameRecords(records, initial.records) ? registeredRoot : null);
+  }
+  if (!mappings.length) return null;
+  const systemId = wickLocalSystemId();
+  const mapping = mappings.find((row) => row.systemId === systemId);
+  if (!mapping || mapping.github !== github) return null;
+  const common = verifiedWickCommon(mapping.folder, github);
+  // Local tools associate the checkout by registered common directory first.
+  if (!common || initial.records.some((row) => row.common === common && row.slug !== project) ||
+      !originsUnchanged() || wickLocalSystemId() !== systemId) return null;
+  return readLocked((records) => {
+    if (!sameRecords(records, initial.records)) return null;
+    const current = readMappings(store).find((row) => row.project === project && row.systemId === systemId);
+    return JSON.stringify(current) === JSON.stringify(mapping) ? mapping.folder : null;
+  });
 }
 
 function parseLink(args) {

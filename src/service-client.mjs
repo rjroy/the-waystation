@@ -227,7 +227,7 @@ function postService({ socket, url }, path, body, signal, observation = false, w
             }
             fail(new Error(observation && res.statusCode === 409
               ? "Revision conflict: observation has changed"
-              : `Service ${issue ? "issue" : observation ? "observation" : "work"} request failed (HTTP ${res.statusCode})`));
+              : `Service ${issue ? "issue" : observation ? "observation" : path.startsWith("/v1/wick/") ? "Wick" : "work"} request failed (HTTP ${res.statusCode})`));
             return;
           }
           try { settle(null, JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
@@ -646,6 +646,38 @@ export async function serviceWorkIssue(id, env = process.env, signal, repository
       typeof result.blocked !== "boolean" || !["open", "in-progress"].includes(result.status) ||
       typeof result.description !== "string" || typeof result.notes !== "string") {
     throw new Error("Invalid service work issue response");
+  }
+  return result;
+}
+
+export async function serviceWick(operation, { project, repository, expectedProject, id } = {}, env = process.env) {
+  const config = serviceConfig(env);
+  const detail = operation === "issue";
+  const validId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
+  if ((!detail && operation !== "latest") || (project !== undefined && !projectSlug(project)) ||
+      (repository !== undefined && !isCanonicalGitHubRepository(repository)) ||
+      (repository && (config.project || project)) || (config.project && project && config.project !== project) ||
+      (!detail && (id !== undefined || expectedProject !== undefined)) ||
+      (detail && (!validId(id) || (repository ? !projectSlug(expectedProject) : expectedProject !== undefined)))) {
+    throw new Error("Invalid Wick request or project scope");
+  }
+  const selected = config.project ?? project;
+  if (!selected && !repository) throw new Error("Wick requires a project or repository scope");
+  const scope = selected ? { project: selected } : detail ? { repository, expectedProject } : { repository };
+  const result = await postService(config, `/v1/wick/${operation}`, detail ? { ...scope, id } : scope);
+  if (detail) {
+    if (!exactKeys(result, ["id", "name", "priority", "blocked", "status", "description", "notes"]) ||
+        result.id !== id || !nonempty(result.name) || !priority(result.priority) ||
+        typeof result.blocked !== "boolean" || !["open", "in-progress", "closed"].includes(result.status) ||
+        typeof result.description !== "string" || typeof result.notes !== "string") {
+      throw new Error("Invalid Wick issue response");
+    }
+  } else if (!exactKeys(result, ["project", "answer", "status"]) ||
+      (selected ? result.project !== selected : !projectSlug(result.project)) ||
+      !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
+      (result.answer !== null && (!exactKeys(result.answer, ["text", "issueIds"]) || !nonempty(result.answer.text) ||
+        !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
+    throw new Error("Invalid Wick latest response");
   }
   return result;
 }

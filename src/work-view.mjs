@@ -10,6 +10,11 @@ export function workRow({ id, name, priority, blocked }) {
 export function workIssue({ inProgress, ready }, store, id) {
   const item = inProgress.find((candidate) => candidate.id === id) ?? ready.find((candidate) => candidate.id === id);
   if (!item) return null;
+  return workIssueDetail(store, item);
+}
+
+// The caller must authorize the record and hold the canonical store lock.
+export function workIssueDetail(store, item) {
   const bytes = readFileSync(join(store, "issues", `${item.id}.md`), { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
   let body;
   if (item.description_bytes !== undefined || item.notes_bytes !== undefined) {

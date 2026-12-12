@@ -1,0 +1,346 @@
+import { div } from "gpui-kit";
+import { Button, h_flex, ScrollHandle, v_flex } from "gpui-base";
+import { closeOverlay, layout, openOverlay, run, window } from "herdr";
+import { icon } from "./menus.js";
+import { displayText } from "./observations.js";
+import { findNode } from "./sidebar.js";
+import { layoutWickAuthority, sameWickAuthority, wickCli, wickProject } from "./wick-cli.js";
+
+const BLOCK = "wick";
+const TITLE = "What's next?";
+const HEADER_HEIGHT = 32;
+const DEFAULT_HEIGHT = 132;
+const SCROLL_LINE = 24;
+const REFRESH_INTERVAL = 30_000;
+const READ_BATCH_SIZE = 4;
+const INITIAL_FOCUS_INTERVAL = 100;
+
+const visible = () => {
+  const root = layout();
+  const block = findNode(root, BLOCK);
+  return Boolean(block && !block.hidden && !findNode(root, "sidebar")?.hidden);
+};
+const active = () => {
+  const win = window();
+  return win?.platform === "linux" && win.active !== false && win.visible !== false;
+};
+
+function button(t, id, label, onClick) {
+  return Button.new(id).flex().flex_none().min_w(0).items_center().h(26).rounded(6)
+    .border(1).border_color("#00000000").text_color(t.foreground).text_size(12)
+    .accessibility_label(label).tab_stop(true).cursor_pointer()
+    .focus(s => s.border_color(t.accent)).hover(s => s.bg(t.hover)).on_click((_e, cx) => onClick(cx));
+}
+
+function text(t, value, color = t.foreground) {
+  return div().min_w(0).text_size(12).line_height("17px").text_color(color).child(value);
+}
+
+function prose(t, value) {
+  return displayText(value).split(/\n/).map(line => text(t, line).min_h(17).flex_none().whitespace_normal());
+}
+
+function preview(answer) {
+  const line = displayText(answer.text).trim().split("\n", 1)[0];
+  return line.length > 140 ? `${line.slice(0, 139)}…` : line;
+}
+
+export class WickSidebar {
+  constructor(cx) {
+    this.visit(cx);
+    this.timer = cx.timer.every(1_000, cx => this.visit(cx));
+  }
+
+  current(scope) {
+    return !this.closed && this.scope === scope && visible() &&
+      sameWickAuthority(scope.authority, layoutWickAuthority());
+  }
+
+  visit(cx) {
+    if (this.closed) return;
+    const authority = layoutWickAuthority();
+    if (!sameWickAuthority(authority, this.authority ?? null)) {
+      this.authority = authority;
+      this.scope = null;
+      if (authority) {
+        const scope = { authority };
+        scope.cli = wickCli(authority, () => this.current(scope));
+        this.scope = scope;
+      }
+      cx.notify();
+    }
+    if (!visible() || !active()) { this.wasActive = false; return; }
+    const visiting = !this.wasActive;
+    this.wasActive = true;
+    const scope = this.scope;
+    if (scope && !scope.loading &&
+        (visiting || scope.lastRead === undefined || Date.now() - scope.lastRead >= REFRESH_INTERVAL)) {
+      this.load(scope, cx);
+    }
+  }
+
+  load(scope, cx) {
+    if (scope.loading) {
+      // If reopening overlaps a poll, read again once it finishes rather than adopting
+      // a reply that may predate reopening or launching competing CLI batches.
+      scope.readAgain = true;
+      return;
+    }
+    scope.readAgain = false;
+    scope.loading = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      const rows = [];
+      let failed = false;
+      try {
+        const projects = await scope.cli.projects();
+        for (let offset = 0; offset < projects.length; offset += READ_BATCH_SIZE) {
+          if (!this.current(scope) || !active()) {
+            scope.loading = false;
+            return;
+          }
+          const batch = projects.slice(offset, offset + READ_BATCH_SIZE);
+          const results = await Promise.allSettled(batch.map(project => scope.cli.latest(project)));
+          results.forEach((result, index) => {
+            if (result.status === "rejected") failed = true;
+            else if (result.value) rows.push({ project: batch[index], title: preview(result.value) });
+          });
+        }
+      } catch { failed = true; }
+      scope.loading = false;
+      if (!this.current(scope)) return;
+      if (scope.readAgain && active()) { this.load(scope, cx); return; }
+      scope.rows = rows;
+      scope.failed = failed;
+      scope.lastRead = Date.now();
+      cx.notify();
+    });
+  }
+
+  cancel() {
+    this.closed = true;
+    this.scope = null;
+    this.timer.cancel();
+  }
+
+  open(scope, row) {
+    if (!this.current(scope) || !active() || !scope.rows?.includes(row)) return;
+    openOverlay({ mod: "waystation-creations", kind: "dialog", width: 600, height: 480,
+      props: { wickDialog: true, wickAuthority: scope.authority, project: row.project } });
+  }
+
+  toggle(cx) {
+    const block = findNode(layout(), BLOCK);
+    const scope = this.scope;
+    if (!block || !scope || !this.current(scope) || !active()) return;
+    const height = block.size?.px ?? DEFAULT_HEIGHT;
+    if (!this.folded) this.expandedHeight = height > HEADER_HEIGHT ? height : DEFAULT_HEIGHT;
+    this.folded = !this.folded;
+    run("layout.resize", { id: BLOCK, px: this.folded ? HEADER_HEIGHT : this.expandedHeight ?? DEFAULT_HEIGHT });
+    if (!this.folded) this.load(scope, cx);
+    cx.notify();
+  }
+
+  render(t, narrow) {
+    const height = findNode(layout(), BLOCK)?.size?.px ?? DEFAULT_HEIGHT;
+    if (height !== this.layoutHeight) {
+      this.layoutHeight = height;
+      this.folded = height <= HEADER_HEIGHT;
+    }
+    // A layout change can precede the next timer tick. Do not render old rows during that gap.
+    if (this.scope && !sameWickAuthority(this.scope.authority, layoutWickAuthority())) {
+      this.scope = null;
+      this.authority = null;
+    }
+    const scope = this.scope && this.current(this.scope) ? this.scope : null;
+    const label = `${this.folded ? "Expand" : "Collapse"} ${TITLE}`;
+    const header = button(t, "wick-fold", label, cx => this.toggle(cx)).h(HEADER_HEIGHT).w_full().px(narrow ? 0 : 8)
+      .disabled(!scope).tab_stop(Boolean(scope)).justify_center()
+      .child(icon(this.folded ? "chevron-right" : "chevron-down", 11));
+    if (!scope) header.tooltip("Recommendations aren’t enabled on this device.");
+    if (!narrow) header.justify_between()
+      .child(div().flex_1().min_w(0).truncate().px(6).text_size(12).font_semibold().child(TITLE));
+    const panel = v_flex().size_full().min_h(0).bg(t.chrome).child(header);
+    if (this.folded) return panel;
+
+    const list = v_flex().id("wick-previews").flex_1().min_h(0)
+      .px(narrow ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover");
+    if (narrow) list.items_center();
+    for (const row of scope?.rows ?? []) {
+      const item = button(t, `wick-preview-${row.project}`, `${row.project}: ${row.title}`,
+        () => this.open(scope, row)).tooltip(`${row.project}: ${row.title}`);
+      list.child(narrow ? item.w(36).justify_center().child(row.project[0].toUpperCase()) :
+        item.w_full().h(38).px(7).child(v_flex().min_w(0).flex_1()
+          .child(text(t, row.project, t.muted).truncate())
+          .child(text(t, row.title).truncate())));
+    }
+    if (!narrow) {
+      const message = !scope ? "Recommendations aren’t enabled on this device." :
+        scope.failed ? "Couldn’t read some recommendations." :
+        !scope.rows ? "Loading recommendations…" : !scope.rows.length ? "No recommendations yet." : null;
+      if (message) list.child(text(t, message, t.muted).px(6).py(3));
+    }
+    return panel.child(list);
+  }
+}
+
+export class WickDetail {
+  constructor(options, cx) {
+    this.project = options.project;
+    this.overlay = options.overlay;
+    this.scrollFocus = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
+    const authority = layoutWickAuthority();
+    if (!authority || !wickProject(this.project) || !sameWickAuthority(authority, options.wickAuthority)) return;
+    this.authority = authority;
+    this.cli = wickCli(authority, () => this.current());
+    this.timer = cx.timer.every(1_000, cx => {
+      if (this.current()) return;
+      this.cancel();
+      cx.notify();
+    });
+    cx.spawn(async cx => {
+      try {
+        const answer = await this.cli.latest(this.project);
+        if (!this.current()) return;
+        this.answer = answer;
+      } catch {
+        if (!this.current()) return;
+        this.loadFailed = true;
+      }
+      cx.notify();
+      if (this.answer) this.scheduleInitialFocus(cx);
+    });
+  }
+
+  scheduleInitialFocus(cx) {
+    // The native dialog frame claims focus as it opens. Use a foreground timer
+    // to hand it to the answer after the scroll region has been described.
+    this.initialFocus = cx.timer.every(INITIAL_FOCUS_INTERVAL, () => {
+      if (!this.current() || !active() || this.selected) {
+        this.cancelInitialFocus();
+        return;
+      }
+      if (!this.answerRendered) return;
+      this.cancelInitialFocus();
+      if (!this.scrollFocus.is_focused()) this.scrollFocus.focus();
+    });
+  }
+
+  cancelInitialFocus() {
+    this.initialFocus?.cancel();
+    this.initialFocus = null;
+  }
+
+  current() {
+    if (this.closed || !this.authority) return false;
+    if (visible() && sameWickAuthority(this.authority, layoutWickAuthority())) return true;
+    this.closed = true;
+    this.answer = null;
+    this.selected = null;
+    this.scrollTarget = undefined;
+    return false;
+  }
+
+  cancel() {
+    this.closed = true;
+    this.answer = null;
+    this.selected = null;
+    this.timer?.cancel();
+    this.cancelInitialFocus();
+  }
+
+  openIssue(id, cx) {
+    if (!this.current() || !this.answer?.issueIds.includes(id) || this.selected) return;
+    this.cancelInitialFocus();
+    const selection = { id };
+    this.selected = selection;
+    this.scrollTarget = undefined;
+    cx.notify();
+    cx.spawn(async cx => {
+      let issue;
+      try { issue = await this.cli.issue(this.project, id); } catch {}
+      if (this.selected !== selection || !this.current()) return;
+      selection.issue = issue ?? null;
+      cx.notify();
+    });
+  }
+
+  scrollByKey(event, cx) {
+    // Avoid consuming shortcuts or arrow keys on focused issue links.
+    if (!this.scrollFocus.is_focused()) return;
+    const key = event.keystroke;
+    const up = key === "up" || key === "pageup";
+    if (!up && key !== "down" && key !== "pagedown") return;
+    const { height: viewport } = this.scroll.viewport_size();
+    if (!viewport) return;
+    const offset = this.scroll.offset().y;
+    const maxOffset = Math.max(0, this.scroll.content_size().height - viewport);
+    const step = key.startsWith("page") ? viewport : SCROLL_LINE;
+    const target = Math.max(0, Math.min(maxOffset, offset + (up ? -step : step)));
+    if (target !== offset) {
+      // Plain scroll handles expose minimal reveal, not a writable offset. Put the
+      // direct, out-of-flow target at the requested leading or trailing edge.
+      this.scrollTarget = up ? target : target + viewport - 1;
+      this.scroll.scroll_to_item(0);
+      cx.notify();
+    }
+    cx.stop_propagation();
+  }
+
+  render(t) {
+    const current = this.current();
+    const selected = current ? this.selected : null;
+    const title = selected?.id ?? TITLE;
+    const header = h_flex().flex_none().items_center().justify_between()
+      .child(div().font_semibold().child(title));
+    if (typeof this.overlay === "string") {
+      header.child(button(t, "wick-close", "Close", () => {
+        this.cancelInitialFocus();
+        closeOverlay(this.overlay);
+      }).px(8).child("Close"));
+    }
+    const body = v_flex().id(selected ? "wick-issue-detail" : "wick-answer").flex_1().min_h(0)
+      .relative().overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+      .track_focus(this.scrollFocus).tab_stop(true).role("scroll_view")
+      .accessibility_label(selected ? "Issue details" : "Recommendation")
+      .border(1).border_color("#00000000").focus(s => s.border_color(t.accent))
+      .on_mouse_down("left", () => this.cancelInitialFocus())
+      .on_size_change((_size, cx) => {
+        if (this.scrollTarget === undefined) return;
+        this.scrollTarget = undefined;
+        cx.notify();
+      })
+      .on_key_down((event, cx) => this.scrollByKey(event, cx));
+    body.child(div().id("wick-scroll-target").absolute().left(0).top(this.scrollTarget ?? 0).size(1));
+    if (selected) {
+      if (selected.issue) {
+        const { name, status, priority, blocked, description, notes } = selected.issue;
+        body.child(text(t, displayText(name)).font_semibold().whitespace_normal())
+          .child(text(t, [status, priority, blocked ? "Blocked" : null].filter(Boolean).join(" · "), t.muted))
+          .children(prose(t, description));
+        if (notes) body.children(prose(t, notes));
+      } else body.child(text(t, selected.issue === null ? "Couldn’t read this issue." : "Loading issue…", t.muted));
+    } else if (current && this.answer) {
+      this.answerRendered = true;
+      body.children(prose(t, this.answer.text));
+      if (this.answer.issueIds.length) body.child(text(t, "Issues", t.muted).mt(8).font_semibold());
+      for (const id of this.answer.issueIds) {
+        body.child(button(t, `wick-link-${id}`, `Open issue ${id}`,
+          cx => this.openIssue(id, cx)).px(8).text_color(t.accent).child(id));
+      }
+    } else {
+      body.child(text(t, !current ? "This recommendation is no longer available." :
+        this.loadFailed ? "Couldn’t read the recommendation." :
+        this.answer === null ? "No recommendation yet." : "Loading recommendation…", t.muted));
+    }
+    const panel = v_flex().size_full().min_h(0).px(16).py(12).gap(8).bg(t.background)
+      .child(header).child(body);
+    if (selected) panel.child(button(t, "wick-back", "Back to recommendation", cx => {
+      this.selected = null;
+      this.scrollTarget = undefined;
+      cx.notify();
+    }).px(8).child("Back to recommendation"));
+    return panel;
+  }
+}

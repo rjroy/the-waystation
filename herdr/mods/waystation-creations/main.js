@@ -11,12 +11,17 @@ import { ObservationSidebar } from "./observation-sidebar.js";
 import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { WickDetail, WickSidebar } from "./wick-sidebar.js";
 
 export default class SheetSide extends View {
   init(_props, cx) {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     const persist = !checking();
+    if (options?.wickDialog === true) {
+      if (persist) this.wickDetail = new WickDetail(options, cx);
+      return;
+    }
     if (options?.observationDialog === true) {
       this.part = "observations";
       const authority = persist && observationAuthority(options, window()?.platform);
@@ -32,6 +37,8 @@ export default class SheetSide extends View {
     this.part = options?.part ?? "spaces";
     if (this.part === "observation-sidebar") {
       if (persist) this.observationSidebar = new ObservationSidebar(cx);
+    } else if (this.part === "wick-sidebar") {
+      if (persist) this.wickSidebar = new WickSidebar(cx);
     } else if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist, known => this.linkedProjects?.invalidateUnavailableRoutes(known));
       this.scroll = ScrollHandle.new();
@@ -218,6 +225,7 @@ export default class SheetSide extends View {
   render() {
     const t = theme();
     if (this.menu) return this.menu.render(t);
+    if (this.wickDetail) return this.wickDetail.render(t);
     if (this.part === "observations") return this.observations?.render(t) ?? div().size_full();
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
@@ -226,6 +234,7 @@ export default class SheetSide extends View {
     if (this.part === "top") rememberWidth(root, node);
     switch (this.part) {
       case "observation-sidebar": return this.observationSidebar?.render(t, root, narrow) ?? div().size_full();
+      case "wick-sidebar": return this.wickSidebar?.render(t, narrow) ?? div().size_full();
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow);
       case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
@@ -236,5 +245,7 @@ export default class SheetSide extends View {
   close() {
     this.observationSidebar?.cancel();
     this.observations?.cancel();
+    this.wickSidebar?.cancel();
+    this.wickDetail?.cancel();
   }
 }
