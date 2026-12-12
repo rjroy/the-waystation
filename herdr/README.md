@@ -18,19 +18,30 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   automatically. They stay in the same list after their last matching Space
   closes.
 - **Observations** is a dedicated section below Possibilities with its own `+`
-  capture action. It shows at most eight notes total across registered
-  Creations, with project rows; clicking a note opens its full, exact detail
-  even if the preview is shortened. Browse a Creation's list for more.
+  capture action, which works even when its heading is folded. It shows at
+  most eight notes across registered Creations; clicking a preview opens
+  the full note. Use **Browse all** when more notes are available.
   On the Linux authority, capture uses the verified focused checkout root or
   an explicit registered-project chooser. The approved local actions do not
   start or contact an agent. There is no Paused group.
 - **What’s next?** is a collapsible section below Observations. It shows one
   preview per project with a saved Wick answer. Open a preview to read the
   full answer. Opening the section or a preview does not ask Wick to run again.
+  Without a Wick configuration, the section starts folded. If it becomes
+  unavailable while open, you can still fold it without making a Wick request.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
   opens idle pane agents and lets you unpin pinned rows. These controls need
   no Waystation service, telemetry, or separate activity store.
+
+The divider between **Creations** and activity adjusts their relative share of
+the available height. Drag the divider above **Observations** or **What’s next?**
+to resize just that section against the space above it. Click the section
+heading or activate it with the keyboard to fold it to the header, freeing
+room above it. Reopening restores that layout's last usable expanded height.
+Dragging almost shut folds the section rather than leaving a clipped row.
+The headings stay reachable in the folded rail, and capture, row, and pin
+actions are separate from folding.
 
 ## Customizing Creations
 
@@ -214,6 +225,9 @@ herdr/
       activity.js
       main.js
       mod.json
+      icons/
+        inbox.svg
+        play.svg
     waystation-chrome/
       main.js
       mod.json
@@ -261,12 +275,8 @@ root. Install all three mods before the layout.
 
 ```bash
 mkdir -p "$HERDR_APP_HOME/layouts" \
-         "$HERDR_APP_HOME/mods/waystation-activity" \
          "$HERDR_APP_HOME/mods/waystation-chrome/fonts"
-cp -f herdr/mods/waystation-activity/activity.js \
-      herdr/mods/waystation-activity/main.js \
-      herdr/mods/waystation-activity/mod.json \
-      "$HERDR_APP_HOME/mods/waystation-activity/"
+cp -rf -- herdr/mods/waystation-activity "$HERDR_APP_HOME/mods/"
 cp -f herdr/mods/waystation-chrome/main.js \
       herdr/mods/waystation-chrome/mod.json \
       herdr/mods/waystation-chrome/approved-a5.svg \
@@ -300,7 +310,11 @@ herdr-app shot "$sandbox/waystation-expanded.png"
 
 Exercise both activity sections with disposable local agents, then fold the
 sidebar and capture a second frame with `herdr-app shot "$sandbox/waystation-rail.png"`.
-Check that clicks open the exact terminal, viewed completions leave Ready
+At the default 268 px and at a narrower width, check that headings, counts,
+and actions remain readable. Drag the dividers above Observations and
+What’s next? separately, fold and reopen each heading, then switch layouts
+and back to check that the heights are restored. Check that clicks open the
+exact terminal, viewed completions leave Ready
 for you, and the rail restores the previous width. Confirm Creations retains
 the stock Spaces operations and that search, the header, and an ordinary shell
 still work. Switch to `main` and check that it still shows **Spaces**. Local
@@ -325,20 +339,17 @@ node --experimental-vm-modules --test herdr/tests/waystation-sidebar.test.mjs
 
 For an **installed profile update**, do not repeat the fresh-profile layout
 copy: that would overwrite live layout properties. First confirm the
-[reader-first rollout guard](../README.md#observation-reader-rollout). Stage
-the new mod files from the manifest in a sandbox or separate staging directory,
-then run `herdr-app check` on the staged mod before copying the checked mod
-files into the installed `mods/waystation-creations/` directory.
-
-Before editing the installed layout, back it up using the
-[migration backup](#migrate-an-existing-custom-profile) procedure. Merge only
-the new `observations` block from the checked-in layout into the live
-`sidebar-lists.children`, immediately after `agents`. Preserve every other live
-layout property, including the `spaces` props (`creationCli` and
-`creationStore`), other user settings, selected layout, and Herdr session/state
-files. Validate the merged layout before switching the live window. Keep the
-existing checkout-recognition opt-in; do not replace it with the checked-in
-layout or copy the sandbox store into the live authority store.
+[reader-first rollout guard](../README.md#observation-reader-rollout). Use the
+[standalone installer](../docs/waystation-installer.md) and review its Herdr
+plan before applying it. The installer moves the consecutive `spaces`,
+`agents`, and `observations` blocks of a standard flat `sidebar-lists` into
+the weighted `sidebar-upper` column. It keeps `wick` immediately after that
+column, adding it if missing without enabling it. Existing block sizes,
+`spaces` props (including authority configuration), other layout properties,
+and Herdr session and state files are preserved. If the installer rejects
+your custom layout as ambiguous, back it up using the
+[migration backup](#migrate-an-existing-custom-profile) procedure and reconcile
+the sidebar structure in a sandbox before updating it.
 
 On Herdr-app 0.1.21, a running window may see the copied layout before
 it discovers the new mod. If `status` reports `no mod folder` despite
@@ -434,7 +445,8 @@ Rights and licenses:
 - Source Sans 3 and IM FELL English SC are licensed under the SIL Open
   Font License 1.1; the full license texts ship alongside the fonts as
   `OFL-*.txt` above and travel with any copy of the mod folder.
-- No new artwork was generated for this slice.
+- The section glyphs in the two mods' `icons/` directories are local interface
+  artwork, not alternatives to the A.5 mark.
 
 ## Attribution (Herdr-derived layout/mod source)
 

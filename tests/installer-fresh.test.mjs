@@ -34,19 +34,27 @@ function writeArtifact(path, marker) {
     write(join(path, "app", entry), `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
-  const block = (id, part) => ({ id, type: "block", content: { mod: "waystation-creations", props: { part } } });
+  const block = (id, part, size) => ({ id, type: "block", size,
+    content: { mod: "waystation-creations", props: { part } } });
   write(join(path, "herdr/layouts/waystation.json"), JSON.stringify({
     id: "root", type: "row", children: [{ id: "sidebar-lists", type: "column",
-      children: [block("spaces", "spaces"), block("observations", "observation-sidebar"), block("wick", "wick-sidebar")] }],
+      children: [
+        { id: "sidebar-upper", type: "column", size: { weight: 1 }, children: [
+          block("spaces", "spaces", { weight: 1 }),
+          { id: "agents", type: "block", size: { weight: 1 }, content: { mod: "waystation-activity" } },
+          block("observations", "observation-sidebar", { px: 168 }),
+        ] },
+        block("wick", "wick-sidebar", { px: 32 }),
+      ] }],
   }));
   const files = {
-    "waystation-activity": ["activity.js"],
+    "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
     "waystation-chrome": ["approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
       "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
       "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf"],
     "waystation-creations": ["LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js",
       "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-      "wick-cli.js", "wick-sidebar.js"],
+      "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg"],
   };
   for (const [mod, assets] of Object.entries(files)) {
     for (const file of ["mod.json", "main.js", ...assets]) write(join(path, "herdr/mods", mod, file), `fixture: ${file}`);
@@ -215,6 +223,8 @@ for (const existingConfig of [false, true]) {
       assert.ok(lstatSync(layout).isFile(), "Herdr must publish after service readiness");
       const asset = join(f.herdrHome, "mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf");
       assert.equal(lstatSync(asset).nlink, 1, "a new published binary must have a single link");
+      const icon = "mods/waystation-activity/icons/inbox.svg";
+      assert.deepEqual(readFileSync(join(f.herdrHome, icon)), readFileSync(join(f.artifact, "herdr", icon)));
     }
 
     const installed = snapshot(f.dir);
@@ -236,6 +246,7 @@ for (const existingConfig of [false, true]) {
     else {
       assert.equal(lstatSync(f.openCodeConfig, { throwIfNoEntry: false }), undefined);
       assert.equal(lstatSync(layout, { throwIfNoEntry: false }), undefined);
+      assert.equal(lstatSync(join(f.herdrHome, "mods/waystation-activity/icons/inbox.svg"), { throwIfNoEntry: false }), undefined);
     }
   });
 }

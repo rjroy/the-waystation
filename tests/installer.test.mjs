@@ -323,6 +323,9 @@ function stageFixture(t) {
   mkdirSync(releaseDir, { mode: 0o700 });
   const activity = join(f.artifact, "herdr/mods/waystation-activity/activity.js");
   write(activity, "export const fixtureActivity = 'first';\n");
+  for (const name of ["inbox", "play"]) {
+    write(join(dirname(activity), "icons", `${name}.svg`), `<svg id="${name}"/>\n`);
+  }
   const chrome = join(f.artifact, "herdr/mods/waystation-chrome");
   write(join(chrome, "approved-a5.svg"), '<svg xmlns="http://www.w3.org/2000/svg"/>\n');
   for (const name of [
@@ -335,6 +338,9 @@ function stageFixture(t) {
     "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js",
     "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
   ]) write(join(creations, name), `Fixture file: ${name}\n`);
+  for (const name of ["cube", "binoculars", "compass-star"]) {
+    write(join(creations, "icons", `${name}.svg`), `<svg id="${name}"/>\n`);
+  }
   const dependency = join(f.artifact, "app/node_modules/fixture-dep/bin/fixture.js");
   write(dependency, "#!/usr/bin/env node\nprocess.exit(99);\n", 0o700);
   const shim = join(f.artifact, "app/node_modules/.bin/fixture");

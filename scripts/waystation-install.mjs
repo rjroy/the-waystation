@@ -14,7 +14,7 @@ const appExports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
 const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations"];
 const layout = "layouts/waystation.json";
 const modAssets = {
-  "waystation-activity": ["activity.js"],
+  "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
     "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
     "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
@@ -23,7 +23,7 @@ const modAssets = {
   "waystation-creations": [
     "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-    "wick-cli.js", "wick-sidebar.js",
+    "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
 };
 const herdrFiles = [

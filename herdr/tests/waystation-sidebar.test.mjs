@@ -12,6 +12,13 @@ const layout = JSON.parse(await readFile(resolve(root, "layouts/waystation.json"
 function find(node, id) {
   return node.id === id ? node : node.children?.map(n => find(n, id)).find(Boolean);
 }
+function findParent(node, id) {
+  if (node.children?.some(child => child.id === id)) return node;
+  return node.children?.map(child => findParent(child, id)).find(Boolean);
+}
+function layoutBlocks(node) {
+  return node.type === "block" ? [node] : node.children?.flatMap(layoutBlocks) ?? [];
+}
 const block = find(layout, "agents");
 const mod = block?.content?.mod;
 const custom = mod && mod !== "sheet-side" && mod !== "agents";
@@ -24,13 +31,30 @@ test("the Waystation layout binds its own header and activity mods", () => {
   assert.equal(find(layout, "sidebar-top")?.content?.mod, "sheet-side");
   assert.equal(find(layout, "spaces")?.content?.mod, "waystation-creations");
   assert.equal(find(layout, "spaces")?.content?.props?.part, "spaces");
-  const lists = find(layout, "sidebar-lists")?.children ?? [];
-  const agentsIndex = lists.findIndex(node => node.id === "agents");
+  const sections = layoutBlocks(find(layout, "sidebar-lists"));
+  const agentsIndex = sections.findIndex(node => node.id === "agents");
   assert.ok(agentsIndex >= 0);
-  assert.equal(lists[agentsIndex + 1]?.id, "observations");
-  assert.equal(lists[agentsIndex + 1]?.content?.mod, "waystation-creations");
-  assert.equal(lists[agentsIndex + 1]?.content?.props?.part, "observation-sidebar");
+  assert.deepEqual(sections.slice(agentsIndex + 1, agentsIndex + 3).map(node => node.id), ["observations", "wick"]);
+  assert.equal(find(layout, "observations")?.content?.mod, "waystation-creations");
+  assert.equal(find(layout, "observations")?.content?.props?.part, "observation-sidebar");
+  assert.equal(find(layout, "wick")?.content?.mod, "waystation-creations");
+  assert.equal(find(layout, "wick")?.content?.props?.part, "wick-sidebar");
   assert.equal(find(layout, "sidebar-footer")?.content?.mod, "sheet-side");
+});
+
+test("the dividers above Observations and What's next? resize their fixed panels", () => {
+  for (const id of ["observations", "wick"]) {
+    const parent = findParent(layout, id);
+    assert.equal(parent?.type, "column", `${id}: the divider changes height`);
+    assert.notEqual(parent.resizable, false, `${id}: the divider's parent allows resizing`);
+    const index = parent.children.findIndex(child => child.id === id);
+    const preceding = parent.children[index - 1];
+    const panel = parent.children[index];
+    assert.ok(Number.isFinite(panel.size?.px) && panel.size.px > 0, `${id}: the panel has fixed pixel height`);
+    // Herdr resizes the first fixed child at a divider, so the preceding child must be weighted.
+    assert.ok(preceding?.size?.weight > 0 && preceding.size.px === undefined,
+      `${id}: the preceding sibling must yield to the fixed panel`);
+  }
 });
 
 test("the agent area is replaced rather than retaining the generic Agents list", () => {
@@ -39,7 +63,7 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 
 function makeElement() {
   const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null,
-    tabStop: false, focusHandle: null, keyDown: null };
+    tabStop: false, focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -226,6 +250,38 @@ async function host(state, target = mod) {
   return { view, calls, clipboard, cx, settle, tick };
 }
 
+test("expanded Waystation sidebar headings show five distinct section icons", async () => {
+  const state = { liveCreations: true, agents: [], terminals: [], spaces: [], machines: [] };
+  const [creations, activity, observations, wick] = await Promise.all(
+    ["spaces", "agents", "observations", "wick"].map(id => {
+      const { mod, props } = find(layout, id).content;
+      return host({ ...state, creationProps: props }, mod);
+    }),
+  );
+  const activityTree = activity.view.render();
+  const sections = [
+    [creations.view.render(), "Creations", "New creation"],
+    [activityTree, "Ready for you", "Ready for you"],
+    [activityTree, "Possibilities", "Possibilities"],
+    [observations.view.render(), "Observations", "observations"],
+    [wick.view.render(), "What's next?", "What's next?"],
+  ];
+  const normalize = text => text.replaceAll("’", "'");
+  const icons = sections.map(([tree, title, control]) => {
+    // A row icon or a section's fold/add affordance cannot stand in for its heading icon.
+    const heading = elements(tree, node => normalize(text(node)).includes(title)
+      && elements(node, child => typeof child.click === "function"
+        && normalize(child.label ?? "").toLowerCase().includes(control.toLowerCase())).length > 0).at(-1);
+    assert.ok(heading, `expected ${title} beside its heading control`);
+    const paths = elements(heading, node => typeof node.svgPath === "string")
+      .map(node => node.svgPath)
+      .filter(path => !/(?:^|\/)(?:plus|chevron-[^/]+)\.svg$/.test(path));
+    assert.equal(paths.length, 1, `expected a section icon for ${title}`);
+    return paths[0];
+  });
+  assert.equal(new Set(icons).size, sections.length, "each visible heading uses its own icon");
+});
+
 test("Creations retains native space creation and routes menus to its own copy", async () => {
   const state = { agents: [], terminals: [], spaces: [], machines: [] };
   const { view, calls } = await host(state, "waystation-creations");
@@ -242,9 +298,14 @@ test("Creations retains native space creation and routes menus to its own copy",
   assert.equal(calls.at(-1)?.args?.mod, "waystation-creations");
   assert.equal(calls.at(-1)?.args?.props?.space, "space-1");
   const rail = structuredClone(layout);
-  find(rail, "sidebar").size.px = 44;
+  const sidebar = find(rail, "sidebar");
+  sidebar.size.px = sidebar.min;
   state.layout = rail;
-  assert.ok(clickable(view.render(), "New creation"), "add control remains accessible on the rail");
+  const railAdd = clickable(view.render(), "New creation");
+  assert.equal(railAdd?.label, "New creation", "add control remains accessible on the rail");
+  const before = calls.length;
+  railAdd.click();
+  assert.deepEqual(calls.slice(before).map(call => call.command), ["space.new"]);
 });
 
 const repo = { project: "orchard", systemId: "linux-core", folder: "/checkout/orchard" };
@@ -301,7 +362,7 @@ test("Observation opens an accessible dialog from its expanded and folded sideba
         find(rail, "sidebar").size.px = 44;
         h.state.layout = rail;
       }
-      const action = clickable(h.view.render(), "Observation");
+      const action = clickable(h.view.render(), "+ Observation");
       assert.ok(action, "Observation must be an accessible actionable control");
       assert.match(action.label ?? "", /observation/i);
       await action.click({}, h.cx);
@@ -314,6 +375,31 @@ test("Observation opens an accessible dialog from its expanded and folded sideba
   }
 });
 
+test("the visible Observations heading folds its rows without taking over capture", async () => {
+  const h = await observationHost();
+  const section = find(h.state.layout, "observations");
+  const expanded = h.view.render();
+  assert.ok(clickable(expanded, h.issue.name), "start with a visible preview");
+  const fold = elements(expanded, node => node.click && /^collapse observations$/i.test(node.label ?? ""))[0];
+  assert.ok(fold?.tabStop && !fold.isDisabled, "the heading is an accessible fold control");
+  assert.match(text(fold), /\bObservations\b/, "the visible title belongs to the fold control");
+  const expandedAdd = clickable(expanded, "+ Observation");
+  assert.ok(expandedAdd && !elements(fold, node => node === expandedAdd).length,
+    "capture is not nested in the heading control");
+  await clickRow(h, fold);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id, args?.px]),
+    [["layout.resize", section.id, section.min]], "the heading folds without opening capture");
+
+  section.size.px = section.min;
+  const folded = h.view.render();
+  assert.equal(clickable(folded, h.issue.name), null);
+  const add = clickable(folded, "+ Observation");
+  assert.ok(add, "capture stays available when the section is folded");
+  await clickRow(h, add);
+  assert.deepEqual(h.calls.slice(1).map(call => [call.command, call.args?.kind, call.args?.props?.observationDialog]),
+    [["overlay", "dialog", true]], "capture opens only its own dialog");
+});
+
 test("Observation does not grant CLI authority without trusted Linux opt-in", async t => {
   for (const [name, platform, options] of [
     ["Windows", "windows", { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
@@ -323,7 +409,7 @@ test("Observation does not grant CLI authority without trusted Linux opt-in", as
     await t.test(name, async () => {
       const h = await observationHost({ platform, options });
       await h.tick(1_000);
-      const action = clickable(h.view.render(), "Observation");
+      const action = clickable(h.view.render(), "+ Observation");
       if (action) {
         await action.click({}, h.cx);
         await h.settle();
@@ -562,7 +648,7 @@ test("Unknown create outcome remains visible after the observation authority cha
 
 test("Observation dialog obtains registered projects and loads selected observation details through CLI", async () => {
   const h = await observationHost();
-  const action = clickable(h.view.render(), "Observation");
+  const action = clickable(h.view.render(), "+ Observation");
   assert.ok(action, "expected Observation action");
   await action.click({}, h.cx);
   await h.settle();
@@ -1095,12 +1181,11 @@ async function wickHost({ configured = true, includeUnmappedProject = false } = 
   const socket = "/tmp/waystation fixture.sock";
   spaces.content.props = { ...spaces.content.props, creationCli: cli, creationStore: store };
   if (configured) spaces.content.props.wickSocket = socket;
-  const lists = find(configuredLayout, "sidebar-lists").children;
-  const observations = lists.findIndex(node => node.id === "observations");
-  assert.ok(observations >= 0, "the sidebar includes Observations");
-  const section = lists[observations + 1];
-  assert.equal(section?.content?.mod, "waystation-creations", "What's next? must be a Creations section immediately below Observations");
-  assert.notEqual(section.content.props?.part, lists[observations].content.props.part,
+  const observations = find(configuredLayout, "observations");
+  assert.ok(observations, "the sidebar includes Observations");
+  const section = find(configuredLayout, "wick");
+  assert.equal(section?.content?.mod, "waystation-creations", "What's next? must be a Creations section");
+  assert.notEqual(section.content.props?.part, observations.content.props.part,
     "What's next? is independent from the Observations section");
   // Configured scenarios start with a previously expanded section.
   if (configured && section.size.px <= section.min) section.size.px = section.min + 100;
@@ -1256,6 +1341,210 @@ test("What's next? below Observations collapses and restores its project preview
   assertPreviews(reopened, fresh);
   assert.ok(invocations.some(call => call.read === "inventory"), "previews use the local project inventory");
   assertWickReadsOnly(h, { resizes: [section.min, expandedHeight] });
+});
+
+test("What's next? keeps its fold control and preview navigation on the sidebar rail", async () => {
+  const h = await wickHost();
+  const { sidebar, state, heading, section } = h;
+  const rail = find(state.layout, "sidebar");
+  rail.size.px = rail.min;
+
+  const expandedHeight = section.size.px;
+  const collapse = heading(sidebar.view.render());
+  assert.ok(collapse?.tabStop && !collapse.isDisabled, "the rail fold control is keyboard reachable");
+  await clickRow(sidebar, collapse);
+  section.size.px = section.min;
+  const folded = sidebar.view.render();
+  assert.equal(actionableRows(folded, wickOpening).length, 0, "folding hides the rail preview");
+
+  const expand = heading(folded);
+  assert.ok(expand?.tabStop && !expand.isDisabled, "the rail can reopen the section");
+  await clickRow(sidebar, expand);
+  section.size.px = expandedHeight;
+  await sidebar.settle();
+  const preview = actionableRows(sidebar.view.render(), wickOpening)[0];
+  assert.ok(preview?.tabStop && !preview.isDisabled, "the reopened rail preview is keyboard reachable");
+  await clickRow(sidebar, preview);
+  const opened = sidebar.calls.at(-1);
+  assert.equal(opened?.command, "overlay");
+  assert.equal(opened.args.kind, "dialog");
+  assert.equal(opened.args.props?.project, repo.project);
+  assertWickReadsOnly(h, { resizes: [section.min, expandedHeight] });
+});
+
+test("Observations and What's next? restore resized heights across folded remounts per layout", async () => {
+  const observations = await observationHost();
+  const wick = await wickHost();
+  const sections = [
+    { id: "observations", state: observations.state, heights: [221, 263] },
+    { id: "wick", state: wick.state, heights: [239, 281] },
+  ];
+  const profiles = [
+    { name: "waystation", divider: false },
+    { name: "another-profile", divider: true },
+  ];
+  const shared = {};
+  const storage = new Map();
+  const mount = async (state, name, layout, id) => {
+    shared.layout = name;
+    const mounted = { ...state, layout, shared, storage, onSharedWrite: (key, value) => { shared[key] = value; } };
+    return { ...await host(mounted, find(layout, id).content.mod), mounted };
+  };
+  const nativeResize = (h, id, height) => {
+    const snapshot = structuredClone(h.mounted.layout);
+    find(snapshot, id).size.px = height;
+    h.mounted.layout = snapshot;
+    return visit(h, 1);
+  };
+  const toggle = (tree, verb) => elements(tree, node => node.click && node.label?.startsWith(`${verb} `))[0];
+  const resizeCalls = h => h.calls.filter(call => call.command === "layout.resize")
+    .map(({ args }) => [args.id, args.px]);
+  const folded = [];
+
+  for (const [index, { name, divider }] of profiles.entries()) {
+    for (const { id, state, heights } of sections) {
+      const section = find(state.layout, id);
+      const first = await mount(state, name, state.layout, id);
+      await visit(first, 1);
+      const height = heights[index];
+      const resized = await nativeResize(first, id, height);
+      if (!divider) {
+        const collapse = toggle(resized, "Collapse");
+        assert.ok(collapse, `${id}: the user-resized section can be folded`);
+        await clickRow(first, collapse);
+      }
+      // Native divider dragging updates layout directly without clicking the heading.
+      await nativeResize(first, id, section.min);
+      assert.deepEqual(resizeCalls(first), divider ? [] : [[id, section.min]], `${id}: ${name} fold path`);
+      first.view.close?.();
+      folded.push({ id, state, name, snapshot: first.mounted.layout, height });
+    }
+  }
+
+  for (const { id, state, name, snapshot, height } of folded) {
+    const remounted = await mount(state, name, structuredClone(snapshot), id);
+    const expand = toggle(await visit(remounted, 1), "Expand");
+    assert.ok(expand?.tabStop && !expand.isDisabled, `${id}: ${name} remount keeps the section folded and usable`);
+    await clickRow(remounted, expand);
+    assert.deepEqual(resizeCalls(remounted), [[id, height]], `${id}: ${name} restores its user-resized height`);
+  }
+});
+
+test("both panels remember a native resize and divider collapse before the next timer poll", async t => {
+  const observations = await observationHost();
+  const wick = await wickHost();
+  for (const [id, h, state] of [["observations", observations, observations.state], ["wick", wick.sidebar, wick.state]]) {
+    await t.test(id, async () => {
+      const resized = structuredClone(state.layout);
+      find(resized, id).size.px = 221;
+      state.layout = resized;
+      h.view.render();
+
+      // Deliver both native layout snapshots without advancing the mock clock.
+      const folded = structuredClone(resized);
+      const panel = find(folded, id);
+      panel.size.px = panel.min;
+      state.layout = folded;
+      const expand = elements(h.view.render(), node => node.click && node.label?.startsWith("Expand "))[0];
+      assert.ok(expand?.tabStop && !expand.isDisabled, "the divider collapse leaves the heading usable");
+      const before = h.calls.length;
+      await clickRow(h, expand);
+      assert.deepEqual(h.calls.slice(before).map(({ command, args }) => [command, args?.id, args?.px]),
+        [["layout.resize", id, 221]], "reopening restores the resize observed before the collapse");
+    });
+  }
+});
+
+test("near-closed divider releases snap to header height once and keep the usable height", async t => {
+  const observations = await observationHost();
+  const wick = await wickHost();
+  for (const [id, h, state, sliver, preview] of [
+    ["observations", observations, observations.state, 60, observations.issue.name],
+    ["wick", wick.sidebar, wick.state, 67, wickOpening],
+  ]) {
+    await t.test(id, async () => {
+      const nativeHeight = px => {
+        const snapshot = structuredClone(state.layout);
+        find(snapshot, id).size.px = px;
+        state.layout = snapshot;
+      };
+      const resizes = () => h.calls.filter(call => call.command === "layout.resize")
+        .map(({ args }) => [args.id, args.px]);
+      nativeHeight(221);
+      assert.ok(clickable(await visit(h, 1), preview), "the prior usable height displays the preview");
+
+      nativeHeight(sliver);
+      assert.equal(clickable(await visit(h, 2), preview), null, "the divider release hides the preview");
+      assert.deepEqual(resizes(), [[id, 32]], "polls must request just one snap before native applies it");
+
+      nativeHeight(32);
+      h.view.render();
+      nativeHeight(sliver);
+      await visit(h, 2);
+      assert.deepEqual(resizes(), [[id, 32], [id, 32]],
+        "a second identical release after a rendered commit snaps once, even before the next poll");
+
+      nativeHeight(32);
+      const folded = await visit(h, 1);
+      assert.deepEqual(resizes(), [[id, 32], [id, 32]], "a settled header height needs no more writes");
+      const expand = elements(folded, node => node.click && node.label?.startsWith("Expand "))[0];
+      assert.ok(expand, "the snapped panel remains expandable");
+      await clickRow(h, expand);
+      assert.deepEqual(resizes(), [[id, 32], [id, 32], [id, 221]], "the slivers do not overwrite the prior usable height");
+    });
+  }
+});
+
+test("What's next? reopens to a usable height when a custom minimum makes the default too short", async () => {
+  const wick = await wickHost();
+  const custom = structuredClone(wick.state.layout);
+  const panel = find(custom, "wick");
+  panel.min = panel.size.px = 100;
+  panel.max = 160;
+  // Mount directly into the folded layout, with no remembered expanded height.
+  const h = await host({ ...wick.state, layout: custom, storage: new Map() }, panel.content.mod);
+  const expand = wick.heading(await visit(h, 1));
+  assert.ok(expand?.tabStop && !expand.isDisabled && expand.label.startsWith("Expand "));
+  await clickRow(h, expand);
+  const resize = h.calls.find(call => call.command === "layout.resize");
+  assert.equal(resize?.args?.id, panel.id);
+  const height = resize.args.px;
+  assert.ok(height >= 146 && height <= panel.max, `expected a usable Wick height, got ${height}`);
+
+  panel.size.px = height;
+  const preview = actionableRows(h.view.render(), wickOpening)[0];
+  assert.ok(preview?.tabStop && !preview.isDisabled, "the reopened panel displays a usable preview");
+});
+
+test("What's next? opens and folds inside a tight custom height range when a preview fits", async () => {
+  const wick = await wickHost();
+  const custom = structuredClone(wick.state.layout);
+  const panel = find(custom, "wick");
+  panel.min = panel.size.px = 100;
+  panel.max = 120;
+  const h = await host({ ...wick.state, layout: custom, storage: new Map() }, panel.content.mod);
+  const folded = await visit(h, 1);
+  assert.equal(clickable(folded, wickOpening), null, "the native minimum starts folded");
+  const expand = wick.heading(folded);
+  assert.ok(expand?.tabStop && !expand.isDisabled && expand.label.startsWith("Expand "));
+  await clickRow(h, expand);
+  const opened = h.calls.at(-1);
+  assert.equal(opened?.command, "layout.resize");
+  assert.equal(opened.args.id, panel.id);
+  const height = opened.args.px;
+  assert.ok(height > panel.min && height <= panel.max, `expected a usable Wick height, got ${height}`);
+
+  panel.size.px = height;
+  const expanded = h.view.render();
+  const preview = clickable(expanded, wickOpening);
+  assert.ok(preview?.tabStop && !preview.isDisabled, "there is room for a usable preview");
+  const collapse = wick.heading(expanded);
+  assert.ok(collapse?.label.startsWith("Collapse "), "the reopened heading offers to fold");
+  await clickRow(h, collapse);
+  const closed = h.calls.at(-1);
+  assert.deepEqual([closed?.command, closed?.args?.id, closed?.args?.px], ["layout.resize", panel.id, panel.min]);
+  panel.size.px = panel.min;
+  assert.equal(clickable(h.view.render(), wickOpening), null, "folding hides the preview again");
 });
 
 test("What's next? uses only the header footprint by default without a configured socket", async () => {

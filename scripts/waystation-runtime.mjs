@@ -273,7 +273,7 @@ export function createUserServiceRuntime({
   }
 
   // Return only temporary failures to the polling loop. All other failures throw immediately.
-  async function checkReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUnit) {
+  async function checkReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUnit, waitForNodeExec) {
     const effective = await inspectUnit({ unit, unitSource });
     const active = effective.get("ActiveState");
     const subState = effective.get("SubState");
@@ -297,7 +297,12 @@ export function createUserServiceRuntime({
       return new PlanError(serviceUnverified, unit, "The reported service process has no command line yet.");
     }
     if (!matchesServiceArgs(args, node, entrypoint)) {
-      fail(serviceUnverified, unit, "The running service does not match the configured Node executable and entrypoint.");
+      const mismatch = new PlanError(serviceUnverified, unit,
+        "The running service does not match the configured Node executable and entrypoint.");
+      // During startup the manager can report running while the MainPID is still
+      // in systemd's executor or the env wrapper, before either has exec'd Node.
+      if (waitForNodeExec) return mismatch;
+      throw mismatch;
     }
     const before = privateSocket(socket);
     if (!before) return new PlanError(socketUnverified, socket, "The service socket has not appeared.");
@@ -325,10 +330,10 @@ export function createUserServiceRuntime({
     }
   }
 
-  async function verifyReadiness(target, inspectUnit) {
+  async function verifyReadiness(target, inspectUnit, { waitForNodeExec = false } = {}) {
     validateReadinessPaths(target);
     for (let attempt = 1; ; attempt++) {
-      const pending = await checkReadiness(target, inspectUnit);
+      const pending = await checkReadiness(target, inspectUnit, waitForNodeExec);
       if (!pending) return;
       if (attempt === readinessAttempts) throw pending;
       await waitForReadinessRetry();
@@ -345,7 +350,7 @@ export function createUserServiceRuntime({
     await systemctl(unit, ["daemon-reload"]);
     await inspectUserUnit({ unit, unitSource });
     await systemctl(unit, ["restart", "--", unitName]);
-    await verifyUserUnit({ unit, unitSource, node, entrypoint, socket });
+    await verifyReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUserUnit, { waitForNodeExec: true });
   }
 
   async function inspectAbsentUserUnit({ unit, unitSource, allowExistingSource = false }) {
@@ -371,7 +376,7 @@ export function createUserServiceRuntime({
       fail(unitDrift, unit, "Expected the newly registered user unit to be inactive with no queued job before start.");
     }
     await systemctl(unit, ["start", "--", unitName]);
-    await verifyReadiness(target, inspectLoadedFreshUserUnit);
+    await verifyReadiness(target, inspectLoadedFreshUserUnit, { waitForNodeExec: true });
   }
 
   async function stopFreshUserUnit(target) {

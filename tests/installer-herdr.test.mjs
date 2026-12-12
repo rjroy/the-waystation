@@ -15,7 +15,7 @@ const { planHerdr } = await import(plannerModule.href).catch((error) => {
 
 const layoutPath = "layouts/waystation.json";
 const modFiles = {
-  "waystation-activity": ["activity.js"],
+  "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
     "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
     "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
@@ -24,7 +24,7 @@ const modFiles = {
   "waystation-creations": [
     "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-    "wick-cli.js", "wick-sidebar.js",
+    "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
 };
 const wickModule = "mods/waystation-creations/wick-sidebar.js";
@@ -42,7 +42,15 @@ function json(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-function layoutFixture() {
+function layoutFixture({ flat = false } = {}) {
+  const upper = [
+    { id: "spaces", type: "block", size: { weight: 1 }, min: 90,
+      content: { mod: "waystation-creations", props: { part: "spaces" } } },
+    { id: "agents", type: "block", size: { weight: 1 },
+      content: { mod: "waystation-activity" } },
+    { id: "observations", type: "block", size: { px: 168 }, min: 32, max: 340,
+      content: { mod: "waystation-creations", props: { part: "observation-sidebar" } } },
+  ];
   return {
     id: "root", type: "row", title: "The Waystation", theme: "graphite",
     children: [{
@@ -50,12 +58,7 @@ function layoutFixture() {
       children: [{
         id: "sidebar-lists", type: "column",
         children: [
-          { id: "spaces", type: "block", size: { weight: 1 }, min: 90,
-            content: { mod: "waystation-creations", props: { part: "spaces" } } },
-          { id: "agents", type: "block", size: { weight: 1 },
-            content: { mod: "waystation-activity" } },
-          { id: "observations", type: "block", size: { px: 168 }, min: 32, max: 340,
-            content: { mod: "waystation-creations", props: { part: "observation-sidebar" } } },
+          ...(flat ? upper : [{ id: "sidebar-upper", type: "column", size: { weight: 1 }, children: upper }]),
           { id: "wick", type: "block", size: { px: 32 }, min: 32, max: 340,
             content: { mod: "waystation-creations", props: { part: "wick-sidebar" } } },
         ],
@@ -71,8 +74,12 @@ function sections(layout) {
   return layout.children[0].children[0].children;
 }
 
+function findNode(node, id) {
+  return node.id === id ? node : node.children?.map((child) => findNode(child, id)).find(Boolean);
+}
+
 function spaceProps(layout) {
-  return sections(layout).find(({ id }) => id === "spaces").content.props;
+  return findNode(layout, "spaces").content.props;
 }
 
 function snapshot(path) {
@@ -149,6 +156,12 @@ test("plans a fresh profile from the packaged layout and approved mods without o
   }
 });
 
+test("rejects a flat packaged layout even though legacy installed layouts can be migrated", (t) => {
+  const f = fixture(t);
+  write(f.source(layoutPath), json(layoutFixture({ flat: true })));
+  assert.throws(() => f.plan(), /sidebar-upper|nested|sidebar-lists/i);
+});
+
 test("opts a fresh profile into Wick only with an explicit local CLI and store", (t) => {
   const f = fixture(t);
   const requested = { wickSocket: f.wickSocket, ...f.localAuthority };
@@ -171,14 +184,17 @@ test("rejects a requested Wick socket without both local authority paths", (t) =
   assert.throws(() => f.plan({ wickSocket: f.wickSocket }), /creationStore|local authority/i);
 });
 
-test("upgrades only changed mod files and inserts the package Wick block beside the live Observations", (t) => {
+test("migrates a legacy flat layout and updates only changed mod files", (t) => {
   const f = fixture(t);
-  const live = structuredClone(f.packaged);
+  const live = layoutFixture({ flat: true });
   live.title = "Custom profile";
   live.theme = "custom";
   live.children[0].size.px = 303;
   const children = sections(live);
-  const observations = children[2];
+  const list = live.children[0].children[0];
+  list.divider = { width: 3, color: "custom" };
+  children[0].size.weight = 2;
+  const observations = findNode(live, "observations");
   observations.size.px = 200;
   Object.assign(spaceProps(live), {
     ...f.localAuthority,
@@ -199,17 +215,57 @@ test("upgrades only changed mod files and inserts the package Wick block beside 
   const layout = changes.find(({ path }) => path === f.target(layoutPath));
   assert.deepEqual(bytes(layout.before), Buffer.from(json(live)));
   const expected = structuredClone(live);
-  sections(expected).splice(3, 0, sections(f.packaged)[3]);
+  const legacyChildren = sections(expected);
+  legacyChildren.splice(0, 3, {
+    ...findNode(f.packaged, "sidebar-upper"), children: legacyChildren.slice(0, 3),
+  }, findNode(f.packaged, "wick"));
   assert.deepEqual(JSON.parse(bytes(layout.after).toString("utf8")), expected);
   const mod = changes.find(({ path }) => path === f.target(wickModule));
   assert.deepEqual(bytes(mod.before), oldModule);
   assert.deepEqual(bytes(mod.after), readFileSync(f.source(wickModule)));
 });
 
+test("legacy flat migration preserves an existing Wick block and becomes a no-op", (t) => {
+  const f = fixture(t);
+  const live = layoutFixture({ flat: true });
+  const wick = findNode(live, "wick");
+  wick.size.px = 113;
+  wick.content.props.localOption = "keep";
+  f.installed(live);
+
+  const [change, ...rest] = f.plan();
+  assert.deepEqual(rest, []);
+  assert.equal(change.path, f.target(layoutPath));
+  const expected = structuredClone(f.packaged);
+  Object.assign(findNode(expected, "wick"), wick);
+  assert.deepEqual(JSON.parse(bytes(change.after).toString("utf8")), expected);
+  f.installed(expected);
+  assert.deepEqual(f.plan(), []);
+});
+
+test("installs Wick as the nested upper column's sibling and uses the nested Spaces authority", (t) => {
+  const f = fixture(t);
+  const live = structuredClone(f.packaged);
+  const localBlock = { id: "local-notes", type: "block", content: { mod: "my-notes" } };
+  sections(live).splice(1, 1, localBlock);
+  findNode(live, "observations").size.px = 212;
+  Object.assign(spaceProps(live), f.localAuthority, { localOptions: { keep: true } });
+  f.installed(live);
+
+  const changes = f.plan({ wickSocket: f.wickSocket });
+  assert.deepEqual(changes.map(({ path }) => path), [f.target(layoutPath)]);
+  const [change] = changes;
+  assert.deepEqual(bytes(change.before), Buffer.from(json(live)));
+  const expected = structuredClone(live);
+  sections(expected).splice(1, 0, findNode(f.packaged, "wick"));
+  spaceProps(expected).wickSocket = f.wickSocket;
+  assert.deepEqual(JSON.parse(bytes(change.after).toString("utf8")), expected);
+});
+
 test("opts an existing local authority into Wick without rewriting a matching profile", (t) => {
   const f = fixture(t);
   const live = structuredClone(f.packaged);
-  sections(live)[3].size.px = 96;
+  findNode(live, "wick").size.px = 96;
   Object.assign(spaceProps(live), f.localAuthority);
   f.installed(live);
   assert.deepEqual(f.plan(), []);
@@ -260,19 +316,19 @@ test("rejects a Wick opt-in when explicit remote Observations would take precede
 test("rejects ambiguous or conflicting layout anchors instead of guessing", async (t) => {
   for (const [name, mutate] of [
     ["duplicate Observations in another branch", (layout) => {
-      layout.children[1].children.push(structuredClone(sections(layout)[2]));
+      layout.children[1].children.push(structuredClone(findNode(layout, "observations")));
     }],
     ["unrelated mod with the Observations ID", (layout) => {
-      sections(layout)[2].content.mod = "local-mod";
+      findNode(layout, "observations").content.mod = "local-mod";
     }],
     ["unrelated block claiming the Wick ID", (layout) => {
-      sections(layout)[3].content = { mod: "local-mod" };
+      findNode(layout, "wick").content = { mod: "local-mod" };
     }],
     ["duplicate Wick", (layout) => {
-      sections(layout).push(structuredClone(sections(layout)[3]));
+      sections(layout).push(structuredClone(findNode(layout, "wick")));
     }],
     ["duplicate Spaces in another branch", (layout) => {
-      layout.children[1].children.push(structuredClone(sections(layout)[0]));
+      layout.children[1].children.push(structuredClone(findNode(layout, "spaces")));
     }],
   ]) {
     await t.test(name, (subtest) => {
@@ -283,6 +339,14 @@ test("rejects ambiguous or conflicting layout anchors instead of guessing", asyn
       assert.throws(() => f.plan(), /spaces|observations|wick/i);
     });
   }
+});
+
+test("rejects noncontiguous legacy sections rather than moving unrelated blocks", (t) => {
+  const f = fixture(t);
+  const live = layoutFixture({ flat: true });
+  sections(live).splice(2, 0, { id: "local-notes", type: "block", content: { mod: "my-notes" } });
+  f.installed(live);
+  assert.throws(() => f.plan(), /spaces|agents|observations|contiguous|sidebar/i);
 });
 
 test("rejects unsafe managed files and parent paths without touching their referents", async (t) => {

@@ -29,6 +29,13 @@ const manifest = {
 };
 const archiveName = `${manifest.name}-${manifest.version}.tar.gz`;
 const font = "herdr/mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf";
+const sectionIcons = [
+  "herdr/mods/waystation-activity/icons/inbox.svg",
+  "herdr/mods/waystation-activity/icons/play.svg",
+  "herdr/mods/waystation-creations/icons/cube.svg",
+  "herdr/mods/waystation-creations/icons/binoculars.svg",
+  "herdr/mods/waystation-creations/icons/compass-star.svg",
+];
 
 function write(path, data, mode = 0o644) {
   mkdirSync(dirname(path), { recursive: true });
@@ -168,6 +175,7 @@ function uploadedPair(f, kind) {
     roots.push("unexpected.txt");
   }
   if (kind === "missing-font") unlinkSync(join(payload, font));
+  if (kind === "missing-icon") unlinkSync(join(payload, sectionIcons[0]));
   requireSuccess(run(f, "tar", ["--format=ustar", "-czf", archive, "-C", payload, ...roots]));
   write(checksum, `${hash(archive, "sha256", "hex")}  ${basename(archive)}\n`);
   return { archive, checksum };
@@ -202,7 +210,7 @@ test("build packages the versioned npm app with locked production dependencies a
   assert.equal(readlinkSync(join(app, "node_modules/.bin", dep)), `../${dep}/bin.mjs`);
   assert.equal(existsSync(join(app, "node_modules/release-fixture-dev")), false);
   for (const path of ["herdr/layouts/waystation.json", "herdr/mods/waystation-activity/activity.js",
-    "herdr/mods/waystation-creations/agents.js", font]) {
+    "herdr/mods/waystation-creations/agents.js", font, ...sectionIcons]) {
     assert.deepEqual(readFileSync(join(expanded, path)), readFileSync(join(checkout, path)), path);
   }
   requireSuccess(validate(f, archive, checksum, checkout));
@@ -226,6 +234,7 @@ for (const [kind, description] of [
   ["invalid-gzip", "that is not a gzip archive"],
   ["extra-root", "with an extra archive root entry"],
   ["missing-font", "missing a required installer payload file"],
+  ["missing-icon", "missing a required sidebar icon"],
 ]) {
   test(`validate rejects a matching-checksum upload ${description}`, (t) => {
     const f = fixture(t);

@@ -7,6 +7,7 @@ const SIDEBAR = "sidebar";
 const RAIL_LIMIT = 160;
 const DEFAULT_WIDTH = 268;
 const ICONS = "mods/workspace-chrome";
+const SECTION_ICONS = "mods/waystation-activity/icons";
 
 function findSidebar(node) {
   if (node?.id === SIDEBAR) return node;
@@ -76,13 +77,14 @@ function button(t, id, label, action, selected = false) {
 
 function expandedRow(t, row, narrow) {
   const subtitle = h_flex().w_full().min_w(0).gap(4).text_size(11.5).line_height("15px").text_color(t.muted);
+  const needsAttention = row.status === "blocked" || row.status === "done";
   if (row.status === "working") {
     const context = narrow ? [row.spaceName, row.harness].filter(Boolean).join(" · ") : row.context;
     subtitle.child(div().min_w(0).truncate().child(context || "Working"));
   } else {
     subtitle
-      .when(Boolean(row.spaceName), el => el.child(div().min_w(0).truncate().child(row.spaceName)))
-      .child(div().flex_none().child(row.spaceName ? `· ${row.reason}` : row.reason));
+      .child(div().flex_none().child(row.reason))
+      .when(Boolean(row.spaceName), el => el.child(div().min_w(0).truncate().child(`· ${row.spaceName}`)));
   }
   const title = h_flex().w_full().min_w(0).gap(5).items_center()
     .child(div().flex_1().min_w(0).truncate().text_size(13.5).line_height("17px")
@@ -94,7 +96,7 @@ function expandedRow(t, row, narrow) {
     .child(marker(t, row.status))
     .child(v_flex().flex_1().min_w(0).child(title).child(subtitle));
 
-  const line = h_flex().w_full().h(40).gap(1).flex_none().items_center().child(open);
+  const line = h_flex().w_full().h(needsAttention ? 40 : 36).gap(1).flex_none().items_center().child(open);
   if (row.pane || row.pinned) {
     const label = row.pinned ? "Unpin" : "Pin";
     line.child(button(t, `waystation-pin-${row.address}`, `${label}: ${row.title}`, () => activate(row.address, !row.pinned))
@@ -127,21 +129,23 @@ function railRow(t, row, index) {
 }
 
 function sectionControl(t, group, collapsed, toggle, rail, narrow) {
-  const { id, title, rows, status } = group;
+  const { id, title, rows, glyph, accent } = group;
   const count = rows.length;
   const label = `${collapsed ? "Expand" : "Collapse"} ${title} · ${count}`;
   const chevron = svg(`${ICONS}/chevron-${collapsed ? "right" : "down"}.svg`).size(rail ? 9 : 11)
     .flex_none().text_color(t.dim);
-  const control = button(t, `waystation-activity-fold-${id}`, label, toggle).flex_none().h(25);
+  const sectionIcon = svg(`${SECTION_ICONS}/${glyph}.svg`).size(rail ? 11 : 16).flex_none().text_color(accent);
+  const control = button(t, `waystation-activity-fold-${id}`, label, toggle).flex_none().h(28);
   if (rail) {
-    return h_flex().flex_none().justify_center().child(control.w(36).p(0).gap(2).justify_center()
-      .child(div().size(4).flex_none().rounded_full().bg(statusColor(t, status)))
+    return h_flex().flex_none().justify_center().child(control.w(40).p(0).gap(1).justify_center()
+      .child(sectionIcon)
       .child(div().text_size(10).text_color(t.muted).child(count > 99 ? "99+" : String(count)))
       .child(chevron));
   }
   return control.w_full().min_w(0).px(narrow ? 5 : 8).gap(6)
-    .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(title))
-    .child(div().flex_none().text_size(11.5).text_color(t.muted).child(String(count)))
+    .child(sectionIcon)
+    .child(div().flex_1().min_w(0).truncate().text_size(14).font_bold().text_color(t.foreground).child(title))
+    .child(div().flex_none().text_size(12).text_color(t.muted).child(String(count)))
     .child(chevron);
 }
 
@@ -152,6 +156,7 @@ function sectionRows(rows, collapsed, renderRow) {
 function section(t, group, collapsed, toggle, narrow) {
   const { rows, empty } = group;
   return v_flex().flex_none()
+    .when(group.id === "possibilities", el => el.border_t(1).border_color(t.border).pt(5))
     .child(sectionControl(t, group, collapsed, toggle, false, narrow))
     .when(!collapsed && rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(5)
       .text_size(11.5).line_height("16px").text_color(t.muted).child(empty)))
@@ -188,8 +193,9 @@ export default class WaystationActivity extends View {
     const ready = rows.filter(row => row.status === "blocked" || row.status === "done");
     const possibilities = rows.filter(inPossibilities);
     const sections = [
-      { id: "ready", title: "Ready for you", rows: ready, status: ready[0]?.status ?? "blocked", empty: "Nothing needs your attention.", start: 0 },
-      { id: "possibilities", title: "Possibilities", rows: possibilities, status: possibilities[0]?.status ?? "working",
+      { id: "ready", title: "Ready for you", rows: ready, glyph: "inbox", accent: t.ansi4,
+        empty: "Nothing needs your attention.", start: 0 },
+      { id: "possibilities", title: "Possibilities", rows: possibilities, glyph: "play", accent: t.ansi5,
         empty: "No agents working.", start: ready.length },
     ];
     const collapsed = this.sectionFolds();

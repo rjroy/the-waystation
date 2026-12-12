@@ -1,15 +1,16 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, v_flex } from "gpui-base";
-import { closeOverlay, layout, openOverlay, run, window } from "herdr";
+import { closeOverlay, layout, openOverlay, window } from "herdr";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
-import { findNode } from "./sidebar.js";
+import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 import { layoutWickAuthority, sameWickAuthority, wickCli, wickProject } from "./wick-cli.js";
 
 const BLOCK = "wick";
 const TITLE = "What's next?";
-const HEADER_HEIGHT = 32;
 const DEFAULT_HEIGHT = 132;
+const PREVIEW_HEIGHT = 42;
+const LIST_BOTTOM = 4;
 const SCROLL_LINE = 24;
 const REFRESH_INTERVAL = 30_000;
 const READ_BATCH_SIZE = 4;
@@ -47,6 +48,7 @@ function preview(answer) {
 
 export class WickSidebar {
   constructor(cx) {
+    this.height = new SidebarPanelHeight(BLOCK, DEFAULT_HEIGHT, PREVIEW_HEIGHT + LIST_BOTTOM);
     this.visit(cx);
     this.timer = cx.timer.every(1_000, cx => this.visit(cx));
   }
@@ -69,7 +71,13 @@ export class WickSidebar {
       }
       cx.notify();
     }
-    if (!visible() || !active()) { this.wasActive = false; return; }
+    const win = window();
+    if (!visible() || !win || win.active === false || win.visible === false) {
+      this.wasActive = false;
+      return;
+    }
+    this.height.sync(findNode(layout(), BLOCK));
+    if (!active()) { this.wasActive = false; return; }
     const visiting = !this.wasActive;
     this.wasActive = true;
     const scope = this.scope;
@@ -121,6 +129,7 @@ export class WickSidebar {
     this.closed = true;
     this.scope = null;
     this.timer.cancel();
+    this.height.persist();
   }
 
   open(scope, row) {
@@ -132,47 +141,45 @@ export class WickSidebar {
   toggle(cx) {
     const block = findNode(layout(), BLOCK);
     const scope = this.scope;
-    if (!block || !scope || !this.current(scope) || !active()) return;
-    const height = block.size?.px ?? DEFAULT_HEIGHT;
-    if (!this.folded) this.expandedHeight = height > HEADER_HEIGHT ? height : DEFAULT_HEIGHT;
-    this.folded = !this.folded;
-    run("layout.resize", { id: BLOCK, px: this.folded ? HEADER_HEIGHT : this.expandedHeight ?? DEFAULT_HEIGHT });
-    if (!this.folded) this.load(scope, cx);
-    cx.notify();
+    if (!block || !visible() || window()?.visible === false) return;
+    if (this.height.collapsed(block) && (!scope || !this.current(scope) || !active())) return;
+    if (this.height.toggle(block) && scope) this.load(scope, cx);
   }
 
   render(t, narrow) {
-    const height = findNode(layout(), BLOCK)?.size?.px ?? DEFAULT_HEIGHT;
-    if (height !== this.layoutHeight) {
-      this.layoutHeight = height;
-      this.folded = height <= HEADER_HEIGHT;
-    }
+    const block = findNode(layout(), BLOCK);
+    this.height.observe(block);
+    const collapsed = this.height.collapsed(block);
     // A layout change can precede the next timer tick. Do not render old rows during that gap.
     if (this.scope && !sameWickAuthority(this.scope.authority, layoutWickAuthority())) {
       this.scope = null;
       this.authority = null;
     }
     const scope = this.scope && this.current(this.scope) ? this.scope : null;
-    const label = `${this.folded ? "Expand" : "Collapse"} ${TITLE}`;
-    const header = button(t, "wick-fold", label, cx => this.toggle(cx)).h(HEADER_HEIGHT).w_full().px(narrow ? 0 : 8)
-      .disabled(!scope).tab_stop(Boolean(scope)).justify_center()
-      .child(icon(this.folded ? "chevron-right" : "chevron-down", 11));
-    if (!scope) header.tooltip("Recommendations aren’t enabled on this device.");
-    if (!narrow) header.justify_between()
-      .child(div().flex_1().min_w(0).truncate().px(6).text_size(12).font_semibold().child(TITLE));
-    const panel = v_flex().size_full().min_h(0).bg(t.chrome).child(header);
-    if (this.folded) return panel;
+    const label = `${collapsed ? "Expand" : "Collapse"} ${TITLE}`;
+    const enabled = !collapsed || Boolean(scope) && this.height.canExpand(block);
+    const header = button(t, "wick-fold", label, cx => this.toggle(cx)).h(26).w_full()
+      .p(0).px(narrow ? 0 : 7).gap(narrow ? 3 : 7).justify_center()
+      .disabled(!enabled).tab_stop(enabled)
+      .tooltip(enabled ? label : !scope ? "Recommendations aren’t enabled on this device." : "The layout leaves no room for recommendations.")
+      .child(sectionIcon("compass-star", t.ansi3, narrow ? 14 : 16))
+      .when(!narrow, el => el.child(sectionTitle(t, TITLE)))
+      .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
+    const panel = v_flex().size_full().min_h(0).bg(t.chrome)
+      .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center().child(header));
+    if (collapsed) return panel;
 
     const list = v_flex().id("wick-previews").flex_1().min_h(0)
-      .px(narrow ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover");
+      .px(narrow ? 0 : 8).pb(LIST_BOTTOM).overflow_y_scrollbar().mode("hover");
     if (narrow) list.items_center();
-    for (const row of scope?.rows ?? []) {
+    for (const [index, row] of (scope?.rows ?? []).entries()) {
       const item = button(t, `wick-preview-${row.project}`, `${row.project}: ${row.title}`,
         () => this.open(scope, row)).tooltip(`${row.project}: ${row.title}`);
+      if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
       list.child(narrow ? item.w(36).justify_center().child(row.project[0].toUpperCase()) :
-        item.w_full().h(38).px(7).child(v_flex().min_w(0).flex_1()
-          .child(text(t, row.project, t.muted).truncate())
-          .child(text(t, row.title).truncate())));
+        item.w_full().h(PREVIEW_HEIGHT).px(7).child(v_flex().min_w(0).flex_1()
+          .child(text(t, row.project).text_size(13).font_semibold().truncate())
+          .child(text(t, row.title, t.muted).truncate())));
     }
     if (!narrow) {
       const message = !scope ? "Recommendations aren’t enabled on this device." :

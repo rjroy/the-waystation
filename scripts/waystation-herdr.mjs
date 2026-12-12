@@ -4,7 +4,7 @@ import { cleanAbsolute, PlanError } from "./waystation-install.mjs";
 
 const layoutPath = "layouts/waystation.json";
 const modFiles = {
-  "waystation-activity": ["activity.js"],
+  "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
     "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
     "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
@@ -13,7 +13,7 @@ const modFiles = {
   "waystation-creations": [
     "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-    "wick-cli.js", "wick-sidebar.js",
+    "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
 };
 const managedMods = Object.entries(modFiles).flatMap(([mod, files]) =>
@@ -112,27 +112,50 @@ function layoutAnchors(layout, path, code, packaged) {
     fail(code, path, "Expected a unique sidebar-lists column for Spaces, Observations and Wick.");
   }
 
-  function anchor(id, part, optional = false) {
+  function anchor(id, mod, part, optional = false) {
     const matches = nodes.filter(({ node }) => node.id === id ||
-      (node.content?.mod === "waystation-creations" && node.content?.props?.part === part));
+      (node.content?.mod === mod && (part === undefined || node.content?.props?.part === part)));
     if (optional && matches.length === 0) return null;
     const entry = matches[0];
     const block = entry?.node;
-    if (matches.length !== 1 || entry.parent !== list || block.id !== id || block.type !== "block" ||
-        block.content?.mod !== "waystation-creations" || block.content?.props?.part !== part) {
+    if (matches.length !== 1 || block.id !== id || block.type !== "block" ||
+        block.content?.mod !== mod || (part !== undefined && block.content?.props?.part !== part)) {
       fail(code, path, `Expected an unambiguous ${id} block in sidebar-lists.`);
     }
     return block;
   }
 
-  const spaces = anchor("spaces", "spaces");
-  const observations = anchor("observations", "observation-sidebar");
-  const wick = anchor("wick", "wick-sidebar", !packaged);
-  const insertAt = list.children.indexOf(observations) + 1;
-  if (packaged && list.children[insertAt] !== wick) {
-    fail(code, path, "Expected the packaged Wick block immediately after Observations.");
+  const spaces = anchor("spaces", "waystation-creations", "spaces");
+  const agents = anchor("agents", "waystation-activity");
+  const observations = anchor("observations", "waystation-creations", "observation-sidebar");
+  const wick = anchor("wick", "waystation-creations", "wick-sidebar", !packaged);
+  const uppers = nodes.filter(({ node }) => node.id === "sidebar-upper");
+  const upper = uppers[0]?.node;
+  if (uppers.length > 1 || (upper && (uppers[0].parent !== list ||
+      upper.type !== "column" || !Array.isArray(upper.children))) || (!upper && packaged)) {
+    fail(code, path, "Expected a unique sidebar-upper column inside sidebar-lists.");
   }
-  return { spaces, wick, children: list.children, insertAt };
+
+  const group = [spaces, agents, observations];
+  const siblings = (upper ?? list).children;
+  const groupAt = siblings.indexOf(spaces);
+  if (groupAt < 0 || !group.every((block, index) => siblings[groupAt + index] === block)) {
+    fail(code, path, "Expected consecutive Spaces, Agents and Observations blocks in the sidebar.");
+  }
+  const insertAt = upper ? list.children.indexOf(upper) + 1 : groupAt + group.length;
+  if (wick && list.children[insertAt] !== wick) {
+    fail(code, path, "Expected Wick immediately after the upper sidebar sections.");
+  }
+  if (packaged) {
+    const sized = (node, unit, other) =>
+      Number.isFinite(node.size?.[unit]) && node.size[unit] > 0 && node.size[other] === undefined;
+    if (list.resizable === false || upper.resizable === false ||
+        ![upper, spaces, agents].every((node) => sized(node, "weight", "px")) ||
+        ![observations, wick].every((node) => sized(node, "px", "weight"))) {
+      fail(code, path, "Expected weighted upper sidebar sections and independently resizable fixed Observations and Wick blocks.");
+    }
+  }
+  return { spaces, wick, upper, list, insertAt, group, groupAt };
 }
 
 function addChange(changes, path, before, source, nextBytes = source.bytes) {
@@ -187,7 +210,15 @@ export function planHerdr({ artifact, herdrHome, wickSocket, creationCli, creati
   let edited = configureWick(anchors.spaces.content.props, { wickSocket, creationCli, creationStore },
     before ? path : sourcePath, before !== null);
   if (!anchors.wick) {
-    anchors.children.splice(anchors.insertAt, 0, packagedAnchors.wick);
+    anchors.list.children.splice(anchors.insertAt, 0, packagedAnchors.wick);
+    edited = true;
+  }
+  if (!anchors.upper) {
+    // Move the existing blocks intact, not copies from the artifact. Their sizes
+    // and routing props belong to this profile.
+    const upper = { ...packagedAnchors.upper, children: anchors.group };
+    if (anchors.list.resizable === false) upper.resizable = false;
+    anchors.list.children.splice(anchors.groupAt, anchors.group.length, upper);
     edited = true;
   }
 
