@@ -1,6 +1,6 @@
 // Modified for Waystation: local overlay target and Creations heading/action label.
 import { View, div, image } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, machines, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { creationCli } from "./creation-cli.js";
@@ -35,6 +35,7 @@ export default class SheetSide extends View {
     } else if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist, known => this.linkedProjects?.invalidateUnavailableRoutes(known));
       this.scroll = ScrollHandle.new();
+      this.foldedSections = new Set();
       if (persist) {
         const cli = creationCli(options?.creationCli, options?.creationStore);
         if (cli) this.waitForCreationWindow(cli, cx);
@@ -105,6 +106,22 @@ export default class SheetSide extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title);
   }
 
+  sectionHeading(t, section, title) {
+    const folded = this.foldedSections.has(section);
+    const label = `${folded ? "Expand" : "Collapse"} ${title} Creations`;
+    return Button.new(`sheet-creations-${section}`).flex().w_full().h(25).flex_none()
+      .px(8).items_center().justify_between().rounded(6).border(1).border_color("#00000000")
+      .text_size(11.5).font_medium().text_color(t.muted).cursor_pointer().tab_stop(true)
+      .accessibility_label(label).tooltip(label)
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.border_color(t.accent))
+      .on_click((_e, cx) => {
+        if (this.foldedSections.has(section)) this.foldedSections.delete(section);
+        else this.foldedSections.add(section);
+        cx.notify();
+      })
+      .child(title).child(icon(folded ? "chevron-right" : "chevron-down", 11));
+  }
+
   footer(t, narrow) {
     const machine = spaces().find(s => s.active)?.machine ?? null;
     const label = machine ?? "This computer";
@@ -145,8 +162,10 @@ export default class SheetSide extends View {
     const spaceRows = this.spaces.rows(t, narrow, allSpaces, live, slots, colors);
     const openHeading = !narrow && spaceRows.length > 0;
     const closedHeading = !narrow && dormant.length > 0;
+    const showOpenRows = narrow || !this.foldedSections.has("open");
+    const showClosedRows = narrow || !this.foldedSections.has("closed");
     const active = allSpaces.find(s => s.active)?.id;
-    const activeAt = this.spaces.activeAt < 0 ? -1 : this.spaces.activeAt + Number(openHeading);
+    const activeAt = showOpenRows && this.spaces.activeAt >= 0 ? this.spaces.activeAt + Number(openHeading) : -1;
     if (active !== this.revealed || activeAt !== this.revealedAt || this.narrow !== narrow) {
       this.revealed = active;
       this.revealedAt = activeAt;
@@ -165,17 +184,18 @@ export default class SheetSide extends View {
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
-          if (this.spaces.activeAt < 0) return;
+          if (this.revealedAt < 0) return;
           this.revealSpace();
           cx.notify();
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
-        .when(openHeading, el => el.child(this.heading(t, "Open").h(25).text_color(t.muted)))
-        .children(spaceRows)
+        .when(openHeading, el => el.child(this.sectionHeading(t, "open", "Open")))
+        .when(showOpenRows, el => el.children(spaceRows))
         .children(notices)
-        .when(closedHeading, el => el.child(this.heading(t, "Closed").h(25).text_color(t.muted)
-          .when(openHeading, head => head.mt(7).border_t(1).border_color(t.border))))
-        .children(dormant));
+        .when(closedHeading, el => el.child(div().flex_none()
+          .when(openHeading, head => head.mt(7).border_t(1).border_color(t.border))
+          .child(this.sectionHeading(t, "closed", "Closed"))))
+        .when(showClosedRows, el => el.children(dormant)));
   }
 
   agentList(t, narrow) {

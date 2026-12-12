@@ -54,6 +54,7 @@ function makeElement() {
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
+        if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "disabled") target.isDisabled = args[0];
         if (key === "when" && args[0]) args[1](proxy);
         return proxy;
@@ -73,6 +74,10 @@ function agent(address, status, title, space = "Studio") {
 function text(node) {
   if (typeof node === "string" || typeof node === "number") return String(node);
   return node?.items?.map(text).join(" ") ?? "";
+}
+function elements(node, match) {
+  if (!node?.items) return [];
+  return [...(match(node) ? [node] : []), ...node.items.flatMap(child => elements(child, match))];
 }
 function clickable(node, label) {
   if (!node?.items) return null;
@@ -167,7 +172,8 @@ async function host(state, target = mod) {
     watchFolder: () => null,
   };
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
-    v_flex: makeElement, image: makeElement, svg: makeElement,
+    v_flex: makeElement, image: makeElement,
+    svg: path => { const element = makeElement(); element.svgPath = path; return element; },
     Button: { new: makeElement },
     InputState: { new: (options = {}) => {
       let value = options.value ?? "";
@@ -1023,6 +1029,55 @@ async function visit(h, turns = 5) {
   }
   return h.view.render();
 }
+
+test("Creations section headings independently collapse and restore rows in one scroll area", async () => {
+  const h = await creationsHost({ checkouts: [repo] });
+  await visit(h);
+
+  function sharedList() {
+    const lists = elements(h.view.render(), node => node.hasScrollbar === true);
+    assert.equal(lists.length, 1, "both sections use the same scroll area");
+    return lists[0];
+  }
+  function heading(list, label) {
+    return elements(list, node => text(node).trim() === label && node.click)[0];
+  }
+  function assertSections(open, closed) {
+    const list = sharedList();
+    assert.equal(text(list).includes("Ordinary shell"), open, "open row visibility");
+    assert.equal(Boolean(clickable(list, repo.project)), closed, "closed row visibility");
+    return ["Open", "Closed"].map((label, index) => {
+      const control = heading(list, label);
+      assert.ok(control, `${label} heading remains visible and clickable`);
+      const direction = [open, closed][index] ? "down" : "right";
+      assert.ok(elements(control, node => typeof node.svgPath === "string" &&
+        node.svgPath.endsWith(`chevron-${direction}.svg`)).length, `${label} has a ${direction} chevron`);
+      return control;
+    });
+  }
+
+  let [open, closed] = assertSections(true, true);
+  await open.click({}, h.cx);
+  [, closed] = assertSections(false, true);
+  await closed.click({}, h.cx);
+  [open] = assertSections(false, false);
+  await open.click({}, h.cx);
+  [, closed] = assertSections(true, false);
+  await closed.click({}, h.cx);
+  [open] = assertSections(true, true);
+
+  await open.click({}, h.cx);
+  [, closed] = assertSections(false, true);
+  await closed.click({}, h.cx);
+  const rail = structuredClone(layout);
+  find(rail, "sidebar").size.px = 44;
+  h.state.layout = rail;
+  const list = sharedList();
+  assert.ok(!heading(list, "Open") && !heading(list, "Closed"), "the rail has no section headings");
+  assert.ok(elements(list, node => node.tip === "Ordinary shell" && node.click).length,
+    "the rail keeps the open creation clickable");
+  assert.ok(clickable(list, repo.project), "the rail keeps the closed creation clickable");
+});
 
 async function observationWithFocusedCheckout({ checkouts, inspection }) {
   const unavailable = { code: 1, stdout: "", stderr: "Checkout inspection failed" };
