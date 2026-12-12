@@ -29,6 +29,10 @@
     "src/work-query.mjs",
     "src/service-client.mjs",
     "src/service-socket.mjs",
+    "src/wick-guard.mjs",
+    "src/wick-opencode.mjs",
+    "src/wick-rpc.mjs",
+    "src/wick-worker.mjs",
     "src/store-init.mjs",
     "src/backup.mjs",
     "src/migration-preview.mjs",
@@ -45,6 +49,7 @@
     "waystation-migrate": "./bin/waystation-migrate.mjs"
   },
   "dependencies": {
+    "@opencode/client": "2.5.1",
     "@opencode/plugin": "^2.4.0",
     "yaml": "2.8.1"
   }

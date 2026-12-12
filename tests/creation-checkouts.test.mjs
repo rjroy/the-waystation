@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/waystation.mjs");
+const checkoutModule = new URL("../src/creation-checkouts.mjs", import.meta.url).href;
 const windowsRoot = "C:\\Users\\Tester\\Projects\\Alpha";
 const windowsChild = `${windowsRoot}\\src`;
 
@@ -76,7 +77,7 @@ if (a[0] === "server" && a[1] === "status") {
   }
   ok("init");
   ok("register", "alpha", repo);
-  return { store, repo, state, log, invoke, ok };
+  return { store, repo, state, log, env, invoke, ok };
 }
 
 test("links one registered project to distinct Linux and Windows checkouts", (t) => {
@@ -242,8 +243,7 @@ test("legacy origin lookup ignores an irrelevant inherited Git config selector",
   assert.equal(readFileSync(record, "utf8"), legacy);
 });
 
-test("a legacy origin still collides with a pinned registration under inherited Git config selectors", (t) => {
-  const f = fixture(t);
+function addConflictingLegacyOrigin(f) {
   const beta = join(dirname(f.store), "beta");
   mkdirSync(join(beta, ".git", "objects"), { recursive: true });
   mkdirSync(join(beta, ".git", "refs"));
@@ -256,9 +256,64 @@ test("a legacy origin still collides with a pinned registration under inherited 
   assert.match(registered, /^github_repo: .+\n/m);
   writeFileSync(betaRecord, registered.replace(/^github_repo: .+\n/m, ""));
   writeFileSync(config, '[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/example/alpha.git\n');
+}
+
+test("a legacy origin still collides with a pinned registration under inherited Git config selectors", (t) => {
+  const f = fixture(t);
+  addConflictingLegacyOrigin(f);
   const before = snapshot(f.store);
   assert.notEqual(f.invoke(["creation", "link", "--folder", f.repo], { GIT_CONFIG_COUNT: "0" }).status, 0);
   assert.deepEqual(snapshot(f.store), before);
+});
+
+function resolveWick(f, project) {
+  const source = `import { resolveWickCheckout } from ${JSON.stringify(checkoutModule)};
+    console.log(JSON.stringify(resolveWickCheckout(process.argv[1], process.argv[2])));`;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", source, f.store, project], {
+    cwd: dirname(f.store), env: f.env, encoding: "utf8", timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test("Wick mapped checkout resolution refuses an effective legacy origin collision", (t) => {
+  const f = fixture(t);
+  const checkout = join(dirname(f.store), "alpha-other");
+  cpSync(f.repo, checkout, { recursive: true });
+  f.ok("creation", "link", "--folder", checkout);
+  // Make the registered root unusable, so only the verified local mapping can resolve.
+  const config = join(f.repo, ".git", "config");
+  writeFileSync(config, readFileSync(config, "utf8").replace("Example/Alpha", "Example/Changed"));
+
+  assert.equal(resolveWick(f, "alpha"), checkout, "valid local mapping must resolve before the collision");
+  addConflictingLegacyOrigin(f);
+  assert.equal(resolveWick(f, "alpha"), null, "the pinned mapping cannot authorize an ambiguous origin");
+});
+
+test("Wick mapped checkout resolution rejects another project's registered Git common directory", (t) => {
+  const f = fixture(t);
+  const directory = dirname(f.store);
+  const beta = join(directory, "beta");
+  const alternate = join(directory, "beta-other");
+  const alphaGit = join(f.repo, ".git");
+  const betaOrigin = "https://github.com/example/beta.git";
+  const setOrigin = (gitDir, origin) => writeFileSync(join(gitDir, "config"),
+    `[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote "origin"]\n\turl = ${origin}\n`);
+  cpSync(f.repo, beta, { recursive: true });
+  setOrigin(join(beta, ".git"), betaOrigin);
+  f.ok("register", "beta", beta);
+  cpSync(beta, alternate, { recursive: true });
+  f.ok("creation", "link", "--folder", alternate);
+  setOrigin(join(beta, ".git"), "https://github.com/example/changed.git");
+  assert.equal(resolveWick(f, "beta"), alternate, "an unregistered alternate clone is a valid mapping");
+
+  // The origin still matches beta, but local tools scope this Git directory to
+  // alpha using its registration, regardless of the changed origin.
+  setOrigin(alphaGit, betaOrigin);
+  renameSync(join(alternate, ".git"), join(directory, "original-alternate-git"));
+  writeFileSync(join(alternate, ".git"), `gitdir: ${alphaGit}\n`);
+  assert.equal(resolveWick(f, "beta"), null, "matching origin must not override another project's common directory");
 });
 
 function swapRouteDuringFinalAuthorityRead(f) {

@@ -2,6 +2,23 @@
 import { startService } from "../src/service-socket.mjs";
 import { readKnowledgeHostsFile } from "../src/knowledge-host-auth.mjs";
 
+function wickConfiguration() {
+  const enabled = process.env.WAYSTATION_WICK;
+  if (enabled === undefined) return {};
+  if (enabled !== "1") throw new Error("WAYSTATION_WICK must be 1 when set");
+  const model = process.env.WAYSTATION_WICK_MODEL;
+  let runner;
+  return {
+    wick: {
+      ...(model === undefined ? {} : { model }),
+      async run(input) {
+        runner ??= (await import("../src/wick-opencode.mjs")).createWickOpenCodeRunner();
+        return runner(input);
+      },
+    },
+  };
+}
+
 const controller = new AbortController();
 let server;
 let stopping = false;
@@ -43,6 +60,7 @@ try {
     ...(process.env.WAYSTATION_KNOWLEDGE_HOSTS_FILE !== undefined
       ? { knowledgeHosts: readKnowledgeHostsFile(process.env.WAYSTATION_KNOWLEDGE_HOSTS_FILE) } : {}),
     ...(process.env.WAYSTATION_SELECTION === "1" ? { selection: {} } : {}),
+    ...wickConfiguration(),
   });
   server.on("error", (error) => {
     console.error(`waystation-service: ${error.message}`);

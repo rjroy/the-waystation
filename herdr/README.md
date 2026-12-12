@@ -24,10 +24,13 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   On the Linux authority, capture uses the verified focused checkout root or
   an explicit registered-project chooser. The approved local actions do not
   start or contact an agent. There is no Paused group.
+- **What’s next?** is a collapsible section below Observations. It shows one
+  preview per project with a saved Wick answer. Open a preview to read the
+  full answer. Opening the section or a preview does not ask Wick to run again.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
-  opens idle pane agents and lets you unpin pinned rows. No Waystation service,
-  telemetry, or separate activity store is required.
+  opens idle pane agents and lets you unpin pinned rows. These controls need
+  no Waystation service, telemetry, or separate activity store.
 
 ## Customizing Creations
 
@@ -178,6 +181,27 @@ remove both props from the installed layout and remount it. To roll back to a
 previous release, restore the backed-up layout and mods together. Neither
 operation erases `creation-checkouts.json` from the authority store or changes
 the normal Space lifecycle.
+
+### Configure Wick in Herdr
+
+On the Linux machine that hosts the local Creations store, [check the Wick
+prerequisites and enable it on the Waystation service](../README.md#wick-whats-next).
+In the **installed copy** of `layouts/waystation.json`, add `wickSocket` to
+the existing `spaces` block, preserving its local Creations settings:
+
+```json
+{
+  "part": "spaces",
+  "creationCli": "/absolute/path/to/bin/waystation.mjs",
+  "creationStore": "/absolute/path/to/the/authority/store",
+  "wickSocket": "/absolute/path/to/private/run/service.sock"
+}
+```
+
+Use the service's actual absolute Unix socket path. There is no default
+socket and no remote fallback. Keep the Herdr process in local mode:
+`wickSocket` applies only to Wick reads, while `creation list` still needs
+direct access to the local authority store.
 
 ## Files (the complete deployment manifest)
 

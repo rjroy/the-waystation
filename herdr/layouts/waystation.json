@@ -328,6 +328,21 @@
                   "part": "observation-sidebar"
                 }
               }
+            },
+            {
+              "id": "wick",
+              "type": "block",
+              "size": {
+                "px": 32
+              },
+              "min": 32,
+              "max": 340,
+              "content": {
+                "mod": "waystation-creations",
+                "props": {
+                  "part": "wick-sidebar"
+                }
+              }
             }
           ]
         },

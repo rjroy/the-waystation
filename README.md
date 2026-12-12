@@ -47,6 +47,8 @@ waystation init
 waystation register alpha /tmp/opencode/project-A
 ```
 
+This rehearsal exercises generic Waystation setup only. The synthetic `project-A` repository has no GitHub origin, so it cannot run Wick on its own. Use the [Wick prerequisites](#wick-whats-next) for that integration.
+
 The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and a lowercase alphanumeric project slug. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
 
 ### Managed AGENTS.md block
@@ -134,6 +136,38 @@ waystation observation patch --project alpha --id alpha-abc \
 ```
 
 Re-read with `get` when needed and use the fresh opaque revision returned by that command; after each successful patch, use its returned revision for the next patch. Text and status may be changed together in one revision-checked patch; the human UI may present editing and promotion/closure as separate actions. Promotion is an explicit status change to `open`; closure is explicit `--status closed`. Observations are no longer returned by the observation list after promotion or closure. The current source/test contract is exercised by `tests/observation-cli.test.mjs`; do not assume the installed/released package includes this CLI until its package manifest and artifact have been verified.
+
+### Wick: What's next?
+
+Wick is an optional background agent that recommends what deserves attention in each project. Waystation keeps only the latest answer per project. After the first evaluation, changes to that project's Waystation work items trigger another one. Opening the sidebar or its detail view reads the saved answer; neither sidebar actions nor repository file changes alone trigger an evaluation.
+
+Set `WAYSTATION_WICK=1` in the **Waystation service process** environment to opt in. `WAYSTATION_WICK_MODEL` defaults to `openai/gpt-6.2-sol#medium`; set it to override the model.
+
+Before trying Wick:
+
+1. Use an existing local checkout with its real GitHub `origin`. If it isn't already registered in the Waystation service's store, register the absolute checkout path with `waystation register <slug> <absolute-checkout-path>` against that store. Wick only uses a checkout whose GitHub identity Waystation can verify against the registered project.
+2. Use an already running shared OpenCode **2.5.1** service. It must load the updated Waystation plugin, which guards Wick's recommendation-only sessions and must resolve that checkout to the same Waystation project in the same store.
+
+Wick connects through the official `@opencode/client` and reuses the shared service's normal project configuration, server plugins, and saved provider connection. No duplicate provider credentials are needed. Wick does not automatically approve reads or writes. If it cannot verify the checkout or reach the shared service and its guard, Wick defers without calling the model. It never starts or replaces the OpenCode service.
+
+For a new disposable local Waystation service, use an initialized store with a project that meets the prerequisites above and a private, writable socket directory. Substitute your own absolute paths:
+
+```sh
+WAYSTATION_WICK=1 \
+  WAYSTATION_STORE=/absolute/path/to/disposable/store \
+  WAYSTATION_SOCKET=/absolute/path/to/private/run/service.sock \
+  WAYSTATION_INGRESS=local \
+  node bin/waystation-service.mjs
+```
+
+Read the saved answer for a registered project with `waystation service wick latest --project <slug>`. The command uses one explicit endpoint: `WAYSTATION_SOCKET` (an absolute local socket path) or `WAYSTATION_URL` (an HTTPS origin). For a local query without setting either variable, pass the socket just to the command:
+
+```sh
+waystation service wick latest --project alpha \
+  --service-socket /absolute/path/to/private/run/service.sock
+```
+
+For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in-herdr). Wick's mascot reference is `public/assets/moth-atlas.webp` from the `rjroy.github.io` vault. The sprite sheet is not a runtime dependency.
 
 ### Knowledge curation
 

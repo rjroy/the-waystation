@@ -17,6 +17,8 @@ import { KnowledgeConflictError, KnowledgeGrantDeniedError, KnowledgeNotFoundErr
   KnowledgeRevisionConflictError, dispatchKnowledgeLocked, readKnowledgeLocked, runKnowledgeOperationLocked } from "./knowledge-store.mjs";
 import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-host-auth.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
+import { resolveWickCheckout } from "./creation-checkouts.mjs";
+import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 
 const maxBody = 16 * 1024;
 const workerFile = fileURLToPath(import.meta.url);
@@ -120,6 +122,20 @@ function issueWork(store, scope, id) {
     const snapshot = orderWork(readIssues(store, projects), project);
     const issue = workIssue(snapshot, store, id);
     return issue ? { issue } : { error: "issue_unavailable" };
+  }, 3);
+}
+
+function wickRead(store, scope, id, request) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, scope);
+    if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    if (scope.expectedProject && project !== scope.expectedProject) {
+      return { status: 404, body: { error: "issue_unavailable" } };
+    }
+    const body = wickReadLocked(store, project, projects, { id, enabled: request.enabled });
+    return body ? { status: 200, body } : { status: 404, body: { error: "issue_unavailable" } };
   }, 3);
 }
 
@@ -495,7 +511,9 @@ function workers(store) {
   };
 }
 
-export async function startService({ store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts }) {
+export async function startService({
+  store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts, wick,
+}) {
   if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
       !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
     throw new Error("Invalid ingress configuration");
@@ -509,14 +527,21 @@ export async function startService({ store: configuredStore, socket, signal, ing
   }
   const hosts = validateKnowledgeHosts(knowledgeHosts);
   const store = storePath(configuredStore);
+  const wickConfig = wickOptions(wick, ({ project }) => wickPool.run("wick-checkout", undefined, undefined, { project }).promise);
+  const wickPool = wickConfig ? workers(store) : null;
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
   // A stale guard is deliberately not removed automatically.
   const guard = `${socket}.lock`;
   mkdirSync(guard, { mode: 0o700 });
   let server;
+  let wickWorker;
   const pool = workers(store);
-  const abort = () => pool.stop();
+  const abort = () => {
+    wickWorker?.stop();
+    wickPool?.stop();
+    pool.stop();
+  };
   signal?.addEventListener("abort", abort, { once: true });
   try {
     if (signal?.aborted) throw new Error("Service startup cancelled");
@@ -531,11 +556,13 @@ export async function startService({ store: configuredStore, socket, signal, ing
       if (req.url === "/v1/issue/claim" && applicationWrite !== true) { reply(res, 403, { error: "session_unassociated" }); return; }
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
+      const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
       const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" : null;
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
       const observation = /^\/v1\/observation\/(overview|list|get|create|patch)$/.exec(req.url)?.[1];
-      if (req.url !== "/v1/work" && !issueRoute && !applicationIssueRoute && !readRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
+      if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !applicationIssueRoute && !readRoute &&
+          !hostOperation && !observation && !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
       }
       let host;
@@ -681,22 +708,30 @@ export async function startService({ store: configuredStore, socket, signal, ing
         const repository = isCanonicalGitHubRepository(body?.repository);
         const expectedProject = typeof body?.expectedProject === "string" &&
           /^[a-z0-9]+$/.test(body.expectedProject) && body.expectedProject !== "global";
-        const expectedKeys = issueRoute && repository ? 3 : issueRoute ? 2 : 1;
+        const detailRoute = issueRoute || wickRoute === "issue";
+        const expectedKeys = detailRoute && repository ? 3 : detailRoute ? 2 : 1;
         if (!body || typeof body !== "object" || Array.isArray(body) ||
             Object.keys(body).length !== expectedKeys || project === repository ||
-            (issueRoute && repository && !expectedProject) ||
-            (issueRoute && (typeof body.id !== "string" || !/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(body.id)))) {
+            (detailRoute && repository && !expectedProject) ||
+            (detailRoute && (typeof body.id !== "string" || !/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(body.id)))) {
           reply(res, 400, { error: "invalid_request" }); return;
         }
         const scope = project ? { project: body.project } :
-          issueRoute ? { repository: body.repository, expectedProject: body.expectedProject } : { repository: body.repository };
-        const task = pool.run(issueRoute ? "issue" : "work", scope, body.id);
+          detailRoute ? { repository: body.repository, expectedProject: body.expectedProject } : { repository: body.repository };
+        const task = wickRoute ? pool.run("wick-read", scope, body.id, { enabled: !!wickConfig }) :
+          pool.run(issueRoute ? "issue" : "work", scope, body.id);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
         try {
           const result = await task.promise;
           if (res.destroyed) return;
-          if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
+          if (wickRoute) {
+            if (wickRoute === "latest" && result.status === 200) {
+              const activity = wickWorker?.activity(result.body.project);
+              if (activity) result.body.status = activity.status;
+            }
+            reply(res, result.status, result.body);
+          } else if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
           else if (issueRoute && result.error) reply(res, 404, { error: result.error });
           else if (issueRoute) reply(res, 200, result.issue);
           else if (!result) reply(res, 404, { error: "project_unregistered" });
@@ -727,17 +762,23 @@ export async function startService({ store: configuredStore, socket, signal, ing
     }
     chmodSync(socket, 0o600);
     if (signal?.aborted) throw new Error("Service startup cancelled");
-    server.stopWorkers = () => pool.stop();
+    if (wickConfig) {
+      wickWorker = startWickWorker(store, wickConfig, (operation, request) =>
+        wickPool.run(`wick-${operation}`, undefined, undefined, request).promise);
+    }
+    server.stopWorkers = abort;
+    server.once("close", () => {
+      abort();
+      signal?.removeEventListener("abort", abort);
+      rmdirSync(guard);
+    });
     return server;
   } catch (error) {
-    pool.stop();
+    abort();
+    signal?.removeEventListener("abort", abort);
     if (server?.listening) server.close();
     rmdirSync(guard);
     throw error;
-  }
-  finally {
-    signal?.removeEventListener("abort", abort);
-    if (server?.listening) server.once("close", () => rmdirSync(guard));
   }
 }
 
@@ -764,9 +805,13 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
         ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug }) => slug), 3)
         : operation === "work" ? work(store, scope)
           : operation === "issue" ? issueWork(store, scope, id)
-             : operation === "knowledge-get" ? knowledgeRead(store, request)
-             : /^knowledge-host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.test(operation)
-               ? hostKnowledgeOperation(store, operation.slice(15), request)
+            : operation === "wick-read" ? wickRead(store, scope, id, request)
+            : operation === "wick-checkout" ? resolveWickCheckout(store, request.project)
+            : /^wick-(scan|begin|finish)$/.test(operation)
+              ? withStoreLockTimeout(store, () => reconcileWickLocked(store, operation.slice(5), request), 3)
+            : operation === "knowledge-get" ? knowledgeRead(store, request)
+            : /^knowledge-host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.test(operation)
+              ? hostKnowledgeOperation(store, operation.slice(15), request)
             : operation === "refresh" ? refreshRead(store, request)
             : /^application-issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.test(operation)
               ? applicationIssue(store, operation.slice(18), request)

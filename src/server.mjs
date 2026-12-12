@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { snapshot } from "./work-query.mjs";
 import { sessionOperation } from "./refresh.mjs";
 import { registerWorkRpc } from "./work-rpc.mjs";
+import { registerWickGuard } from "./wick-guard.mjs";
 import { knowledgeGetInput, knowledgeToolDefinitions, registerKnowledgeTools } from "./host-knowledge.mjs";
 import { setStoreOverride } from "./store-config.mjs";
 import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceMode, serviceRefresh, serviceWork } from "./service-client.mjs";
@@ -314,7 +315,20 @@ export default Plugin.define({
           execute: serviceSessionTool(ctx, options, "refresh"),
         });
       });
-      return;
+      return registerWickGuard(ctx, async (directory, signal) => {
+        const current = serviceEnvironment(options);
+        const key = serviceConfigurationKey(current);
+        const repository = repositoryForLocation(directory);
+        if (!repository) return null;
+        // A configured project may narrow this scope but cannot substitute for
+        // the checkout's registered repository when issuing a Wick session.
+        const { WAYSTATION_PROJECT: configuredProject, ...byRepository } = current;
+        const work = await serviceWork(byRepository, signal, repository);
+        if (configuredProject && configuredProject !== work.project) return null;
+        if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
+            repositoryForLocation(directory) !== repository) return null;
+        return work.project;
+      });
     }
     setStoreOverride(ctx.options?.store);
     await registerWorkRpc(ctx);
@@ -354,5 +368,6 @@ export default Plugin.define({
       if (index < 0) event.system.push({ type: "text", text });
       else event.system[index] = { type: "text", text };
     });
+    return registerWickGuard(ctx, (directory) => snapshot(directory, false).project);
   },
 });
