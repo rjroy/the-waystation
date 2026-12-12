@@ -7,7 +7,7 @@ The Waystation is a personal creative engineering environment. This package curr
 OpenCode installs and manages the plugin package itself. The released channel is pinned by tag:
 
 ```sh
-opencode plugin add github:rjroy/the-waystation#v1.1.0
+opencode plugin add github:rjroy/the-waystation#v1.2.0
 ```
 
 The command shims `waystation`, `waystation-backup` and `waystation-migrate` ship with the same release. [docs/ai-install.md](docs/ai-install.md) is the full runbook: the shared store, the configuration entry, and the development channel.
