@@ -38,7 +38,7 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 });
 
 function makeElement() {
-  const node = { items: [], click: null, down: {}, up: {}, label: null, tip: null, fill: null };
+  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -50,6 +50,7 @@ function makeElement() {
       return (...args) => {
         if (key === "on_click") target.click = args[0];
         if (key === "on_mouse_down") target.down[args[0]] = args[1];
+        if (key === "on_mouse_down_out") target.outside = args[0];
         if (key === "on_mouse_up") target.up[args[0]] = args[1];
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
@@ -163,7 +164,7 @@ async function host(state, target = mod) {
     run: (command, args) => calls.push({ command, args }),
     setAgentOrder: order => state.onAgentOrder?.([...order]),
     setShared: (key, value) => state.onSharedWrite?.(key, value) ?? null,
-    closeOverlay: () => null,
+    closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
     hc: args => state.hc?.(args) ?? null,
@@ -562,6 +563,7 @@ test("Observation dialog obtains registered projects and loads selected observat
   await h.settle();
   const overlay = h.calls.find(call => call.command === "overlay");
   assert.equal(overlay?.args?.kind, "dialog");
+  assert.equal(overlay.args.modal, true, "native backdrop dismissal must not bypass the draft guard");
   assert.ok(overlay.args.props, "dialog must receive its configuration");
   const dialogState = { ...h.state, creationProps: overlay.args.props };
   const dialog = await host(dialogState, overlay.args.mod);
@@ -666,7 +668,7 @@ function findInput(node, label) {
 }
 
 async function observationDialog({ conflict = false, listFailsOnce = false, title = "A fallen branch",
-  failedDetail = false } = {}) {
+  failedDetail = false, onCloseOverlay, beforeCreate } = {}) {
   const invocations = [];
   let row = { id: "obs-1", project: "orchard", name: title,
     status: "observation", revision: "opaque:before" };
@@ -676,9 +678,10 @@ async function observationDialog({ conflict = false, listFailsOnce = false, titl
   const state = {
     liveCreations: true, agents: [], terminals: [], panes: [], spaces: [],
     machines: [{ name: null, layout: "ready" }],
+    onCloseOverlay,
     creationProps: { observationDialog: true, creationCli: "/opt/Waystation Tools/waystation",
-      creationStore: "/tmp/store with spaces" },
-    exec: (file, args, options) => {
+      creationStore: "/tmp/store with spaces", overlay: "observation-dialog" },
+    exec: async (file, args, options) => {
       const argv = [...args];
       invocations.push({ file, args: argv, on: options?.on ?? null });
       const flag = name => argv[argv.indexOf(name) + 1];
@@ -699,6 +702,7 @@ async function observationDialog({ conflict = false, listFailsOnce = false, titl
         return json(row);
       }
       if (argv.includes("create")) {
+        if (beforeCreate) await beforeCreate;
         created = { ...row, id: "obs-2", name: flag("--text"), revision: "opaque:created" };
         return json(created);
       }
@@ -767,6 +771,35 @@ test("Observation capture sends literal text to the selected project without ter
   assert.deepEqual(h.invocations.filter(call => call.file !== "/opt/Waystation Tools/waystation"), []);
   assert.deepEqual(h.invocations.filter(call => call.on !== null), []);
   assert.deepEqual(h.calls, [], "capture must not invoke terminal or agent commands");
+});
+
+test("Observation backdrop closes a clean dialog but preserves a draft and waits for an active save", async () => {
+  const closed = [];
+  let finishCreate;
+  const beforeCreate = new Promise(resolve => { finishCreate = resolve; });
+  const h = await observationDialog({ onCloseOverlay: id => closed.push(id), beforeCreate });
+  const pressOutside = () => {
+    const tree = h.view.render();
+    assert.equal(typeof tree.outside, "function", "the dialog root must handle outside presses");
+    tree.outside({ button: "left" }, h.cx);
+  };
+  const draft = "Keep this draft";
+  h.input().type(draft);
+  pressOutside();
+  assert.deepEqual(closed, []);
+  assert.equal(h.input().value(), draft);
+  assert.match(text(h.view.render()), /Save or discard your changes before leaving/);
+  assert.ok(h.invocations.every(call => !call.args.includes("create")), "dismissal must not save");
+
+  clickable(h.view.render(), "Save observation").click({}, h.cx);
+  observationCommand(h, "create");
+  pressOutside();
+  assert.deepEqual(closed, [], "stay open until the write outcome is known");
+  finishCreate();
+  await h.settle();
+  assert.match(text(h.view.render()), /Observation saved/);
+  pressOutside();
+  assert.deepEqual(closed, ["observation-dialog"]);
 });
 
 test("Saved observation detail exposes its ID and copies only a reference", async () => {
