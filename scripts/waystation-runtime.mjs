@@ -1,0 +1,421 @@
+import { execFile } from "node:child_process";
+import { readlinkSync } from "node:fs";
+import { readFile, readdir, readlink } from "node:fs/promises";
+import { basename, dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { cleanAbsolute, inspectPath, PlanError } from "./waystation-install.mjs";
+
+const unitName = "waystation-service.service";
+const properties = ["Id", "LoadState", "FragmentPath", "DropInPaths", "ActiveState", "SubState", "MainPID"];
+const freshProperties = [...properties, "Names", "Job"];
+const unitDrift = "runtime_unit_drift";
+const serviceUnverified = "runtime_service_unverified";
+const socketUnverified = "runtime_socket_unverified";
+const execFileAsync = promisify(execFile);
+const defaultReadinessAttempts = 20;
+const readinessDelayMs = 250;
+const acceptingUnixConnections = 0x00010000;
+const peerCredentialsScript = `
+import socket
+import struct
+import sys
+
+ucred = struct.Struct("=iII")
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(1)
+        peer.connect(sys.argv[1])
+        pid, uid, gid = ucred.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, ucred.size))
+except OSError:
+    sys.exit(1)
+print(pid, uid, gid)
+`;
+
+function fail(code, path, message) {
+  throw new PlanError(code, path, message);
+}
+
+function runSystemctl(_executable, argv) {
+  return execFileAsync("/usr/bin/systemctl", argv, {
+    shell: false,
+    timeout: 120_000,
+    maxBuffer: 64 * 1024,
+    // Select the local user manager without inheriting bus overrides or a search path.
+    env: { LC_ALL: "C", XDG_RUNTIME_DIR: `/run/user/${process.getuid()}` },
+  });
+}
+
+async function readProcArgs(pid) {
+  const bytes = await readFile(`/proc/${pid}/cmdline`, { signal: AbortSignal.timeout(2_000) });
+  if (bytes.length === 0) return [];
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (!text.endsWith("\0")) throw new Error("Incomplete process command line.");
+  return text.slice(0, -1).split("\0");
+}
+
+async function readProcSocketProof(pid) {
+  const fdDirectory = `/proc/${pid}/fd`;
+  const processSocketInodes = [];
+  const bytes = await readFile("/proc/net/unix", { signal: AbortSignal.timeout(2_000) });
+  const unixTable = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  for (const fd of await readdir(fdDirectory)) {
+    let target;
+    try {
+      target = await readlink(`${fdDirectory}/${fd}`);
+    } catch (error) {
+      // An unrelated descriptor may have closed since readdir.
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    const match = /^socket:\[([1-9]\d*)\]$/.exec(target);
+    if (match) processSocketInodes.push(match[1]);
+  }
+  return { unixTable, processSocketInodes };
+}
+
+async function readLinuxSocketPeer(path) {
+  // Node's Unix stream API does not expose SO_PEERCRED. Connect without sending any data.
+  const { stdout } = await execFileAsync("/usr/bin/python3", ["-I", "-S", "-c", peerCredentialsScript, path], {
+    shell: false,
+    timeout: 3_000,
+    maxBuffer: 4_096,
+    env: { LC_ALL: "C" },
+  });
+  const fields = /^([1-9]\d*) (\d+) (\d+)\n$/.exec(stdout);
+  if (!fields) throw new Error("Invalid Unix peer credentials.");
+  const [pid, uid, gid] = fields.slice(1).map(Number);
+  return { pid, uid, gid };
+}
+
+function matchesSocketPeer(peer, pid) {
+  return peer?.pid === pid && pid <= 0x7fffffff &&
+    peer.uid === process.getuid() &&
+    Number.isInteger(peer.gid) && peer.gid >= 0 && peer.gid <= 0xffffffff;
+}
+
+function validateRegistration(unit, unitSource) {
+  if (!cleanAbsolute(unit) || basename(unit) !== unitName ||
+      (unitSource !== undefined && !cleanAbsolute(unitSource))) {
+    fail("runtime_unit_unsupported", null, `Expected an explicit absolute registration for ${unitName}.`);
+  }
+}
+
+function validateFreshRegistration(unit, unitSource) {
+  validateRegistration(unit, unitSource);
+  if (unitSource === undefined || unitSource === unit) {
+    fail("runtime_unit_unsupported", unit, "A fresh install requires a separate explicit unit source.");
+  }
+}
+
+function inspectAbsentRegistration(unit, unitSource, allowExistingSource = false) {
+  validateFreshRegistration(unit, unitSource);
+  if (inspectPath(unit, "file", { code: unitDrift, optional: true })) {
+    fail(unitDrift, unit, "The fresh unit registration must be absent.");
+  }
+  const source = inspectPath(unitSource, "file", { code: unitDrift, optional: true });
+  if (!source) return;
+  if (allowExistingSource !== true) fail(unitDrift, unitSource, "The fresh unit source must be absent.");
+  requireOwnedUnitFile(source, unitSource);
+}
+
+function requireOwnedUnitFile(file, path) {
+  if (file.uid !== process.getuid() || (file.mode & 0o022) !== 0) {
+    fail(unitDrift, path, "Expected a user-owned service definition not writable by other users.");
+  }
+}
+
+function inspectRegistration(unit, unitSource) {
+  validateRegistration(unit, unitSource);
+  if (unitSource !== undefined) {
+    const link = inspectPath(unit, "symlink", { code: unitDrift });
+    let destination;
+    try {
+      destination = readlinkSync(unit);
+    } catch {
+      fail(unitDrift, unit, "Cannot read the configured unit registration link.");
+    }
+    if (link.uid !== process.getuid() || destination !== unitSource) {
+      fail(unitDrift, unit, "Expected a user-owned link to the exact configured unit source.");
+    }
+  }
+  const path = unitSource ?? unit;
+  requireOwnedUnitFile(inspectPath(path, "file", { code: unitDrift }), path);
+}
+
+function managerProperties(stdout, unit, expected) {
+  const values = new Map();
+  if (typeof stdout === "string") {
+    for (const line of stdout.replace(/\n+$/, "").split("\n")) {
+      const separator = line.indexOf("=");
+      const key = line.slice(0, separator);
+      const value = line.slice(separator + 1);
+      if (separator < 0 || !expected.includes(key) || values.has(key) || /[\x00-\x1f\x7f]/.test(value)) {
+        fail(unitDrift, unit, "Expected one unambiguous record of the effective user unit.");
+      }
+      values.set(key, value);
+    }
+  }
+  if (values.size !== expected.length || values.get("Id") !== unitName || values.get("DropInPaths") !== "" ||
+      (expected.includes("Names") && values.get("Names") !== unitName)) {
+    fail(unitDrift, unit, "Expected the exact user unit identity with no effective drop-ins.");
+  }
+  return values;
+}
+
+function requireLoadedUnit(values, unit) {
+  if (values.get("LoadState") !== "loaded" || values.get("FragmentPath") !== unit) {
+    fail(unitDrift, unit, "Expected the exact loaded user-unit registration with no effective drop-ins.");
+  }
+  return values;
+}
+
+function isStoppedUnit(values) {
+  return values.get("ActiveState") === "inactive" && values.get("SubState") === "dead" &&
+    values.get("MainPID") === "0" && values.get("Job") === "";
+}
+
+function isAbsentUnit(values) {
+  return values.get("LoadState") === "not-found" && values.get("FragmentPath") === "" && isStoppedUnit(values);
+}
+
+function isQuiescentUnit(values) {
+  return isStoppedUnit(values) || (values.get("ActiveState") === "failed" && values.get("SubState") === "failed" &&
+    values.get("MainPID") === "0" && values.get("Job") === "");
+}
+
+function effectiveMainPid(values) {
+  const value = values.get("MainPID");
+  const pid = Number(value);
+  return /^[1-9]\d*$/.test(value) && pid <= 0x7fffffff ? pid : null;
+}
+
+function matchesServiceArgs(args, node, entrypoint) {
+  return Array.isArray(args) && args.length === 2 && args[0] === node && args[1] === entrypoint;
+}
+
+function validateReadinessPaths({ unit, node, entrypoint, socket }) {
+  if (!cleanAbsolute(node) || !["node", "nodejs"].includes(basename(node)) ||
+      !cleanAbsolute(entrypoint) || basename(entrypoint) !== "waystation-service.mjs") {
+    fail(serviceUnverified, unit, "An explicit Node executable and Waystation service entrypoint are required.");
+  }
+  if (!cleanAbsolute(socket)) fail(socketUnverified, unit, "An explicit absolute service socket path is required.");
+}
+
+function privateSocket(socket) {
+  const parent = inspectPath(dirname(socket), "directory", { code: socketUnverified, optional: true });
+  if (!parent) return null;
+  const uid = process.getuid();
+  if (parent.uid !== uid || (parent.mode & 0o077) !== 0) {
+    fail(socketUnverified, socket, "Expected the service socket in a private user-owned directory.");
+  }
+  const state = inspectPath(socket, "socket", { code: socketUnverified, optional: true });
+  if (state && (state.uid !== uid || (state.mode & 0o7777) !== 0o600)) {
+    fail(socketUnverified, socket, "Expected a user-owned mode 0600 Unix socket in a private user-owned directory.");
+  }
+  return state;
+}
+
+function hasUniqueListener(socket, proof) {
+  const { unixTable, processSocketInodes } = proof ?? {};
+  if (typeof unixTable !== "string" || !unixTable.endsWith("\n") || !Array.isArray(processSocketInodes)) {
+    return false;
+  }
+  const [header, ...rows] = unixTable.slice(0, -1).split("\n");
+  if (!/^Num\s+RefCount\s+Protocol\s+Flags\s+Type\s+St\s+Inode\s+Path$/.test(header)) return false;
+
+  let listener;
+  for (const row of rows) {
+    // Preserve the pathname verbatim, including spaces after the kernel's field separator.
+    const match = /^[0-9a-f]+:\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]{8})\s+([0-9a-f]{4})\s+([0-9a-f]{2})\s+(\d+)(?: (.*))?$/i.exec(row);
+    if (!match) return false;
+    const [, flags, type, state, inode, path] = match;
+    if (path !== socket || type !== "0001" || state !== "01" ||
+        !(Number.parseInt(flags, 16) & acceptingUnixConnections)) {
+      continue;
+    }
+    // An unlinked old listener can remain in the table under the same pathname.
+    if (listener !== undefined) return false;
+    listener = inode;
+  }
+  return listener !== undefined && listener !== "0" && processSocketInodes.includes(listener);
+}
+
+export function createUserServiceRuntime({
+  runFile = runSystemctl,
+  readProcessArgs = readProcArgs,
+  readSocketProof = readProcSocketProof,
+  readSocketPeer = readLinuxSocketPeer,
+  readinessAttempts = defaultReadinessAttempts,
+  waitForReadinessRetry = () => delay(readinessDelayMs),
+} = {}) {
+  if (!Number.isSafeInteger(readinessAttempts) || readinessAttempts < 1) {
+    throw new RangeError("Expected a positive readiness attempt count.");
+  }
+
+  async function systemctl(unit, argv) {
+    try {
+      return await runFile("systemctl", ["--user", ...argv]);
+    } catch {
+      // Do not expose command output, which may contain effective service details.
+      fail("runtime_manager_failed", unit, `User manager ${argv[0]} failed or timed out.`);
+    }
+  }
+
+  async function inspectUserUnit({ unit, unitSource }) {
+    inspectRegistration(unit, unitSource);
+    return requireLoadedUnit(await showUserUnit(unit, properties), unit);
+  }
+
+  async function showUserUnit(unit, expected) {
+    const result = await systemctl(unit, ["show", "--all", `--property=${expected.join(",")}`, "--", unitName]);
+    return managerProperties(result?.stdout, unit, expected);
+  }
+
+  // Return only temporary failures to the polling loop. All other failures throw immediately.
+  async function checkReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUnit) {
+    const effective = await inspectUnit({ unit, unitSource });
+    const active = effective.get("ActiveState");
+    const subState = effective.get("SubState");
+    if (active === "activating" && ["start-pre", "start", "start-post"].includes(subState)) {
+      return new PlanError(serviceUnverified, unit, "The Waystation service is still starting.");
+    }
+    const pid = effectiveMainPid(effective);
+    if (active !== "active" || subState !== "running" || pid === null) {
+      fail(serviceUnverified, unit, "Expected an active, running Waystation service with a main process.");
+    }
+    let args;
+    try {
+      args = await readProcessArgs(pid);
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") {
+        return new PlanError(serviceUnverified, unit, "The reported service process disappeared before verification.");
+      }
+      fail(serviceUnverified, unit, "Cannot read the running service command line.");
+    }
+    if (Array.isArray(args) && args.length === 0) {
+      return new PlanError(serviceUnverified, unit, "The reported service process has no command line yet.");
+    }
+    if (!matchesServiceArgs(args, node, entrypoint)) {
+      fail(serviceUnverified, unit, "The running service does not match the configured Node executable and entrypoint.");
+    }
+    const before = privateSocket(socket);
+    if (!before) return new PlanError(socketUnverified, socket, "The service socket has not appeared.");
+    let proof;
+    try {
+      proof = await readSocketProof(pid);
+    } catch {
+      fail(socketUnverified, socket, "Cannot inspect the service process's Unix socket listener.");
+    }
+    if (!hasUniqueListener(socket, proof)) {
+      fail(socketUnverified, socket, "The configured socket is not an unambiguous listener of the service main process.");
+    }
+    let peer;
+    try {
+      peer = await readSocketPeer(socket);
+    } catch {
+      fail(socketUnverified, socket, "Cannot verify credentials of a peer at the configured service socket.");
+    }
+    if (!matchesSocketPeer(peer, pid)) {
+      fail(socketUnverified, socket, "The connected service socket peer does not match the service main process and user.");
+    }
+    const after = privateSocket(socket);
+    if (!after || after.dev !== before.dev || after.ino !== before.ino) {
+      fail(socketUnverified, socket, "The configured socket changed during listener verification.");
+    }
+  }
+
+  async function verifyReadiness(target, inspectUnit) {
+    validateReadinessPaths(target);
+    for (let attempt = 1; ; attempt++) {
+      const pending = await checkReadiness(target, inspectUnit);
+      if (!pending) return;
+      if (attempt === readinessAttempts) throw pending;
+      await waitForReadinessRetry();
+    }
+  }
+
+  async function verifyUserUnit(target) {
+    await verifyReadiness(target, inspectUserUnit);
+  }
+
+  async function activateUserUnit({ unit, unitSource, node, entrypoint, socket }) {
+    validateReadinessPaths({ unit, node, entrypoint, socket });
+    await inspectUserUnit({ unit, unitSource });
+    await systemctl(unit, ["daemon-reload"]);
+    await inspectUserUnit({ unit, unitSource });
+    await systemctl(unit, ["restart", "--", unitName]);
+    await verifyUserUnit({ unit, unitSource, node, entrypoint, socket });
+  }
+
+  async function inspectAbsentUserUnit({ unit, unitSource, allowExistingSource = false }) {
+    inspectAbsentRegistration(unit, unitSource, allowExistingSource);
+    // systemctl show emits properties for a not-found unit. Errors are not proof of absence.
+    if (!isAbsentUnit(await showUserUnit(unit, freshProperties))) {
+      fail(unitDrift, unit, "Expected a not-found, inactive user unit with no fragment or queued job.");
+    }
+  }
+
+  async function inspectLoadedFreshUserUnit({ unit, unitSource }) {
+    inspectRegistration(unit, unitSource);
+    return requireLoadedUnit(await showUserUnit(unit, freshProperties), unit);
+  }
+
+  async function startFreshUserUnit(target) {
+    const { unit, unitSource } = target;
+    validateReadinessPaths(target);
+    validateFreshRegistration(unit, unitSource);
+    inspectRegistration(unit, unitSource);
+    await systemctl(unit, ["daemon-reload"]);
+    if (!isStoppedUnit(await inspectLoadedFreshUserUnit(target))) {
+      fail(unitDrift, unit, "Expected the newly registered user unit to be inactive with no queued job before start.");
+    }
+    await systemctl(unit, ["start", "--", unitName]);
+    await verifyReadiness(target, inspectLoadedFreshUserUnit);
+  }
+
+  async function stopFreshUserUnit(target) {
+    const { unit, unitSource, node, entrypoint } = target;
+    validateFreshRegistration(unit, unitSource);
+    validateReadinessPaths(target);
+    const effective = await showUserUnit(unit, freshProperties);
+    if (isAbsentUnit(effective)) return;
+
+    requireLoadedUnit(effective, unit);
+    inspectRegistration(unit, unitSource);
+    if (isQuiescentUnit(effective)) return;
+
+    const pid = effectiveMainPid(effective);
+    if (pid === null) {
+      fail(serviceUnverified, unit, "Cannot safely stop a fresh unit without a verifiable main process or quiescent state.");
+    }
+    let args;
+    try {
+      args = await readProcessArgs(pid);
+    } catch {
+      fail(serviceUnverified, unit, "Cannot read the fresh unit's main process command line before stopping it.");
+    }
+    if (!matchesServiceArgs(args, node, entrypoint)) {
+      fail(serviceUnverified, unit, "The fresh unit's main process does not match the configured Node executable and entrypoint.");
+    }
+
+    await systemctl(unit, ["stop", "--", unitName]);
+    const after = await showUserUnit(unit, freshProperties);
+    if (isAbsentUnit(after)) return;
+    requireLoadedUnit(after, unit);
+    if (!isQuiescentUnit(after)) {
+      fail(serviceUnverified, unit, "The fresh user unit did not stop or still has a queued job.");
+    }
+  }
+
+  async function reloadAfterFreshRemoval({ unit, unitSource }) {
+    inspectAbsentRegistration(unit, unitSource);
+    await systemctl(unit, ["daemon-reload"]);
+    await inspectAbsentUserUnit({ unit, unitSource });
+  }
+
+  return {
+    inspectUserUnit, activateUserUnit, verifyUserUnit,
+    inspectAbsentUserUnit, startFreshUserUnit, stopFreshUserUnit, reloadAfterFreshRemoval,
+  };
+}

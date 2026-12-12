@@ -1,0 +1,809 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
+  renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const installer = fileURLToPath(new URL("../scripts/waystation-install.mjs", import.meta.url));
+const lifecycleModule = new URL("../scripts/waystation-lifecycle.mjs", import.meta.url);
+const currentVersion = "2.3.3";
+const nextVersion = "2.3.4";
+const unitSecret = "fixture-only-inline-unit-credential";
+const pluginSecret = "fixture-only-plugin-option";
+const authSecret = "fixture-only-opencode-auth-credential";
+
+function write(path, contents, mode = 0o600) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, contents, { mode });
+}
+
+function writeJson(path, value) {
+  write(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function writeApp(dir, version, marker) {
+  const bin = {
+    waystation: "./bin/waystation.mjs",
+    "waystation-service": "./bin/waystation-service.mjs",
+    "waystation-backup": "./bin/waystation-backup.mjs",
+    "waystation-migrate": "./bin/waystation-migrate.mjs",
+  };
+  const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
+  writeJson(join(dir, "package.json"), { name: "the-waystation", version, type: "module", bin, exports });
+  for (const entry of [...Object.values(bin), ...Object.values(exports)]) {
+    write(join(dir, entry), `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(marker)}, "executed fixture app");
+process.exit(99);
+`, 0o700);
+  }
+}
+
+function writeHerdrPayload(dir) {
+  writeJson(join(dir, "layouts/waystation.json"), { id: "root", type: "row", children: [] });
+  const assets = {
+    "waystation-activity": ["activity.js"],
+    "waystation-chrome": [
+      "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
+      "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
+      "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf",
+    ],
+    "waystation-creations": [
+      "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
+      "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
+      "wick-cli.js", "wick-sidebar.js",
+    ],
+  };
+  for (const [name, files] of Object.entries(assets)) {
+    const mod = join(dir, "mods", name);
+    writeJson(join(mod, "mod.json"), { place: "none" });
+    write(join(mod, "main.js"), "export {};\n");
+    for (const file of files) write(join(mod, file), `Fixture: ${file}\n`);
+  }
+}
+
+function writeOpenCodeConfig(path, ...plugins) {
+  write(path, `{
+  // Keep the unrelated entry, comments, options, and trailing commas.
+  "plugins": [
+    "fixture-unrelated-plugin",
+    ${plugins.join(",\n    ")},
+  ],
+}
+`);
+}
+
+function fixture(t, form = "string") {
+  const dir = mkdtempSync("/tmp/opencode/ws-activation-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, "home");
+  const configHome = join(home, ".config");
+  const dataHome = join(home, ".local/share");
+  const runtimeDir = join(dir, "run");
+  const artifact = join(dir, "releases", `the-waystation-${nextVersion}`);
+  const config = join(dir, "host.json");
+  const appDir = join(dataHome, "waystation/app");
+  const nextAppDir = join(artifact, "app");
+  const openCodeConfig = join(configHome, "explicit/opencode.jsonc");
+  const herdrHome = join(configHome, "herdr-app");
+  const cli = join(home, ".local/bin/waystation");
+  const currentCli = join(appDir, "bin/waystation.mjs");
+  const service = {
+    unit: join(configHome, "systemd/user/waystation.service"),
+    unitSource: join(home, ".dotfiles/systemd/user/waystation.service"),
+    runtimeDir,
+    store: join(dataHome, "waystation/checkout/data"),
+    socket: join(runtimeDir, "waystation/service.sock"),
+    ingress: "tailscale",
+  };
+  writeJson(config, { appDir, openCodeConfig, herdrHome, service, activation: { cli } });
+
+  const marker = join(dir, "unexpected-command");
+  writeApp(appDir, currentVersion, marker);
+  writeApp(nextAppDir, nextVersion, marker);
+  writeHerdrPayload(join(artifact, "herdr"));
+  writeJson(join(herdrHome, "layouts/main.json"), { id: "stock-layout" });
+
+  const packagePath = JSON.stringify(appDir);
+  const managedEntry = form === "object"
+    ? `{ "package": ${packagePath}, "options": { "token": "${pluginSecret}", "enabled": true, }, }`
+    : packagePath;
+  writeOpenCodeConfig(openCodeConfig, managedEntry);
+  // Discovery of the default config must not override the explicit host setting.
+  const defaultConfig = join(configHome, "opencode/opencode.jsonc");
+  const auth = join(dataHome, "opencode/auth.json");
+  writeOpenCodeConfig(defaultConfig, '"the-waystation@2.3.3"');
+  writeJson(auth, { fixture: { key: authSecret } });
+
+  write(service.unitSource, [
+    "[Service]",
+    [
+      "ExecStart=/usr/bin/env -i",
+      `WAYSTATION_STORE=${service.store}`,
+      "WAYSTATION_SOCKET=%t/waystation/service.sock",
+      `WAYSTATION_INGRESS=${service.ingress}`,
+      "WAYSTATION_APPLICATION_WRITE=1",
+      "WAYSTATION_OBSERVATION_WRITE=1",
+      `FIXTURE_CREDENTIAL=${unitSecret}`,
+      process.execPath,
+      join(appDir, "bin/waystation-service.mjs"),
+    ].join(" "),
+    "",
+  ].join("\n"));
+  mkdirSync(dirname(service.unit), { recursive: true, mode: 0o700 });
+  symlinkSync(service.unitSource, service.unit);
+  mkdirSync(dirname(service.socket), { recursive: true, mode: 0o700 });
+  write(join(service.store, "epoch"), "fixture-store-epoch\n");
+  mkdirSync(dirname(cli), { recursive: true, mode: 0o700 });
+  symlinkSync(currentCli, cli);
+
+  const path = join(dir, "fixture-bin");
+  for (const command of ["curl", "gh", "herdr", "npm", "opencode", "sudo", "systemctl", "tailscale", "wget"]) {
+    write(join(path, command), `#!/bin/sh\nprintf '%s\\n' '${command}' >> '${marker}'\nexit 99\n`, 0o700);
+  }
+  symlinkSync("/usr/bin/flock", join(path, "flock"));
+  const tmp = join(dir, "tmp");
+  const callerRuntime = join(dir, "caller-run");
+  mkdirSync(tmp, { mode: 0o700 });
+  mkdirSync(callerRuntime, { mode: 0o700 });
+  const env = {
+    HOME: home,
+    XDG_CONFIG_HOME: configHome,
+    XDG_DATA_HOME: dataHome,
+    XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_STATE_HOME: join(home, ".local/state"),
+    XDG_RUNTIME_DIR: callerRuntime,
+    HERDR_APP_HOME: herdrHome,
+    PATH: path,
+    TMPDIR: tmp,
+  };
+  return { dir, artifact, config, env, appDir, nextAppDir, openCodeConfig, cli, service, auth, defaultConfig, herdrHome };
+}
+
+function snapshot(path) {
+  const stat = lstatSync(path, { bigint: true });
+  // Ignore atime so inspection itself is not mistaken for a write.
+  const meta = [stat.ino, stat.mode, stat.uid, stat.gid, stat.mtimeNs, stat.ctimeNs];
+  if (stat.isDirectory()) {
+    return [meta, readdirSync(path).sort().map((name) => [name, snapshot(join(path, name))])];
+  }
+  if (stat.isSymbolicLink()) return [meta, readlinkSync(path)];
+  return [meta, createHash("sha256").update(readFileSync(path)).digest("hex")];
+}
+
+function assertNoCredentials(...output) {
+  const leakedCredential = output.some((stream) =>
+    [unitSecret, pluginSecret, authSecret].some((secret) => stream?.includes(secret)));
+  assert.equal(leakedCredential, false, "installer must not echo credentials or plugin options");
+}
+
+function fixtureNode(f, args, input) {
+  const result = spawnSync(process.execPath, args, {
+    cwd: f.dir,
+    env: f.env,
+    input,
+    encoding: "utf8",
+    timeout: 5000,
+    killSignal: "SIGKILL",
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+  });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  let body;
+  try {
+    body = JSON.parse(result.stdout);
+  } catch {
+    assert.fail(`installer must emit JSON on stdout (status ${result.status}, stderr ${JSON.stringify(result.stderr.slice(0, 500))})`);
+  }
+  return { status: result.status, body };
+}
+
+function plan(f) {
+  const before = snapshot(f.dir);
+  const result = fixtureNode(f, [installer, "plan", "--artifact", f.artifact, "--config", f.config]);
+  assert.deepEqual(snapshot(f.dir), before, "preview must not change the fixture or run host commands");
+  return result;
+}
+
+function assertDrift({ status, body }, path) {
+  assert.ok(Number.isInteger(status) && status > 0, "drift must block the preview");
+  assert.ok(Array.isArray(body.errors), "blocked preview must report structured errors");
+  assert.ok(body.errors.some((error) => error.code === "target_drift" && error.path === path),
+    `expected target_drift for ${path}`);
+}
+
+for (const form of ["string", "object"]) {
+  test(`activation preview identifies the linked upgrade from a ${form} OpenCode plugin entry`, (t) => {
+    const f = fixture(t, form);
+    const { status, body } = plan(f);
+    assert.equal(status, 0);
+    assert.equal(body.activation.current.appDir, f.appDir);
+    assert.equal(body.activation.current.version, currentVersion);
+    assert.equal(body.activation.next.appDir, f.nextAppDir);
+    assert.equal(body.activation.next.version, nextVersion);
+    assert.ok(Array.isArray(body.activation.components));
+    for (const component of ["service", "cli", "opencode"]) {
+      assert.ok(body.activation.components.includes(component), `preview must list ${component}`);
+    }
+  });
+}
+
+test("activation preview rejects duplicate managed OpenCode plugin entries", (t) => {
+  const f = fixture(t);
+  const packagePath = JSON.stringify(f.appDir);
+  writeOpenCodeConfig(f.openCodeConfig, packagePath, `{ "package": ${packagePath} }`);
+  assertDrift(plan(f), f.openCodeConfig);
+});
+
+test("activation preview rejects a foreign Waystation OpenCode plugin entry", (t) => {
+  const f = fixture(t);
+  writeOpenCodeConfig(f.openCodeConfig, JSON.stringify(f.appDir), '"the-waystation@2.3.3"');
+  assertDrift(plan(f), f.openCodeConfig);
+});
+
+test("activation preview rejects an explicit OpenCode Waystation disable marker", (t) => {
+  const f = fixture(t);
+  writeOpenCodeConfig(f.openCodeConfig, JSON.stringify(f.appDir), '"-waystation"');
+  assertDrift(plan(f), f.openCodeConfig);
+});
+
+for (const kind of ["wrapper", "foreign symlink"]) {
+  test(`activation preview rejects a CLI ${kind}`, (t) => {
+    const f = fixture(t);
+    unlinkSync(f.cli);
+    if (kind === "wrapper") {
+      write(f.cli, `#!/bin/sh\nexec '${join(f.appDir, "bin/waystation.mjs")}' "$@"\n`, 0o700);
+    } else {
+      const foreignBin = join(f.dir, "foreign/waystation");
+      write(foreignBin, "#!/bin/sh\nexit 99\n", 0o700);
+      symlinkSync(foreignBin, f.cli);
+    }
+    assertDrift(plan(f), f.cli);
+  });
+}
+
+function lifecycleFixture(t, { herdr = false } = {}) {
+  const f = fixture(t, "object");
+  const herdrActivation = herdr ? configureHerdrActivation(f) : undefined;
+  const receipt = join(f.env.XDG_STATE_HOME, "waystation/receipts/upgrade.json");
+  mkdirSync(dirname(receipt), { recursive: true, mode: 0o700 });
+  const before = {
+    unit: readFileSync(f.service.unitSource),
+    unitLink: snapshot(f.service.unit),
+    openCode: readFileSync(f.openCodeConfig),
+    cli: readlinkSync(f.cli),
+  };
+  const untouched = [
+    f.config, f.auth, f.defaultConfig, ...(herdrActivation?.unrelated ?? [f.herdrHome]),
+    f.service.store, f.artifact, f.appDir, f.env.TMPDIR,
+  ].map((path) => [path, snapshot(path)]);
+  return { ...f, receipt, before, untouched, herdrActivation };
+}
+
+function approvedDigest(f) {
+  const { status, body } = plan(f);
+  assert.equal(status, 0, "a read-only activation preview must succeed before apply");
+  assert.match(body.activation.digest, /^[0-9a-f]{64}$/);
+  return body.activation.digest;
+}
+
+const restartEdit = "// User edit while the injected runtime was restarting\n";
+
+function lifecycleDriver(f, command, {
+  approve, failRestart = false, editDuringRestart = false, pauseAtRestart = false, failReadiness = false,
+  publicCommand = false, failPreflight = false, failActivation = false, editDuringVerify = false,
+} = {}) {
+  assert.ok(lstatSync(lifecycleModule, { throwIfNoEntry: false })?.isFile(),
+    "Missing installer upgrade transaction boundary: scripts/waystation-lifecycle.mjs");
+  const args = { config: f.config, receipt: f.receipt, approve };
+  if (command === "apply") args.artifact = f.artifact;
+  const argv = [command, "--config", f.config, "--receipt", f.receipt, "--approve", approve];
+  if (command === "apply") argv.push("--artifact", f.artifact);
+  const observesHerdr = f.herdrActivation !== undefined;
+  return `
+    import { createHash } from "node:crypto";
+    import { appendFileSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+    import { join } from "node:path";
+    import { applyUpgrade, rollbackUpgrade } from ${JSON.stringify(lifecycleModule.href)};
+    import { runInstaller } from ${JSON.stringify(pathToFileURL(installer).href)};
+    ${snapshot.toString()}
+    ${snapshotToken.toString()}
+    const herdrUnchanged = () =>
+      snapshotToken(${JSON.stringify(f.herdrHome)}) === ${JSON.stringify(f.herdrActivation?.beforeToken)};
+    const operations = [];
+    let restarts = 0;
+    let readinessChecks = 0;
+    let activations = 0;
+    const runtime = {
+      ${publicCommand ? `
+      async inspectUserUnit(target) { operations.push(["inspect", target]); },
+      async verifyUserUnit(target) {
+        operations.push(["verify", target]);
+        await Promise.resolve();
+        if (${failPreflight}) {
+          throw Object.assign(new Error("fixture: old service not ready"),
+            { code: "runtime_service_unverified", path: target.unit });
+        }
+        if (${editDuringVerify}) {
+          appendFileSync(${JSON.stringify(f.openCodeConfig)}, ${JSON.stringify(restartEdit)});
+        }
+      },
+      async activateUserUnit(target) {
+        operations.push(["activate", target, readlinkSync(${JSON.stringify(f.cli)})]);
+        if (++activations === 1 && ${failActivation}) throw new Error("fixture: activation failed");
+      },
+      ` : ""}
+      reloadUserManager() { operations.push(["reload"]); },
+      async restartUserUnit(unit) {
+        const target = readlinkSync(${JSON.stringify(f.cli)});
+        operations.push(["restart", unit, target, ...(${observesHerdr} ? [herdrUnchanged()] : [])]);
+        await Promise.resolve();
+        if (${pauseAtRestart}) {
+          await new Promise(() => {
+            process.on("message", () => {});
+            process.send({ event: "restart", target });
+          });
+        }
+        if (${editDuringRestart}) {
+          appendFileSync(${JSON.stringify(f.openCodeConfig)}, ${JSON.stringify(restartEdit)});
+        }
+        if (++restarts === 1 && ${failRestart}) throw new Error("fixture: restart failed");
+      },
+      ${observesHerdr && !publicCommand ? `
+      async verifyUserUnit({ unit, unitSource, node, entrypoint, socket }) {
+        const check = ++readinessChecks;
+        await new Promise((resolve) => setImmediate(resolve));
+        operations.push(["verify", { unit, unitSource, node, entrypoint, socket }, herdrUnchanged()]);
+        if (check === 1 && ${failReadiness}) throw new Error("fixture: service not ready");
+      },
+      ` : ""}
+    };
+    try {
+      const run = ${command === "apply" ? "applyUpgrade" : "rollbackUpgrade"};
+      const result = ${publicCommand ? `await runInstaller(${JSON.stringify(argv)}, { createRuntime: () => runtime })`
+        : `await run(${JSON.stringify(args)}, runtime)`};
+      console.log(JSON.stringify({ result, operations }));
+    } catch (error) {
+      console.log(JSON.stringify({ error: { code: error.code, path: error.path }, operations }));
+      process.exitCode = 1;
+    }
+  `;
+}
+
+function lifecycle(f, command, options) {
+  // Import and inject at the module boundary inside the fixture's isolated environment.
+  return fixtureNode(f, ["--input-type=module", "-"], lifecycleDriver(f, command, options));
+}
+
+async function killPublisherAtRestart(f, approve) {
+  const input = lifecycleDriver(f, "apply", { approve, pauseAtRestart: true });
+  const child = spawn(process.execPath, ["--input-type=module", "-"], {
+    cwd: f.dir,
+    env: f.env,
+    timeout: 5000,
+    killSignal: "SIGKILL",
+    stdio: ["pipe", "pipe", "pipe", "ipc"],
+  });
+  let marker;
+  let killedAtRestart = false;
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (data) => { stdout += data; });
+  child.stderr.setEncoding("utf8").on("data", (data) => { stderr += data; });
+  const closed = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdin.once("error", reject);
+    child.once("message", (message) => {
+      marker = message;
+      killedAtRestart = child.kill("SIGKILL");
+    });
+    child.once("close", (status, signal) => resolve({ status, signal }));
+  });
+  child.stdin.end(input);
+  const { status, signal } = await closed;
+  assertNoCredentials(stdout, stderr, marker?.target);
+  assert.ok(killedAtRestart, `expected runtime restart marker before exit (status ${status}, signal ${signal})`);
+  assert.equal(signal, "SIGKILL");
+  assert.equal(marker.event, "restart");
+  assert.equal(marker.target, join(f.nextAppDir, "bin/waystation.mjs"),
+    "the disposable child must reach restart with the new CLI before being killed");
+}
+
+function assertUnrelatedState(f) {
+  for (const [path, before] of f.untouched) {
+    assert.deepEqual(snapshot(path), before, `upgrade must not change ${path}`);
+  }
+  assert.deepEqual(snapshot(f.service.unit), f.before.unitLink, "unit registration link must not be replaced");
+  assert.equal(lstatSync(join(f.dir, "unexpected-command"), { throwIfNoEntry: false }), undefined,
+    "lifecycle must not call real host commands or launch the fixture application");
+}
+
+function assertRestored(f) {
+  assert.equal(readFileSync(f.service.unitSource).equals(f.before.unit), true, "restore original unit bytes");
+  assert.equal(readFileSync(f.openCodeConfig).equals(f.before.openCode), true, "restore original JSONC bytes");
+  assert.equal(readlinkSync(f.cli), f.before.cli);
+  assertUnrelatedState(f);
+}
+
+function restartProtocol(f, cliTarget) {
+  return [["reload"], ["restart", basename(f.service.unit), cliTarget]];
+}
+
+test("installer applies and rolls back only the approved linked upgrade", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  const applied = lifecycle(f, "apply", { approve });
+  assert.equal(applied.status, 0);
+  const nextCli = join(f.nextAppDir, "bin/waystation.mjs");
+  assert.deepEqual(applied.body.operations, restartProtocol(f, nextCli));
+  assert.equal(readlinkSync(f.cli), nextCli);
+  const entry = "bin/waystation-service.mjs";
+  const expectedUnit = f.before.unit.toString("utf8").replace(join(f.appDir, entry), join(f.nextAppDir, entry));
+  const expectedConfig = f.before.openCode.toString("utf8")
+    .replace(JSON.stringify(f.appDir), JSON.stringify(f.nextAppDir));
+  assert.equal(readFileSync(f.service.unitSource).equals(Buffer.from(expectedUnit)), true,
+    "change only the service entrypoint, preserving settings, credentials, and all other unit bytes");
+  assert.equal(readFileSync(f.openCodeConfig).equals(Buffer.from(expectedConfig)), true,
+    "change only the managed package path, preserving JSONC comments, options and credentials");
+  assertUnrelatedState(f);
+  const receipt = lstatSync(f.receipt);
+  assert.ok(receipt.isFile() && (receipt.mode & 0o077) === 0, "receipt must be a private regular file");
+
+  const rolledBack = lifecycle(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0);
+  assert.deepEqual(rolledBack.body.operations, restartProtocol(f, f.before.cli));
+  assertRestored(f);
+});
+
+test("installer refuses rollback with an approval other than the original preview digest", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+  const wrongApproval = (approve[0] === "0" ? "1" : "0") + approve.slice(1);
+  const before = snapshot(f.dir);
+
+  const rolledBack = lifecycle(f, "rollback", { approve: wrongApproval });
+  assert.equal(rolledBack.status, 1);
+  assert.equal(rolledBack.body.error.code, "approval_drift");
+  assert.deepEqual(rolledBack.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "a wrong approval must not change targets or the receipt");
+});
+
+test("installer refuses rollback after an intervening OpenCode configuration edit", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+  const edited = Buffer.concat([readFileSync(f.openCodeConfig), Buffer.from("// User edit after activation\n")]);
+  write(f.openCodeConfig, edited);
+  const before = snapshot(f.dir);
+  const rolledBack = lifecycle(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 1);
+  assert.equal(rolledBack.body.error.code, "target_drift");
+  assert.equal(rolledBack.body.error.path, f.openCodeConfig);
+  assert.deepEqual(rolledBack.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "rollback drift must not change any component or its receipt");
+});
+
+test("installer restores the previous linked upgrade state if service restart fails", (t) => {
+  const f = lifecycleFixture(t);
+  const applied = lifecycle(f, "apply", { approve: approvedDigest(f), failRestart: true });
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "activation_failed");
+  assert.deepEqual(applied.body.operations, [
+    ...restartProtocol(f, join(f.nextAppDir, "bin/waystation.mjs")),
+    ...restartProtocol(f, f.before.cli),
+  ]);
+  assertRestored(f);
+});
+
+test("installer recovers a pending upgrade receipt after publisher process death", async (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  await killPublisherAtRestart(f, approve);
+  assert.ok(lstatSync(f.receipt).isFile(), "the process must leave a recovery receipt");
+
+  const rolledBack = lifecycle(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, "a dead publisher must not block rollback of its receipt");
+  assert.deepEqual(rolledBack.body.operations, restartProtocol(f, f.before.cli));
+  assertRestored(f);
+});
+
+test("installer refuses rollback when only the recorded upgrade phase is changed", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+  const receipt = JSON.parse(readFileSync(f.receipt, "utf8"));
+  assert.equal(receipt.phase, "applied");
+  receipt.phase = "rolling_back";
+  writeJson(f.receipt, receipt);
+  const before = snapshot(f.dir);
+
+  const rolledBack = lifecycle(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 1);
+  assert.equal(rolledBack.body.error.code, "receipt_invalid");
+  assert.equal(rolledBack.body.error.path, f.receipt);
+  assert.deepEqual(rolledBack.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "phase corruption must block before writes");
+});
+
+for (const kind of ["missing", "replaced"]) {
+  test(`installer refuses rollback when the previous release is ${kind}`, (t) => {
+    const f = lifecycleFixture(t);
+    const approve = approvedDigest(f);
+    assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+    if (kind === "missing") renameSync(f.appDir, join(f.dir, "retired-release"));
+    else write(f.before.cli, "#!/usr/bin/env node\nprocess.exit(98);\n");
+    const before = snapshot(f.dir);
+
+    const rolledBack = lifecycle(f, "rollback", { approve });
+    assert.equal(rolledBack.status, 1, "rollback must not point targets at an unverified previous release");
+    assert.equal(rolledBack.body.error.code, "target_drift");
+    assert.ok(rolledBack.body.error.path === f.appDir || rolledBack.body.error.path?.startsWith(`${f.appDir}/`),
+      "drift must identify the previous release");
+    assert.deepEqual(rolledBack.body.operations, []);
+    assert.deepEqual(snapshot(f.dir), before, "previous-release drift must block before writes");
+  });
+}
+
+for (const command of ["apply", "rollback"]) {
+  test(`installer ${command} does not report success after drift during restart`, (t) => {
+    const f = lifecycleFixture(t);
+    const approve = approvedDigest(f);
+    if (command === "rollback") assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+    const result = lifecycle(f, command, { approve, editDuringRestart: true });
+
+    assert.equal(result.status, 1, "a returning runtime callback is not proof that the targets still match");
+    assert.equal(result.body.error.code, command === "apply" ? "activation_failed" : "rollback_failed");
+    assert.deepEqual(result.body.operations,
+      restartProtocol(f, command === "apply" ? join(f.nextAppDir, "bin/waystation.mjs") : f.before.cli));
+    assert.equal(readFileSync(f.openCodeConfig, "utf8").endsWith(restartEdit), true,
+      "do not overwrite the intervening edit while compensating");
+    assert.ok(lstatSync(f.receipt).isFile(), "partial state must keep a recoverable receipt");
+    assertUnrelatedState(f);
+  });
+}
+
+for (const side of ["old", "staged"]) {
+  test(`activation preview rejects a non-executable ${side} CLI`, (t) => {
+    const f = fixture(t);
+    const cliEntry = join(side === "old" ? f.appDir : f.nextAppDir, "bin/waystation.mjs");
+    chmodSync(cliEntry, 0o600);
+    const { status, body } = plan(f);
+    assert.ok(status > 0, "a regular but non-executable CLI cannot be activated or restored");
+    assert.ok(body.errors?.some((error) =>
+      ["target_drift", "artifact_incompatible"].includes(error.code) && error.path === cliEntry),
+    `expected a blocking diagnostic at ${cliEntry}`);
+  });
+}
+
+test("installer repeats an approved upgrade to the same artifact without writes or runtime calls", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+  const before = snapshot(f.dir);
+  const repeated = lifecycle(f, "apply", { approve });
+  assert.equal(repeated.status, 0, "repeating the approved receipt must recognize the active release");
+  assert.equal(repeated.body.result.status, "unchanged");
+  assert.deepEqual(repeated.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "a repeat must leave the receipt and host targets unchanged");
+});
+
+test("installer refuses to repeat an approved upgrade after the staged application changes", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(lifecycle(f, "apply", { approve }).status, 0);
+  const manifest = join(f.nextAppDir, "package.json");
+  write(manifest, `${readFileSync(manifest, "utf8")}\n`);
+  const before = snapshot(f.dir);
+
+  const repeated = lifecycle(f, "apply", { approve });
+  assert.equal(repeated.status, 1);
+  assert.equal(repeated.body.error.code, "target_drift");
+  assert.equal(repeated.body.error.path, f.artifact);
+  assert.deepEqual(repeated.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "staged application drift must block before writes");
+});
+
+function snapshotToken(path) {
+  return JSON.stringify(snapshot(path), (_, value) => typeof value === "bigint" ? value.toString() : value);
+}
+
+function configureHerdrActivation(f) {
+  writeJson(f.config, {
+    ...JSON.parse(readFileSync(f.config, "utf8")),
+    activation: { cli: f.cli, herdr: true },
+  });
+  const block = (id, part) => ({
+    id, type: "block", content: { mod: "waystation-creations", props: { part } },
+  });
+  const wick = block("wick", "wick-sidebar");
+  const packaged = {
+    id: "root", type: "row", children: [{
+      id: "sidebar-lists", type: "column",
+      children: [block("spaces", "spaces"), block("observations", "observation-sidebar"), wick],
+    }],
+  };
+  const payload = join(f.artifact, "herdr");
+  const layoutPath = "layouts/waystation.json";
+  writeJson(join(payload, layoutPath), packaged);
+  const installed = structuredClone(packaged);
+  installed.title = "Local layout";
+  const entries = installed.children[0].children;
+  entries.pop();
+  Object.assign(entries[0].content.props, {
+    localLabel: "Local spaces",
+    creationCli: f.cli,
+    creationStore: f.service.store,
+    wickSocket: f.service.socket,
+  });
+  entries.push({ id: "local-note", type: "block", content: { mod: "local" } });
+  const oldLayout = Buffer.from(JSON.stringify(installed));
+  const layout = join(f.herdrHome, layoutPath);
+  write(layout, oldLayout);
+  const expectedLayout = structuredClone(installed);
+  expectedLayout.children[0].children.splice(2, 0, wick);
+
+  const modPath = "mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf";
+  const mod = join(f.herdrHome, modPath);
+  const oldMod = Buffer.from([0x00, 0xff, 0x01]);
+  const nextMod = Buffer.from([0x00, 0xfe, 0x02]);
+  write(mod, oldMod, 0o640);
+  write(join(payload, modPath), nextMod);
+
+  const wickPath = "mods/waystation-creations/wick-sidebar.js";
+  const wickModule = join(f.herdrHome, wickPath);
+  const localNote = join(f.herdrHome, "mods/waystation-creations/local-note.txt");
+  write(localNote, "User notes inside a managed mod directory\n");
+  return {
+    layout, oldLayout, expectedLayout, mod, oldMod, nextMod, wickModule,
+    nextWickModule: readFileSync(join(payload, wickPath)),
+    unrelated: [join(f.herdrHome, "layouts/main.json"), localNote],
+    beforeToken: snapshotToken(f.herdrHome),
+  };
+}
+
+function herdrReadinessProtocol(f) {
+  const nextCli = join(f.nextAppDir, "bin/waystation.mjs");
+  return [
+    ["reload"],
+    ["restart", basename(f.service.unit), nextCli, true],
+    ["verify", {
+      unit: f.service.unit,
+      unitSource: f.service.unitSource,
+      node: process.execPath,
+      entrypoint: join(f.nextAppDir, "bin/waystation-service.mjs"),
+      socket: f.service.socket,
+    }, true],
+  ];
+}
+
+test("activation preview lists Herdr actions and binds their inputs into the digest without writes", (t) => {
+  const f = lifecycleFixture(t, { herdr: true });
+  const { status, body } = plan(f);
+  assert.equal(status, 0, JSON.stringify(body.errors));
+  assert.ok(body.activation.components.includes("herdr"));
+  for (const path of [f.herdrActivation.layout, f.herdrActivation.mod, f.herdrActivation.wickModule]) {
+    assert.ok(body.activation.herdrActions.some((action) => action.path === path),
+      `preview must list a managed Herdr action for ${path}`);
+  }
+  assert.match(body.activation.digest, /^[0-9a-f]{64}$/);
+  write(f.herdrActivation.mod, Buffer.from([0x00, 0xfd, 0x03]));
+  assert.notEqual(approvedDigest(f), body.activation.digest, "approval must bind the installed Herdr bytes");
+});
+
+test("Herdr is published only after targeted restart and service readiness, and restored by rollback", (t) => {
+  const f = lifecycleFixture(t, { herdr: true });
+  const herdr = f.herdrActivation;
+  const approve = approvedDigest(f);
+  const applied = lifecycle(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body));
+  assert.deepEqual(applied.body.operations, herdrReadinessProtocol(f));
+  assert.deepEqual(readFileSync(herdr.mod), herdr.nextMod);
+  assert.deepEqual(readFileSync(herdr.wickModule), herdr.nextWickModule);
+  assert.deepEqual(JSON.parse(readFileSync(herdr.layout, "utf8")), herdr.expectedLayout);
+  assertUnrelatedState(f);
+
+  const rolledBack = lifecycle(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body));
+  assert.deepEqual(readFileSync(herdr.layout), herdr.oldLayout);
+  assert.deepEqual(readFileSync(herdr.mod), herdr.oldMod);
+  assert.equal(lstatSync(herdr.mod).mode & 0o777, 0o640);
+  assert.equal(lstatSync(herdr.wickModule, { throwIfNoEntry: false }), undefined);
+  assertRestored(f);
+});
+
+test("readiness failure restores the earlier upgrade components without writing Herdr", (t) => {
+  const f = lifecycleFixture(t, { herdr: true });
+  const result = lifecycle(f, "apply", { approve: approvedDigest(f), failReadiness: true });
+  assert.equal(result.status, 1);
+  assert.equal(result.body.error.code, "activation_failed");
+  assert.deepEqual(result.body.operations.slice(0, 5), [
+    ...herdrReadinessProtocol(f),
+    ["reload"],
+    ["restart", basename(f.service.unit), f.before.cli, true],
+  ]);
+  assert.equal(snapshotToken(f.herdrHome), f.herdrActivation.beforeToken);
+  assertRestored(f);
+});
+
+function publicCommand(f, command, options) {
+  return lifecycle(f, command, { ...options, publicCommand: true });
+}
+
+function readinessTarget(f, appDir) {
+  return { unit: f.service.unit, unitSource: f.service.unitSource, node: process.execPath,
+    entrypoint: join(appDir, "bin/waystation-service.mjs"), socket: f.service.socket };
+}
+
+test("public upgrade commands dispatch to approved service targets and verify without writes", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  const registration = { unit: f.service.unit, unitSource: f.service.unitSource };
+  const oldTarget = readinessTarget(f, f.appDir);
+  const newTarget = readinessTarget(f, f.nextAppDir);
+  const applied = publicCommand(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.deepEqual(applied.body.operations, [
+    ["inspect", registration], ["verify", oldTarget], ["activate", newTarget, join(f.nextAppDir, "bin/waystation.mjs")],
+  ]);
+
+  const before = snapshot(f.dir);
+  const verified = publicCommand(f, "verify", { approve });
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(verified.body.operations, [["verify", newTarget]]);
+  const repeated = publicCommand(f, "apply", { approve });
+  assert.equal(repeated.status, 0, JSON.stringify(repeated.body.error));
+  assert.equal(repeated.body.result.status, "unchanged");
+  assert.deepEqual(repeated.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), before, "verify and repeat must not write to the fixture");
+
+  const rolledBack = publicCommand(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.deepEqual(rolledBack.body.operations, [["inspect", registration], ["activate", oldTarget, f.before.cli]]);
+  assertRestored(f);
+});
+
+test("public apply rejects an unverified old service before writing anything", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  const before = snapshot(f.dir);
+  const applied = publicCommand(f, "apply", { approve, failPreflight: true });
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "runtime_service_unverified");
+  assert.deepEqual(applied.body.operations, [
+    ["inspect", { unit: f.service.unit, unitSource: f.service.unitSource }],
+    ["verify", readinessTarget(f, f.appDir)],
+  ]);
+  assert.deepEqual(snapshot(f.dir), before, "a failed running-service preflight must not create a lock or receipt");
+});
+
+test("public apply requests readiness of the restored service after a failed activation", (t) => {
+  const f = lifecycleFixture(t);
+  const applied = publicCommand(f, "apply", { approve: approvedDigest(f), failActivation: true });
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "activation_failed");
+  assert.deepEqual(applied.body.operations.slice(2), [
+    ["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")],
+    ["activate", readinessTarget(f, f.appDir), f.before.cli],
+  ]);
+  assertRestored(f);
+});
+
+test("public verify rejects target drift during its awaited service check", (t) => {
+  const f = lifecycleFixture(t);
+  const approve = approvedDigest(f);
+  assert.equal(publicCommand(f, "apply", { approve }).status, 0);
+  const verified = publicCommand(f, "verify", { approve, editDuringVerify: true });
+  assert.equal(verified.status, 1);
+  assert.equal(verified.body.error.code, "target_drift");
+  assert.equal(verified.body.error.path, f.openCodeConfig);
+  assert.deepEqual(verified.body.operations, [["verify", readinessTarget(f, f.nextAppDir)]]);
+  assert.equal(readFileSync(f.openCodeConfig, "utf8").endsWith(restartEdit), true);
+});
