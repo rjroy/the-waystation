@@ -86,6 +86,7 @@ export class ObservationSidebar {
 
   open(scope, target = {}) {
     if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
+    // Keep Herdr from closing on backdrop presses before the dialog can check its draft.
     openOverlay({ mod: "waystation-creations", kind: "dialog", modal: true, width: 560, height: 440,
       props: { observationDialog: true, observationBound: true, ...scope.authority, ...target } });
   }

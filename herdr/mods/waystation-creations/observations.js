@@ -393,9 +393,13 @@ export class Observations {
   }
 
   render(t) {
+    const panel = v_flex().id("observations").size_full().p(16).gap(8)
+      .bg(t.popover).text_color(t.foreground)
+      .on_mouse_down_out((e, cx) => {
+        if (e.button === "left") this.dismiss(cx);
+      });
     if (!this.authorityCurrent()) {
-      return v_flex().id("observations").size_full().p(16).gap(8)
-        .bg(t.popover).text_color(t.foreground)
+      return panel
         .child(note(t, "Observation configuration changed. Close this dialog to continue."))
         .when(this.unknownWrite, el => el.child(note(t,
           "The save outcome is unknown. Check the observations before trying again.", t.blocked)))
@@ -405,8 +409,7 @@ export class Observations {
         }));
     }
     const { scope } = this;
-    const base = v_flex().id("observations").size_full().min_h(0).p(16).gap(8)
-      .bg(t.popover).text_color(t.foreground).text_size(13)
+    const base = panel.min_h(0).text_size(13)
       .track_focus(this.handle).on_key_down((e, cx) => {
         if (e.key !== "escape") return;
         cx.stop_propagation();
