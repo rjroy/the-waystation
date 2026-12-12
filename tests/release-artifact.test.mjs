@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repo = fileURLToPath(new URL("../", import.meta.url));
+const entrypoint = "scripts/waystation-release.mjs";
+const manifest = {
+  name: "the-waystation",
+  version: "3.7.4",
+  type: "module",
+  bin: {
+    waystation: "./bin/waystation.mjs",
+    "waystation-service": "./bin/waystation-service.mjs",
+    "waystation-backup": "./bin/waystation-backup.mjs",
+    "waystation-migrate": "./bin/waystation-migrate.mjs",
+  },
+  exports: { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" },
+  files: ["bin/waystation.mjs", "bin/waystation-service.mjs", "bin/waystation-backup.mjs",
+    "bin/waystation-migrate.mjs", "src/server.mjs", "src/tui.tsx"],
+  dependencies: { "release-fixture-prod": "^1.0.0" },
+  devDependencies: { "release-fixture-dev": "^1.0.0" },
+};
+const archiveName = `${manifest.name}-${manifest.version}.tar.gz`;
+const font = "herdr/mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf";
+
+function write(path, data, mode = 0o644) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, data, { mode });
+}
+
+function writeJson(path, value) {
+  write(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function json(path) {
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function hash(path, algorithm, encoding) {
+  return createHash(algorithm).update(readFileSync(path)).digest(encoding);
+}
+
+function fixture(t) {
+  const dir = mkdtempSync("/tmp/opencode/ws-release-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, "home");
+  const tools = join(dir, "tools");
+  const marker = join(dir, "unexpected-service-manager");
+  const env = {
+    HOME: home, TMPDIR: join(dir, "tmp"),
+    XDG_CONFIG_HOME: join(home, "config"), XDG_RUNTIME_DIR: join(dir, "run"),
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(dir, "no-session-bus")}`,
+    PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    npm_config_offline: "true", npm_config_registry: "https://release-fixture.invalid/",
+    npm_config_cache: join(dir, "npm-cache"), npm_config_userconfig: join(dir, "empty-user-npmrc"),
+    npm_config_globalconfig: join(dir, "empty-global-npmrc"),
+  };
+  for (const path of [home, env.TMPDIR, env.XDG_RUNTIME_DIR]) mkdirSync(path, { mode: 0o700 });
+  for (const command of ["systemctl", "systemd-run", "busctl"]) {
+    write(join(tools, command), `#!/bin/sh\nprintf '%s\\n' '${command}' >> '${marker}'\nexit 99\n`, 0o755);
+  }
+  return { dir, marker, env };
+}
+
+function run(f, command, args, cwd = f.dir) {
+  const result = spawnSync(command, args, {
+    cwd, env: f.env, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+}
+
+function requireSuccess(result) {
+  assert.equal(result.status, 0, result.output);
+}
+
+function release(f, checkout, args) {
+  const script = join(checkout, entrypoint);
+  assert.ok(existsSync(script), `Missing requested release entrypoint: ${entrypoint}`);
+  const result = run(f, process.execPath, [script, ...args], checkout);
+  assert.equal(existsSync(f.marker), false, "release commands must not call a live service manager");
+  return result;
+}
+
+function writeApp(app) {
+  writeJson(join(app, "package.json"), manifest);
+  for (const path of manifest.files) {
+    write(join(app, path), "#!/usr/bin/env node\nexport {};\n", path.startsWith("bin/") ? 0o755 : 0o644);
+  }
+}
+
+function copyHerdr(herdr) {
+  for (const tree of ["layouts", "mods"]) cpSync(join(repo, "herdr", tree), join(herdr, tree), { recursive: true });
+}
+
+function writeDependency(path, name) {
+  const pkg = { name, version: "1.7.0", bin: { [name]: "bin.mjs" } };
+  writeJson(join(path, "package.json"), pkg);
+  write(join(path, "bin.mjs"), "#!/usr/bin/env node\nexport {};\n", 0o755);
+  return pkg;
+}
+
+function buildCheckout(f) {
+  assert.ok(existsSync(join(repo, entrypoint)), `Missing requested release entrypoint: ${entrypoint}`);
+  const checkout = join(f.dir, "checkout");
+  writeApp(checkout);
+  copyHerdr(join(checkout, "herdr"));
+  cpSync(join(repo, "scripts"), join(checkout, "scripts"), { recursive: true });
+  write(join(checkout, "source-only.txt"), "excluded by npm's package files list\n");
+  const { name, version, dependencies, devDependencies } = manifest;
+  const packages = { "": { name, version, dependencies, devDependencies } };
+  // The manifest has ranges; only the lock points at the local tarballs. A
+  // build that resolves afresh against a registry cannot install this fixture.
+  for (const [names, flags] of [[dependencies, {}], [devDependencies, { dev: true }]]) {
+    for (const dep of Object.keys(names)) {
+      const source = join(f.dir, dep);
+      const { version, bin } = writeDependency(join(source, "package"), dep);
+      const tarball = join(f.dir, `${dep}.tgz`);
+      requireSuccess(run(f, "tar", ["-czf", tarball, "-C", source, "package"]));
+      packages[`node_modules/${dep}`] = {
+        version, resolved: `file:${tarball}`, integrity: `sha512-${hash(tarball, "sha512", "base64")}`, bin,
+        ...flags,
+      };
+    }
+  }
+  writeJson(join(checkout, "package-lock.json"), { name, version, lockfileVersion: 3, requires: true, packages });
+  requireSuccess(run(f, "git", ["init", "--quiet"], checkout));
+  requireSuccess(run(f, "git", ["add", "--all"], checkout));
+  requireSuccess(run(f, "git", ["-c", "user.name=Release Fixture", "-c", "user.email=release@example.invalid",
+    "commit", "--quiet", "-m", "Release fixture"], checkout));
+  return checkout;
+}
+
+function validate(f, archive, checksum, checkout = repo) {
+  return release(f, checkout, ["validate", "--archive", archive, "--checksum", checksum]);
+}
+
+function uploadedPair(f, kind) {
+  const archive = join(f.dir, archiveName);
+  const checksum = `${archive}.sha256`;
+  if (kind === "wrong-checksum" || kind === "invalid-gzip") {
+    write(archive, "not a gzip archive\n");
+    const digest = kind === "wrong-checksum" ? "0".repeat(64) : hash(archive, "sha256", "hex");
+    write(checksum, `${digest}  ${basename(archive)}\n`);
+    return { archive, checksum };
+  }
+  const payload = join(f.dir, "payload");
+  const app = join(payload, "app");
+  const dep = "release-fixture-prod";
+  writeApp(app);
+  writeDependency(join(app, "node_modules", dep), dep);
+  mkdirSync(join(app, "node_modules/.bin"));
+  symlinkSync(`../${dep}/bin.mjs`, join(app, "node_modules/.bin", dep));
+  copyHerdr(join(payload, "herdr"));
+  const roots = ["app", "herdr"];
+  if (kind === "extra-root") {
+    write(join(payload, "unexpected.txt"), "not part of the deployment payload\n");
+    roots.push("unexpected.txt");
+  }
+  if (kind === "missing-font") unlinkSync(join(payload, font));
+  requireSuccess(run(f, "tar", ["--format=ustar", "-czf", archive, "-C", payload, ...roots]));
+  write(checksum, `${hash(archive, "sha256", "hex")}  ${basename(archive)}\n`);
+  return { archive, checksum };
+}
+
+test("build packages the versioned npm app with locked production dependencies and the Herdr payload", (t) => {
+  const f = fixture(t);
+  const checkout = buildCheckout(f);
+  const output = join(f.dir, "output");
+  mkdirSync(output);
+  requireSuccess(release(f, checkout, ["build", "--output", output]));
+
+  const archive = join(output, archiveName);
+  const companion = readdirSync(output).find((name) =>
+    name === `${manifest.name}-${manifest.version}.sha256` || name === `${archiveName}.sha256`);
+  assert.ok(companion, "expected versioned SHA-256 companion");
+  const checksum = join(output, companion);
+  assert.equal(readFileSync(checksum, "utf8").trim().split(/\s+/)[0], hash(archive, "sha256", "hex"));
+
+  const expanded = join(f.dir, "expanded");
+  mkdirSync(expanded);
+  requireSuccess(run(f, "tar", ["-xzf", archive, "-C", expanded]));
+  assert.deepEqual(readdirSync(expanded).sort(), ["app", "herdr"]);
+  const app = join(expanded, "app");
+  const dep = "release-fixture-prod";
+  assert.equal(json(join(app, "package.json")).version, manifest.version);
+  for (const path of manifest.files) {
+    assert.deepEqual(readFileSync(join(app, path)), readFileSync(join(checkout, path)), path);
+  }
+  assert.equal(existsSync(join(app, "source-only.txt")), false, "app should follow npm pack's file selection");
+  assert.equal(json(join(app, "node_modules", dep, "package.json")).version, "1.7.0");
+  assert.equal(readlinkSync(join(app, "node_modules/.bin", dep)), `../${dep}/bin.mjs`);
+  assert.equal(existsSync(join(app, "node_modules/release-fixture-dev")), false);
+  for (const path of ["herdr/layouts/waystation.json", "herdr/mods/waystation-activity/activity.js",
+    "herdr/mods/waystation-creations/agents.js", font]) {
+    assert.deepEqual(readFileSync(join(expanded, path)), readFileSync(join(checkout, path)), path);
+  }
+  requireSuccess(validate(f, archive, checksum, checkout));
+});
+
+test("validate accepts an independently assembled, stageable upload", (t) => {
+  const f = fixture(t);
+  const { archive, checksum } = uploadedPair(f, "complete");
+  requireSuccess(validate(f, archive, checksum));
+});
+
+test("validate rejects a checksum mismatch before treating invalid gzip bytes as an archive", (t) => {
+  const f = fixture(t);
+  const { archive, checksum } = uploadedPair(f, "wrong-checksum");
+  const result = validate(f, archive, checksum);
+  assert.notEqual(result.status, 0, result.output);
+  assert.match(result.output.replaceAll(basename(checksum), "<companion>"), /checksum|sha-?256/i);
+});
+
+for (const [kind, description] of [
+  ["invalid-gzip", "that is not a gzip archive"],
+  ["extra-root", "with an extra archive root entry"],
+  ["missing-font", "missing a required installer payload file"],
+]) {
+  test(`validate rejects a matching-checksum upload ${description}`, (t) => {
+    const f = fixture(t);
+    const { archive, checksum } = uploadedPair(f, kind);
+    const result = validate(f, archive, checksum);
+    assert.notEqual(result.status, 0, result.output);
+  });
+}

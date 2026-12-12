@@ -24,6 +24,24 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## CI, Releases, and Deployment
+
+- **CI:** Run `node scripts/waystation-test.mjs` for the focused local gate.
+  [CI](.github/workflows/ci.yml) runs it on pull requests and pushes to
+  `master`, then builds the release archive and smoke-tests it with the
+  standalone installer in scratch space. See the [release runbook](docs/waystation-release.md)
+  for dependencies and local build and smoke commands.
+- **Publishing:** The [manual release workflow](.github/workflows/release.yml)
+  requires a version tag that matches the workflow commit. It verifies the
+  uploaded archive and checksum before promoting a draft GitHub Release.
+  Merging, tagging, passing CI, and publishing are not deployment approval.
+- **Deployment:** Treat each live host change as a separate, explicitly
+  authorized operation. Use the [standalone installer](docs/waystation-installer.md)
+  to stage, plan, apply, verify, or roll back. Dotfiles and Ansible
+  orchestration must call the installer, not duplicate it. Use disposable
+  environments for development and CI. Do not deploy to `gsai` or change
+  live services or ingress as part of a test, merge, or release.
+
 <!-- BEGIN WAYSTATION INTEGRATION v:2 -->
 ## Waystation
 

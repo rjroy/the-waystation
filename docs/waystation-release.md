@@ -1,0 +1,91 @@
+# Waystation CI and releases
+
+The release workflow publishes two GitHub Release assets: `the-waystation-<version>.tar.gz`
+and `the-waystation-<version>.tar.gz.sha256`. It does not publish to npm,
+deploy to gsai or any other host, or modify a live service, store, OpenCode
+installation, or Herdr profile. Deployment is a separate operator decision.
+See the [standalone installer runbook](waystation-installer.md).
+
+## Run the CI gates locally
+
+Use Linux x64 with Node.js 26.14.0 and its npm, Git 2.31 or newer, tar,
+gzip, util-linux `flock`, and `/usr/bin/python3`. GitHub Actions builds and
+smoke-tests the dependency payload on Ubuntu 24.04 Linux x64. Other operating
+systems and architectures have not been verified. The scripts run from the
+repository root without Actions.
+
+```sh
+set -e
+npm ci --ignore-scripts --no-audit --no-fund
+node scripts/waystation-test.mjs
+
+output="$(mktemp -d)"
+version="$(node -p 'require("./package.json").version')"
+archive="$output/the-waystation-$version.tar.gz"
+node scripts/waystation-release.mjs build --output "$output"
+node scripts/waystation-release.mjs smoke --archive "$archive" --checksum "$archive.sha256"
+```
+
+The build uses the package's npm file selection and lockfile and bundles the
+Herdr payload. npm needs access to the locked dependencies for setup and the
+artifact build. Use an empty output directory. The smoke gate verifies the
+checksum, validates and stages the artifact through the installer, and
+checks the staged candidate in scratch space. It never activates the
+candidate. Keep the archive and checksum together.
+
+The focused test runner uses disposable stores and Unix sockets, doubles
+for host-management commands and GitHub publication, and the Herdr mod
+fixture with `--experimental-vm-modules`. Its explicit test list covers
+installation and activation logic, artifact build and validation, release
+publishing, service operations, and Herdr. It creates `/tmp/opencode` with
+private permissions if absent and leaves an existing safe directory
+unchanged. The tests need no registry access after setup and do not need
+GitHub credentials, a real OpenCode or Herdr process, or a running user
+service.
+
+The focused runner is not the full suite. Real OpenCode host tests are
+separate because they need a compatible native `opencode` executable and
+some install packages from the public npm registry. Set `OPENCODE_HOST_BIN`
+if the executable is not on `PATH`. The full `node --test tests/*.test.mjs`
+run also includes the HTTPS loopback fixtures and real TUI tests. The
+latter require Linux `bwrap` with unprivileged user and network namespaces,
+`tmux`, Python 3, and the native OpenCode executable; see the
+[TUI fixture guide](../tests/tui/README.md). Create a private `/tmp/opencode`
+first if you run those tests directly on a fresh machine.
+
+## Publish a release
+
+1. Verify the release commit on the default `master` branch passed CI and
+   has the intended `package.json` version. As a separate operator action,
+   create and push the corresponding tag, such as `v1.2.0` for version
+   `1.2.0`. Leave the tag fixed. The workflow never creates or moves tags.
+2. In GitHub Actions, select **Publish Waystation release**, choose the
+   **master** branch in **Run workflow**, and enter the existing tag. The tag
+   must be `v` followed by the manifest's exact SemVer version. Its Git
+   commit must be the exact workflow commit, not just an ancestor. If
+   `master` has advanced past the tag, do not move the tag to force a pass.
+3. Inspect both jobs. The read-only validation job runs the same tests,
+   build, and smoke gates as CI on pull requests and `master` pushes. It
+   hands off only the archive and checksum from that run. The publish job
+   rechecks the tag and commit, downloads those assets, and is the only job
+   with repository write permission. Publications run one at a time.
+4. The publisher validates both local files and refuses an existing release
+   or draft for the tag. It creates a draft, downloads both assets back from
+   GitHub, and compares each to its original local bytes before promoting
+   the draft. The final release should list the exact two named assets.
+
+If tests, build, smoke, tag verification, or the artifact handoff fails,
+fix the reported failure before dispatching again. Do not bypass the gate
+by uploading unverified files. A pushed tag remains visible even when
+validation fails. The [tag-pinned OpenCode source channel](ai-install.md) is
+separate from the standalone release assets; the presence of a tag is not
+evidence that those assets passed verification.
+
+An error during draft creation, asset upload, or verification of the
+downloaded assets can leave an incomplete draft. Retain the run logs and
+inspect the draft using a GitHub account or token with contents write
+access. The publisher neither repairs nor promotes a failed draft, and a
+retry refuses it. After confirming that it is still a failed draft and that
+no publication is in progress, delete only that draft and retry; keep the
+tag. If the release is already public, inspect it rather than deleting or
+replacing it automatically.
