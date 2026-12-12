@@ -501,13 +501,18 @@ function validateSelection(options) {
   }
 }
 
+class WorkerCapacityError extends Error {}
+
 // Each bounded worker uses the same lock and recovery path as local callers.
 // A separate process keeps synchronous flock and filesystem work off the listener.
 function workers(store) {
   const active = new Set();
   let stopping = false;
   function run(operation, scope, id, request) {
-    if (stopping || active.size >= 4) return { promise: Promise.reject(new Error("worker unavailable")), cancel() {} };
+    if (stopping || active.size >= 4) {
+      const error = stopping ? new Error("worker unavailable") : new WorkerCapacityError("worker unavailable");
+      return { promise: Promise.reject(error), cancel() {} };
+    }
     const child = spawn(process.execPath, [workerFile, "--service-worker"], {
       detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
     });
@@ -650,9 +655,14 @@ export async function startService({
             const result = await task.promise;
             log("Creation %s completed: %d %s", creationRoute, result.status, result.body.error ?? "ok");
             if (!res.destroyed) reply(res, result.status, result.body);
-          } catch {
-            log("Creation %s worker failed or was interrupted", creationRoute);
-            if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
+          } catch (error) {
+            if (write && error instanceof WorkerCapacityError) {
+              log("Creation remember refused before dispatch: worker pool full");
+              if (!res.destroyed) reply(res, 503, { error: "service_busy" });
+            } else {
+              log("Creation %s worker failed or was interrupted", creationRoute);
+              if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
+            }
           } finally {
             res.off("close", cancelOnClose);
           }

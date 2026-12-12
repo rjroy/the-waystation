@@ -83,6 +83,8 @@ async function reply(args) {
     switch (error?.code) {
       case "ECONNREFUSED":
         return failure("service_unreachable", "The Waystation service refused the connection.");
+      case "service_busy":
+        return failure(error.code, "The Waystation service is busy and did not start the checkout write.");
       case "write_disabled":
         return failure("writes_disabled", "Writes are disabled on the Waystation service.");
       case "project_unregistered":

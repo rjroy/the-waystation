@@ -4,8 +4,8 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { connect } from "node:net";
-import { join, win32 } from "node:path";
+import { connect, createServer } from "node:net";
+import { delimiter, join, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -118,7 +118,64 @@ function post(tls, action, body) {
   });
 }
 
-async function fixture(t, { applicationWrite = true, seedMappings = true } = {}) {
+function writeFlockGate(file, socket) {
+  writeFileSync(file, `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const { connect } = require("node:net");
+const socket = ${JSON.stringify(socket)};
+function flock() {
+  const delimiter = ${JSON.stringify(delimiter)};
+  const PATH = process.env.PATH.split(delimiter).slice(1).join(delimiter);
+  const result = spawnSync("flock", process.argv.slice(2), { env: { ...process.env, PATH }, stdio: [0, 1, 2, 3] });
+  process.exitCode = result.status ?? 1;
+}
+if (!existsSync(socket)) {
+  flock();
+} else {
+  const gate = connect(socket);
+  let command = "";
+  gate.setEncoding("utf8");
+  gate.on("data", chunk => { command += chunk; });
+  gate.on("end", () => {
+    if (command === "release") flock();
+    else process.exitCode = 1;
+  });
+}
+`, { mode: 0o755 });
+}
+
+async function holdWorkerLocks(socket) {
+  let entered = 0;
+  const held = new Set();
+  const server = createServer((connection) => {
+    entered++;
+    held.add(connection);
+    connection.on("error", () => connection.destroy());
+    connection.once("close", () => held.delete(connection));
+  });
+  server.listen(socket);
+  await once(server, "listening");
+  let closed;
+  return {
+    get entered() { return entered; },
+    get held() { return held.size; },
+    async waitFor(count) {
+      // Each gate connection comes from a dispatched worker reaching its store lock.
+      while (entered < count) await once(server, "connection", { signal: AbortSignal.timeout(3000) });
+    },
+    finish(command = "release") {
+      if (!closed) {
+        closed = new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+        for (const connection of held) connection.end(command);
+        closed = bounded(closed, 5000, "worker lock gate did not close");
+      }
+      return closed;
+    },
+  };
+}
+
+async function fixture(t, { applicationWrite = true, seedMappings = true, gateWorkerLocks = false } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-creation-service-");
   const store = join(dir, "authority-store");
   const caller = join(dir, "caller");
@@ -130,29 +187,34 @@ async function fixture(t, { applicationWrite = true, seedMappings = true } = {})
   const stateFile = join(dir, "herdr-state.json");
   const otherStateFile = join(dir, "other-herdr-state.json");
   const mappings = join(store, "creation-checkouts.json");
-  let closeRelay, daemon, exited, ready;
+  const gateSocket = join(dir, "gate");
+  let closeRelay, daemon, exited, ready, workerGate;
   const relaySockets = new Set();
   t.after(async () => {
     try {
-      const closed = closeRelay?.();
-      for (const socket of relaySockets) socket.destroy();
-      if (closed) await bounded(closed, 5000, "creation HTTPS relay did not close");
+      await workerGate?.finish();
     } finally {
       try {
-        if (daemon) {
-          if (daemon.connected) daemon.disconnect();
-          let exit;
-          try {
-            exit = await bounded(exited, 5000, "creation authority did not exit after IPC shutdown");
-          } catch (error) {
-            daemon.kill("SIGKILL");
-            await bounded(exited, 2000, "creation authority did not exit after SIGKILL");
-            throw error;
-          }
-          if (ready) assert.deepEqual(exit, { code: 0, signal: null }, "creation authority must shut down cleanly");
-        }
+        const closed = closeRelay?.();
+        for (const socket of relaySockets) socket.destroy();
+        if (closed) await bounded(closed, 5000, "creation HTTPS relay did not close");
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          if (daemon) {
+            if (daemon.connected) daemon.disconnect();
+            let exit;
+            try {
+              exit = await bounded(exited, 5000, "creation authority did not exit after IPC shutdown");
+            } catch (error) {
+              daemon.kill("SIGKILL");
+              await bounded(exited, 2000, "creation authority did not exit after SIGKILL");
+              throw error;
+            }
+            if (ready) assert.deepEqual(exit, { code: 0, signal: null }, "creation authority must shut down cleanly");
+          }
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   });
@@ -200,6 +262,7 @@ require("node:fs").appendFileSync(${JSON.stringify(probes)}, ${JSON.stringify(pr
 process.exitCode = 2;
 `, { mode: 0o755 });
   }
+  if (gateWorkerLocks) writeFlockGate(join(authorityBin, "flock"), gateSocket);
   const guard = join(dir, "guard.cjs");
   writeProbeGuard(guard, caller, probes);
   daemon = spawn(process.execPath, ["--input-type=module", "-e", `
@@ -251,9 +314,16 @@ process.exitCode = 2;
           signal: AbortSignal.timeout(6000),
         }, (response) => {
           response.on("error", (error) => res.destroy(error));
-          if (beforeReply?.(req.url, response.statusCode) === false) {
+          const replacement = beforeReply?.(req.url, response.statusCode);
+          if (replacement === false) {
             res.destroy();
             response.destroy();
+            return;
+          }
+          if (replacement) {
+            res.writeHead(replacement.status, { "content-type": "application/json" });
+            res.end(JSON.stringify(replacement.body));
+            response.resume();
             return;
           }
           res.writeHead(response.statusCode, response.headers);
@@ -298,6 +368,12 @@ process.exitCode = 2;
     remoteProbes: () => readFileSync(remoteProbes, "utf8").trim().split("\n").map(JSON.parse),
     other: (operation, params, project) => invoke(operation, params, project, { ...client, FIXTURE_HERDR_STATE: otherStateFile }),
     beforeReply(callback) { beforeReply = callback; },
+    async holdWorkerLocks() {
+      assert.equal(gateWorkerLocks, true);
+      assert.equal(workerGate, undefined);
+      workerGate = await holdWorkerLocks(gateSocket);
+      return workerGate;
+    },
   };
 }
 
@@ -565,23 +641,85 @@ test("the adapter distinguishes a rejected project from a transient predispatch 
   denied(stale, "verification_failed");
 });
 
-test("the adapter reports an uncertain remember write when the authority's success reply is lost", { timeout: 30000 }, async (t) => {
-  const f = await fixture(t, { seedMappings: false });
-  const folder = f.childFolder;
-  const expected = { ...f.alphaRow, folder };
+test("a saturated creation daemon refuses remember before dispatch and accepts it after workers drain", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true });
+  const gate = await f.holdWorkerLocks();
+  const readers = Promise.allSettled(Array.from({ length: 4 }, () => post(f.tls, "list", { project: "alpha" })));
+  const params = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const remember = () => f.invoke("creation.remember", params, "alpha");
+  let refused, busy;
+  try {
+    await gate.waitFor(4);
+    [refused, busy] = await Promise.all([
+      post(f.tls, "remember", {
+        folder: params.folder, systemId: params.systemId, project: "alpha", repository: alphaOrigin,
+      }),
+      remember(),
+    ]);
+    assert.equal(gate.held, 4, "all worker slots must still be held when both remember replies arrive");
+    assert.equal(gate.entered, 4, "a refused remember must not reach a worker's store lock");
+    f.noSideEffects();
+  } finally {
+    await gate.finish();
+  }
+  for (const reader of await readers) {
+    assert.deepEqual(reader, { status: "fulfilled", value: { status: 200, body: { checkouts: [] } } });
+  }
+  f.noSideEffects();
+
+  const expected = { ...f.alphaRow, folder: params.folder };
+  ok(await remember(), expected);
+  ok(await f.invoke("creation.list", {}, "alpha"), { checkouts: [expected] });
+  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, 3,
+    "the adapter must not retry on its own");
+  f.noProbesOrFallback();
+  assert.deepEqual(refused, { status: 503, body: { error: "service_busy" } });
+  denied(busy, "service_busy");
+});
+
+test("a failed remember worker remains unknown after dispatch", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true });
+  const gate = await f.holdWorkerLocks();
   const statuses = [];
   f.beforeReply((path, status) => {
-    if (path !== "/v1/creation/remember") return;
-    statuses.push(status);
-    return false;
+    if (path === "/v1/creation/remember") statuses.push(status);
   });
-  const reply = await f.invoke("creation.remember", { folder, machine: null, systemId: "linux-core" }, "alpha");
-  assert.deepEqual(statuses, [200], "the relay must drop a real success reply after the authority commits");
-  ok(await f.invoke("creation.list", {}, "alpha"), { checkouts: [expected] });
-  assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, 1,
-    "the adapter must not retry an uncertain write");
-  denied(reply, "write_outcome_unknown");
-  f.noProbesOrFallback();
+  const remember = f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha");
+  const result = Promise.allSettled([remember]);
+  await gate.waitFor(1);
+  await gate.finish("fail");
+  const [reply] = await result;
+  assert.equal(reply.status, "fulfilled", JSON.stringify(reply));
+  assert.equal(gate.entered, 1, "the remember request reached a real worker before it failed");
+  assert.deepEqual(statuses, [503], "the daemon must not describe a dispatched worker failure as a refusal");
+  denied(reply.value, "write_outcome_unknown");
+  f.noSideEffects();
+});
+
+test("the adapter does not retry a committed remember when confirmation is replaced", { timeout: 30000 }, async (t) => {
+  for (const [name, replacement] of [
+    ["lost reply", false],
+    ["generic 503", { status: 503, body: { error: "service_unavailable" } }],
+  ]) {
+    await t.test(name, async (t) => {
+      const f = await fixture(t, { seedMappings: false });
+      const folder = f.childFolder;
+      const expected = { ...f.alphaRow, folder };
+      const statuses = [];
+      f.beforeReply((path, status) => {
+        if (path !== "/v1/creation/remember") return;
+        statuses.push(status);
+        return replacement;
+      });
+      const reply = await f.invoke("creation.remember", { folder, machine: null, systemId: "linux-core" }, "alpha");
+      assert.deepEqual(statuses, [200], "the relay must replace a real success reply after the authority commits");
+      ok(await f.invoke("creation.list", {}, "alpha"), { checkouts: [expected] });
+      assert.equal(f.requests.filter(({ path }) => path === "/v1/creation/remember").length, 1,
+        "the adapter must not retry an uncertain write");
+      denied(reply, "write_outcome_unknown");
+      f.noProbesOrFallback();
+    });
+  }
 });
 
 test("the adapter reports a refused connection as unreachable, not as an uncertain remember write", { timeout: 30000 }, async (t) => {

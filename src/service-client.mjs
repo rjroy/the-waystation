@@ -228,9 +228,10 @@ function postService({ url }, path, body, signal, observation = false, write = f
                    ...(path === "/v1/creation/resolve" ? ["checkout_unavailable"] : [])]],
                  [409, ["repository_ambiguous", "project_changed",
                    ...(path === "/v1/creation/resolve" ? ["checkout_ambiguous"] : [])]],
-                 [408, ["request_timeout"]], [413, ["body_too_large", "creation_history_capacity"]],
-                 [415, ["json_required"]],
-               ]) : new Map([
+                  [408, ["request_timeout"]], [413, ["body_too_large", "creation_history_capacity"]],
+                  [415, ["json_required"]],
+                  ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
+                ]) : new Map([
                  [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
                  [404, ["observation_unavailable", "project_unregistered"]], [409, ["revision_conflict"]],
                  [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],

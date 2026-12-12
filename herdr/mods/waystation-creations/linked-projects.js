@@ -372,7 +372,7 @@ export class LinkedProjects {
       }
     } catch (error) {
       const code = error instanceof ServiceRejection ? error.code : "write_outcome_unknown";
-      if (code === "verification_failed" || code === "service_unreachable") {
+      if (["verification_failed", "service_unreachable", "service_busy"].includes(code)) {
         // Nothing was dispatched. Cap the delay, not the number of attempts.
         this.scheduleRetry(write);
         return;

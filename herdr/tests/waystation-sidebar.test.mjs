@@ -2348,12 +2348,14 @@ test("Creations retries a transient discovery route failure while the Space stay
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "retry-id"]]);
 });
 
-test("Creations retries pre-dispatch verification failures but not an unknown write outcome", async t => {
-  for (const [code, message, expectedAttempts] of [
-    ["verification_failed", "The route could not be verified before dispatch.", 2],
-    ["write_outcome_unknown", "The write was dispatched but not confirmed.", 1],
+test("Creations retries pre-dispatch failures but not an unknown write outcome", async t => {
+  const uncertain = ["write_outcome_unknown", "The write was dispatched but not confirmed."];
+  for (const [name, failures, saves] of [
+    ["verification failure", [["verification_failed", "The route could not be verified before dispatch."]], true],
+    ["unknown outcome", [uncertain], false],
+    ["unknown outcome after a busy refusal", [["service_busy", "The service refused the write before dispatch."], uncertain], false],
   ]) {
-    await t.test(code, async () => {
+    await t.test(name, async () => {
       const persisted = rememberLocalRepo();
       let attempts = 0;
       const h = await creationsHost({
@@ -2362,15 +2364,17 @@ test("Creations retries pre-dispatch verification failures but not an unknown wr
         identifyCheckout: identifyLocalOrchard(),
         rememberCheckout: params => {
           if (params.folder !== repo.folder) return undefined;
-          if (++attempts === 1) return serviceError(code, message);
+          const failure = failures[attempts++];
+          if (failure) return serviceError(...failure);
           return persisted.rememberCheckout(params);
         },
       });
+      const expectedAttempts = failures.length + Number(saves);
       const tree = await visit(h, 65);
       assert.deepEqual(remembers(h, repo.folder), Array.from({ length: expectedAttempts }, () => ({
         folder: repo.folder, machine: null, systemId: repo.systemId,
       })), "only a known pre-dispatch failure may be retried for an unchanged open directory");
-      if (expectedAttempts === 2) {
+      if (saves) {
         assert.deepEqual(persisted.checkouts, [repo], "rediscovery succeeds within 65 seconds and persists the row");
         assert.equal(actionableRows(tree, repo.project).filter(row => row.down.right).length, 1);
       } else {
@@ -2389,6 +2393,7 @@ test("Creations recovers after a 20-second pre-dispatch outage without rapid ret
   for (const [code, message] of [
     ["verification_failed", "The route could not be verified before dispatch."],
     ["service_unreachable", "The service could not be reached before sending the request."],
+    ["service_busy", "The service refused the write before dispatch."],
   ]) {
     await t.test(code, async () => {
       const persisted = rememberLocalRepo();
