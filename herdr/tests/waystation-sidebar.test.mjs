@@ -80,6 +80,7 @@ function makeElement() {
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
+        if (key === "selectable") target.isSelectable = args[0] ?? true;
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
         if (key === "track_focus") target.focusHandle = args[0];
@@ -205,6 +206,10 @@ async function host(state, target = mod) {
     v_flex: makeElement, image: makeElement,
     svg: path => { const element = makeElement(); element.svgPath = path; return element; },
     Button: { new: makeElement },
+    TextView: {
+      html: (_id, source) => makeElement().child(source.replace(/<[^>]*>/g, "")),
+      markdown: (_id, source) => makeElement().child(source),
+    },
     InputState: { new: (options = {}) => {
       let value = options.value ?? "";
       const handlers = new Map();
@@ -1588,6 +1593,55 @@ test("What's next? opens a scrollable full answer, including plain prose without
     "opening the answer dialog requests initial focus on the scroll region without a click");
   assert.equal(actionableRows(prose.tree, "Open issue").length, 0, "no-ID prose is not an issue link");
   assertWickReadsOnly(h, { details: [linked.detail, prose.detail] });
+});
+
+test("What's next? copies only the reference for each linked issue", async () => {
+  const h = await wickHost();
+  // Moved issues retain their original slug, which need not match the recommendation project.
+  const movedIssue = "nursery-4.2";
+  const ids = [wickIssue, movedIssue];
+  const fixture = h.answers.get(repo.project);
+  fixture.issueIds = ids;
+  fixture.text += `\n\nAlso consider ${movedIssue}.`;
+
+  const { detail, tree } = await openWickAnswer(h, wickOpening);
+  const copies = elements(tree, node => node.click && text(node).trim() === "Copy reference");
+  assert.equal(copies.length, ids.length, "each linked issue, and only linked issues, has a copy button");
+  assert.deepEqual(detail.clipboard, [], "opening the recommendation does not copy anything");
+  const before = {
+    invocations: h.invocations.length,
+    sidebarCalls: h.sidebar.calls.length,
+    detailCalls: detail.calls.length,
+  };
+  for (const [index, id] of ids.entries()) {
+    const rendered = detail.view.render();
+    const link = elements(rendered, node => node.click && node.label === `Open issue ${id}`)[0];
+    assert.ok(link, `the link still offers to open ${id}`);
+    const pair = elements(rendered, node => node.items.includes(link))[0];
+    const copy = pair?.items.find(node => node?.click && text(node).trim() === "Copy reference");
+    assert.ok(copy?.tabStop && !copy.isDisabled, `${id} has a separate, keyboard-reachable copy button`);
+    await clickRow(detail, copy);
+    assert.deepEqual(detail.clipboard, ids.slice(0, index + 1).map(ref => `Read Waystation issue ${ref}`));
+    assert.ok(text(detail.view.render()).includes(wickEnding), "copying leaves the recommendation open");
+  }
+  assert.deepEqual(h.invocations.slice(before.invocations), [], "copying neither reads issue details nor reruns Wick");
+  assert.deepEqual(h.sidebar.calls.slice(before.sidebarCalls), [], "copying does not send to an agent");
+  assert.deepEqual(detail.calls.slice(before.detailCalls), [], "copying does not run a Herdr command");
+});
+
+test("What's next? exposes the reason as selectable text, separate from issue actions", async () => {
+  const h = await wickHost();
+  for (const [opening, ending] of [[wickOpening, wickEnding], [wickProse, wickProseEnding]]) {
+    const { detail, tree } = await openWickAnswer(h, opening);
+    const reason = elements(tree, node => node.isSelectable === true)
+      .find(node => text(node).includes(opening) && text(node).includes(ending));
+    // The description host checks the native selection affordance, not native drag or Copy handling.
+    assert.ok(reason, "the whole reason supports a native text selection, including across paragraphs");
+    assert.equal(actionableRows(reason, "Open issue").length, 0, "issue links are outside the reason selection");
+    assert.equal(actionableRows(reason, "Copy reference").length, 0, "copy buttons are outside the reason selection");
+    assert.equal(actionableRows(tree, opening).length, 0, "selecting the reason is not an issue action");
+    assert.deepEqual(detail.clipboard, [], "displaying selectable text does not copy it");
+  }
 });
 
 test("What's next? presents a registered project without a Creations checkout mapping", async () => {

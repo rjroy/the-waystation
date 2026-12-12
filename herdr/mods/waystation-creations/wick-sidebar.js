@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { Button, h_flex, ScrollHandle, v_flex } from "gpui-base";
+import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
 import { closeOverlay, layout, openOverlay, window } from "herdr";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
@@ -39,6 +39,14 @@ function text(t, value, color = t.foreground) {
 
 function prose(t, value) {
   return displayText(value).split(/\n/).map(line => text(t, line).min_h(17).flex_none().whitespace_normal());
+}
+
+function selectableReason(t, value) {
+  // Only our line breaks become markup. Keep everything from Wick as literal text.
+  const html = displayText(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll("\n", "<br>");
+  return div().min_w(0).flex_none().text_size(12).line_height("17px").text_color(t.foreground)
+    .child(TextView.html("wick-reason", `<span>${html}</span>`).selectable(true).scrollable(false));
 }
 
 function preview(answer) {
@@ -330,11 +338,17 @@ export class WickDetail {
       } else body.child(text(t, selected.issue === null ? "Couldn’t read this issue." : "Loading issue…", t.muted));
     } else if (current && this.answer) {
       this.answerRendered = true;
-      body.children(prose(t, this.answer.text));
+      body.child(selectableReason(t, this.answer.text));
       if (this.answer.issueIds.length) body.child(text(t, "Issues", t.muted).mt(8).font_semibold());
       for (const id of this.answer.issueIds) {
-        body.child(button(t, `wick-link-${id}`, `Open issue ${id}`,
-          cx => this.openIssue(id, cx)).px(8).text_color(t.accent).child(id));
+        body.child(h_flex().flex_none().items_center()
+          .child(button(t, `wick-link-${id}`, `Open issue ${id}`,
+            cx => this.openIssue(id, cx)).px(8).text_color(t.accent).child(id))
+          .child(button(t, `wick-copy-${id}`, `Copy reference for ${id}`, cx => {
+            if (this.current() && !this.selected && this.answer?.issueIds.includes(id)) {
+              cx.write_to_clipboard(`Read Waystation issue ${id}`);
+            }
+          }).px(8).child("Copy reference")));
       }
     } else {
       body.child(text(t, !current ? "This recommendation is no longer available." :
