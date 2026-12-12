@@ -3,12 +3,15 @@
 This is a read-only rehearsal guide, not an installation recipe or
 authorization to use real machines. Leave `WAYSTATION_APPLICATION_WRITE` and
 `WAYSTATION_OBSERVATION_WRITE` unset for this rehearsal. They separately opt in
-to application writes (including issue claims) and observation writes.
+to application writes (including issue claims and new Creations history
+entries) and observation writes.
 Protected knowledge also requires [separate host configuration](waystation-protected-knowledge.md).
 This rehearsal does not prove native Herdr attention delivery or Windows
 Herdr/OpenCode integration.
-The Tailscale-only ingress policy is verified against disposable Unix-socket
-fixtures. No live Tailscale Serve or Windows verification has been performed.
+Tests use disposable daemon and HTTPS fixtures. No live Tailscale Serve or
+Windows verification is claimed here. All application clients, including
+clients on the daemon host, need a trusted HTTPS origin. A client URL only
+points to an endpoint; it does not create one.
 
 The Linux service and service-owned checkout are separate from this repository.
 Host-specific unit files and persistent Tailscale Serve configuration belong
@@ -30,9 +33,10 @@ of this rehearsal.
   same either way. Reachability must be controlled by the approved Tailscale
   Serve/tailnet policy. Explicit `WAYSTATION_INGRESS=local` is never an
   approved Serve target.
-- Keep the HTTP service on that private Unix socket. Do not bind to a LAN or
-  wildcard address, expose Funnel, grant clients filesystem access, broaden
-  tailnet ACLs for convenience, or disable TLS verification.
+- Keep the daemon on that private Unix socket, which is the ingress target
+  and a readiness probe for the operator, not a client endpoint. Do not bind
+  to a LAN or wildcard address, expose Funnel, grant clients filesystem
+  access, broaden tailnet ACLs for convenience, or disable TLS verification.
 - Before exposing the endpoint, review the actual effective Tailscale Serve
   configuration and tailnet policy for the intended clients. Do not collect
   special per-user/device identity data or broaden policy to make the smoke
@@ -61,13 +65,12 @@ lock/journal files.
 ingress declares the deployment role. Tailscale policy is the sole client
 reachability check.
 
-For an approved pilot, start the service under its dedicated UID with explicit
-tailnet ingress. Substitute reviewed absolute paths and approved values; do
-not run this against the live store:
+For an approved pilot, start the service from the dedicated service account
+with explicit tailnet ingress. Substitute reviewed absolute paths and
+approved values; do not run this against the live store:
 
 ```sh
-sudo -u waystation env \
-  WAYSTATION_STORE='/srv/waystation-pilot/store' \
+WAYSTATION_STORE='/srv/waystation-pilot/store' \
   WAYSTATION_SOCKET='/run/waystation-pilot/service.sock' \
   WAYSTATION_INGRESS='tailscale' \
   node '/path/to/the-waystation/bin/waystation-service.mjs'
@@ -84,7 +87,7 @@ foreground:
 
 ```sh
 PORT='17494'
-sudo tailscale serve --https="$PORT" unix:/run/waystation-pilot/service.sock
+tailscale serve --https="$PORT" unix:/run/waystation-pilot/service.sock
 ```
 
 The reviewed Tailscale CLI is v1.104.7. Its local help describes Unix socket
@@ -92,8 +95,7 @@ targets as Unix-like-only; its foreground HTTPS Serve command accepts a target.
 Do not add `off` to this foreground command as a rollback: in this version,
 that selects a different top-level config path rather than disabling the
 foreground Serve watch. Do not configure `--bg` or a persistent host unit.
-The Windows client uses the resulting HTTPS URL; it never accesses the Unix
-socket.
+Clients use the resulting HTTPS origin; they never access the Unix socket.
 
 ## Windows read-only request
 
@@ -129,51 +131,73 @@ the response contains only fixture work. A wrong project slug should return
 HTTP 404 (`project_unregistered`); HTTPS/certificate, DNS, or connection
 failures are connectivity/configuration failures, not authorization results.
 
-## Optional OpenCode client check
-
-In [normal local use](ai-install.md), OpenCode loads one Waystation plugin
-entry and Waystation matches the active Git repository to a registered project.
-This disposable service-mode fixture instead uses an explicit registered
-project slug. Load only one Waystation plugin entry in the fixture, not a
-second copy alongside the installed plugin.
-
-Only after the independent HTTP smoke succeeds, a Windows OpenCode check may
-use a disposable OpenCode config that loads the reviewed local Waystation
-plugin. Do not edit the live OpenCode config or copy live credentials into the
-fixture. Set process-scoped environment variables in that PowerShell window
-before launching the disposable OpenCode process:
+For a packaged CLI that implements the HTTPS client contract, check the
+same fixture with:
 
 ```powershell
-$env:WAYSTATION_MODE = 'service'
-$env:WAYSTATION_URL = 'https://linux-host.example-tailnet.ts.net:17494'
-$env:WAYSTATION_PROJECT = 'fixtureproject'
-$env:WAYSTATION_SOCKET = $null
-opencode
+$env:WAYSTATION_URL = $ServiceUrl
+waystation issue list --project $Project --json
 ```
 
-The explicit service mode and HTTPS URL prevent accidental local mode; do not
-set `WAYSTATION_SOCKET`. The plugin requires an HTTPS origin, an explicit
-registered project slug, and a trusted TLS certificate. With the Waystation TUI
-plugin loaded, open **Project work** from the sidebar or command palette
+Do not carry legacy `WAYSTATION_SOCKET` or `WAYSTATION_MODE=local` settings
+into the client process. A CLI configuration or connection failure does not
+fall back to local data.
+
+## Optional OpenCode client check
+
+In [normal OpenCode use](ai-install.md), Waystation can match a session’s
+GitHub repository to a registered project. This disposable fixture instead
+pins an explicit registered project. Load only one Waystation plugin entry
+in the fixture, not a second copy alongside the installed plugin.
+
+Only after the independent HTTPS smoke succeeds, a Windows OpenCode check may
+use a disposable OpenCode config that loads the reviewed local Waystation
+plugin. Do not edit the live OpenCode config or copy live credentials into the
+fixture. Set `serviceUrl` and `project` on the plugin entry:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\the-waystation",
+      "options": {
+        "serviceUrl": "https://linux-host.example-tailnet.ts.net:17494",
+        "project": "fixtureproject"
+      }
+    }
+  ]
+}
+```
+
+Launch a new isolated OpenCode process with that config. The plugin requires
+an HTTPS origin and a trusted TLS certificate. With the Waystation TUI plugin
+loaded, open **Project work** from the sidebar or command palette
 (`/waystation-work`). Select a ready or in-progress issue and press Enter to
 read its description and notes. The panel is read-only: it uses the configured
 service project, not the active terminal's repository, and shows an error
 instead of falling back to local work if the service is unreachable.
 
-The HTTP smoke and TUI work panel need no model calls. Invoking the separate
+The HTTPS smoke and TUI work panel need no model calls. Invoking the separate
 `waystation_work` tool through a model is not part of this smoke. The
 service-backed work panel has been tested in an isolated Linux TUI; the panel
 itself has not been exercised on Windows.
+
+Herdr, if tested separately, uses the installed layout’s
+[`waystationService`](../herdr/README.md#configure-the-waystation-service)
+with the same HTTPS origin and fixture project. Keep writes off; this pilot
+does not exercise observation capture or creation of workspace history.
 
 ## Optional session-selection rehearsal
 
 The work-read pilot does not enable selection reporting. For a separate
 disposable rehearsal, set `WAYSTATION_SELECTION=1` on both the service and the
-service-mode OpenCode TUI launched inside Herdr. Keep the explicit
-`WAYSTATION_PROJECT` setting. This declares the report's project scope; it does
-not verify repository membership or authorize writes.
+OpenCode TUI process launched inside Herdr. Set `WAYSTATION_URL` and
+`WAYSTATION_PROJECT` in the TUI process environment, even if the plugin entry
+already supplies the endpoint and project for work reads. The project setting
+declares the report's scope; it does not verify repository membership or
+authorize writes.
 
-From a client with the same service transport and project configured:
+From a CLI process with the same `WAYSTATION_URL` and `WAYSTATION_PROJECT`:
 
 ```sh
 waystation selection --core "$CORE_ID" --terminal "$TERMINAL_ID"
@@ -198,9 +222,9 @@ The HTTPS work API lists work with `POST /v1/work` and reads an issue's
 description and notes with `POST /v1/work/issue`. Detail is available only for
 issues currently in that registered project's work list. Keep the pilot store
 disposable: peers that can reach the endpoint can read those fixture details.
-URL mode requires an HTTPS origin and explicit project slug; it rejects
-non-HTTPS, conflicting socket transport, missing project, and untrusted TLS
-certificates. This configuration leaves writes disabled. A successful read
+The pilot pins the project explicitly. Application clients reject non-HTTPS
+origins, legacy socket settings, and untrusted TLS certificates. This
+configuration leaves writes disabled. A successful read
 smoke is not evidence of write support, OpenCode session association, native Herdr
 attention, reliable event delivery/reconnect, or end-to-end Windows agent
 support.
@@ -210,7 +234,7 @@ process with Ctrl-C (or terminate only its verified process). In the authorized
 admin context, check:
 
 ```sh
-sudo tailscale serve status --json
+tailscale serve status --json
 ```
 
 Confirm the exact pilot endpoint is absent **before** stopping the Waystation

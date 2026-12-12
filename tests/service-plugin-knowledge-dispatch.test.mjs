@@ -1,20 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import plugin from "../src/server.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 test("service import dispatches only verified native workers", { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-plugin-dispatch-");
   const repo = join(dir, "repo");
-  const socket = join(dir, "daemon.sock");
   const hostFile = join(dir, "host.json");
   const hostId = "synthetic-dispatch-host";
   const token = "synthetic-dispatch-secret";
   const saved = { ...process.env };
-  const connections = new Set();
   const events = [];
   const timeline = [];
   const proposals = [];
@@ -25,25 +24,15 @@ test("service import dispatches only verified native workers", { timeout: 30000 
   let promptFailure = false;
   let holdProposal;
   let modernProposal = false;
-  let server;
-  t.after(async () => {
-    try {
-      for (const connection of connections) connection.destroy();
-      if (server?.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
-      Object.assign(process.env, saved);
-      rmSync(dir, { recursive: true, force: true });
-    }
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
   });
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_")) delete process.env[key];
+    if (key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED") delete process.env[key];
   }
   mkdirSync(repo);
-  writeFileSync(hostFile, JSON.stringify({ hostId, token, serviceSocket: socket }), { mode: 0o600 });
-  process.env.WAYSTATION_MODE = "service";
-  process.env.WAYSTATION_SOCKET = socket;
-  process.env.WAYSTATION_PROJECT = "alpha";
   const legacyId = randomUUID();
   const legacyOriginal = "confidential legacy original";
   const legacyCandidates = [{ author: "ses_legacy_curator", at: "2025-01-01T00:00:00.000Z",
@@ -53,7 +42,7 @@ test("service import dispatches only verified native workers", { timeout: 30000 
     assignments: { curator: null, reviewer: null }, candidates: legacyCandidates, reviews: [], original: legacyOriginal,
     revision: createHash("sha256").update(JSON.stringify([legacyId, "alpha", legacyOriginal, legacyCandidates])).digest("hex") };
 
-  server = createServer((req, res) => {
+  const endpoint = await startHttpsFixture(t, dir, { handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -89,12 +78,11 @@ test("service import dispatches only verified native workers", { timeout: 30000 
       if (operation === "proposal-get" && holdProposal) holdProposal(send);
       else send();
     });
-  });
-  server.on("connection", (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-  });
-  await new Promise((done, fail) => { server.once("error", fail); server.listen(socket, done); });
+  } });
+  trustFixtureAuthorities(t, endpoint.ca);
+  writeFileSync(hostFile, JSON.stringify({ hostId, token, serviceUrl: endpoint.url }), { mode: 0o600 });
+  process.env.WAYSTATION_URL = endpoint.url;
+  process.env.WAYSTATION_PROJECT = "alpha";
 
   const tools = new Map();
   await plugin.setup({

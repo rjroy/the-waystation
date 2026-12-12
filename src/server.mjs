@@ -1,22 +1,19 @@
 import { Plugin } from "@opencode/plugin";
 import { randomBytes } from "node:crypto";
-import { snapshot } from "./work-query.mjs";
-import { sessionOperation } from "./refresh.mjs";
 import { registerWorkRpc } from "./work-rpc.mjs";
 import { registerWickGuard } from "./wick-guard.mjs";
-import { knowledgeGetInput, knowledgeToolDefinitions, registerKnowledgeTools } from "./host-knowledge.mjs";
-import { setStoreOverride } from "./store-config.mjs";
-import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceMode, serviceRefresh, serviceWork } from "./service-client.mjs";
+import { knowledgeGetInput, knowledgeToolDefinitions } from "./host-knowledge.mjs";
+import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceRefresh, serviceWork } from "./service-client.mjs";
 import { repositoryForLocation } from "./github-repository.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 
 const marker = "[Waystation context]";
-const help = "Use waystation_work() for work, waystation_issue_get({id}) and waystation_issue_patch({id,revision,changes}) for issues, and waystation_refresh({issueIds,knowledgePaths,issueRefs,knowledgeRefs}) for current data. Shorthand uses the active project; issueRefs explicitly name {project,id}, knowledgeRefs name {scope,path}, including global. Knowledge tools provide explicitly scoped get, add, patch and remove; import creates a pending proposal for an assigned curator and independent reviewer. Use waystation_knowledge_redispatch for pending work. Configure an absolute WAYSTATION_STORE, initialize with waystation init, and register a Git repository with waystation register <slug> <repository>.";
+const help = "Use waystation_work() for work, waystation_issue_get({id}) and waystation_issue_patch({id,revision,changes}) for issues, and waystation_refresh({issueIds,knowledgePaths,issueRefs,knowledgeRefs}) for current data. Shorthand uses the active project; issueRefs explicitly name {project,id}, knowledgeRefs name {scope,path}, including global. Knowledge reads use explicit scope and path. Protected knowledge tools require host authorization.";
 const helpTopics = {
   issues: "Use waystation_work for ready and in-progress work. Use waystation_issue_find({query?,project?}) to find IDs or titles, including blocked and closed issues; an explicit project must be registered. Use waystation_issue_create to create in the active project, and waystation_issue_get then waystation_issue_patch with its revision to edit or reparent. Claim ready work with waystation_issue_claim; release with its epoch and generation, or take over with previousSession and that token. Preview a subtree transfer with waystation_issue_transfer_preview({id,destination}), then confirm with its token using waystation_issue_transfer_confirm. Mutations are scoped to the active project.",
   knowledge: "Use waystation_knowledge_get, add, patch and remove with explicit scope and path. Patch and remove require the current revision. Import source with waystation_knowledge_import to create a pending proposal and dispatch a curator; use waystation_knowledge_redispatch if dispatch needs retrying.",
   review: "Knowledge imports need an assigned curator to stage a candidate and an independent assigned reviewer to accept or reject it. Use waystation_knowledge_proposal_get to inspect the proposal and waystation_knowledge_redispatch to assign a worker. Preserve conflicts for operator decision.",
-  admin: "Set the store with the plugin's store option in OpenCode configuration, or the WAYSTATION_STORE environment variable for CLI commands. Run waystation init and waystation register <slug> <repository> to register each Git repository, then waystation setup to install the managed Waystation block in each registered repository's AGENTS.md. Session location determines the active project; model inputs cannot override mutation authority.",
+  admin: "Configure an HTTPS authority with the OpenCode plugin's serviceUrl option or WAYSTATION_URL. Set project or WAYSTATION_PROJECT to select a registered project explicitly; otherwise the session's GitHub repository determines its project. Model inputs cannot override mutation authority.",
 };
 
 const string = { type: "string" };
@@ -42,24 +39,6 @@ const refreshInput = {
   },
   additionalProperties: false,
 };
-
-function sessionTool(ctx, operation) {
-  return async (input, context) => {
-    try {
-      const session = await ctx.session.get({ sessionID: context.sessionID });
-      if (!session || session.id !== context.sessionID) throw new Error("Calling session identity unavailable.");
-      const result = sessionOperation(session.location?.directory, session.id, operation, input);
-      return { content: JSON.stringify(result) };
-    } catch (error) {
-      return { content: `Waystation ${operation} failed: ${error.message}` };
-    }
-  };
-}
-
-async function location(ctx, sessionID) {
-  const session = await ctx.session.get({ sessionID });
-  return session.location?.directory;
-}
 
 function serviceSessionTool(ctx, options, operation) {
   return async (input, context) => {
@@ -252,88 +231,49 @@ function renderWork(work) {
   return `Project: ${work.project}\n\nIn progress:\n${work.inProgress.map(line).join("\n") || "(none)"}\n\nReady:\n${work.ready.map(line).join("\n") || "(none)"}`;
 }
 
+async function sessionWork(ctx, options, { sessionID, signal }) {
+  const env = serviceEnvironment(options);
+  requireServiceConfig(env);
+  const key = serviceConfigurationKey(env);
+  const ensureCurrent = () => {
+    signal?.throwIfAborted();
+    if (key !== serviceConfigurationKey(serviceEnvironment(options))) throw new Error("Service configuration changed during work read");
+  };
+  ensureCurrent();
+  if (env.WAYSTATION_PROJECT) {
+    const work = await serviceWork(env, signal);
+    ensureCurrent();
+    return work;
+  }
+  const session = await ctx.session.get({ sessionID });
+  if (!session || session.id !== sessionID) throw new Error("Calling session identity unavailable");
+  const directory = session.location?.directory;
+  if (!directory || directory !== ctx.location?.directory) throw new Error("Session location changed");
+  const repository = repositoryForLocation(directory);
+  ensureCurrent();
+  const work = await serviceWork(env, signal, repository);
+  ensureCurrent();
+  const latest = await ctx.session.get({ sessionID });
+  if (!latest || latest.id !== sessionID || latest.location?.directory !== directory ||
+      ctx.location?.directory !== directory || repositoryForLocation(directory) !== repository) {
+    throw new Error("Session scope changed during work read");
+  }
+  ensureCurrent();
+  return work;
+}
+
 export default Plugin.define({
   id: "waystation",
   async setup(ctx) {
     const configured = ctx.options ?? {};
     const options = { serviceUrl: configured.serviceUrl, serviceSocket: configured.serviceSocket, project: configured.project };
     const env = serviceEnvironment(options);
-    if (serviceMode(env)) {
-      requireServiceConfig(env);
-      const hostFile = configured.knowledgeHostFile;
-      const host = loadKnowledgeHost(hostFile, env);
-      const hostConfigKey = serviceConfigurationKey(env);
-      await registerWorkRpc(ctx, options);
-      await ctx.tool.transform((editor) => {
-        editor.add({
-          name: "waystation_work",
-          description: "List the configured service project's in-progress and ready work.",
-          input: { type: "object", properties: {}, additionalProperties: false },
-          async execute(_input, context) {
-            try {
-              const current = serviceEnvironment(options);
-              requireServiceConfig(current);
-              const key = serviceConfigurationKey(current);
-              const ensureCurrent = () => {
-                if (key !== serviceConfigurationKey(serviceEnvironment(options))) throw new Error("Service configuration changed during work read");
-              };
-              const session = current.WAYSTATION_PROJECT ? null : await ctx.session.get({ sessionID: context.sessionID });
-              if (session && session.id !== context.sessionID) throw new Error("Calling session identity unavailable");
-              if (session && (!session.location?.directory || session.location.directory !== ctx.location.directory)) throw new Error("Session location changed");
-              const repository = session ? repositoryForLocation(session.location?.directory) : undefined;
-              ensureCurrent();
-              const work = await serviceWork(current, undefined, repository);
-              ensureCurrent();
-              if (session) {
-                const latest = await ctx.session.get({ sessionID: context.sessionID });
-                if (!latest || latest.id !== session.id || latest.location?.directory !== session.location.directory ||
-                    repositoryForLocation(latest.location.directory) !== repository) throw new Error("Session scope changed during work read");
-                ensureCurrent();
-              }
-              return { content: renderWork(work) };
-            }
-            catch (error) { return { content: `Waystation cannot read work: ${error.message}` }; }
-          },
-        });
-        registerIssueTools(editor, (operation) => serviceSessionTool(ctx, options, operation));
-        editor.add({
-          name: "waystation_knowledge_get",
-          description: "Read knowledge at an explicitly named scope and path.",
-          input: knowledgeGetInput,
-          execute: serviceSessionTool(ctx, options, "knowledge-get"),
-        });
-        if (host) for (const [name, description, input] of knowledgeToolDefinitions) {
-          if (name !== "get") editor.add({
-            name: `waystation_knowledge_${name}`, description, input,
-            execute: protectedKnowledgeTool(ctx, options, host, hostConfigKey, hostFile, name),
-          });
-        }
-        editor.add({
-          name: "waystation_refresh",
-          description: "Read fresh project work, selected issues and bounded knowledge without changing the chat history.",
-          input: refreshInput,
-          execute: serviceSessionTool(ctx, options, "refresh"),
-        });
-      });
-      return registerWickGuard(ctx, async (directory, signal) => {
-        const current = serviceEnvironment(options);
-        const key = serviceConfigurationKey(current);
-        const repository = repositoryForLocation(directory);
-        if (!repository) return null;
-        // A configured project may narrow this scope but cannot substitute for
-        // the checkout's registered repository when issuing a Wick session.
-        const { WAYSTATION_PROJECT: configuredProject, ...byRepository } = current;
-        const work = await serviceWork(byRepository, signal, repository);
-        if (configuredProject && configuredProject !== work.project) return null;
-        if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
-            repositoryForLocation(directory) !== repository) return null;
-        return work.project;
-      });
-    }
-    setStoreOverride(ctx.options?.store);
-    await registerWorkRpc(ctx);
+    requireServiceConfig(env);
+    const hostFile = configured.knowledgeHostFile;
+    const host = loadKnowledgeHost(hostFile, env);
+    const hostConfigKey = serviceConfigurationKey(env);
+    await registerWorkRpc(ctx, options);
     await ctx.tool.transform((editor) => {
-      registerKnowledgeTools(ctx, editor);
       editor.add({
         name: "waystation_help",
         description: "Explain available Waystation project management tools and setup.",
@@ -347,27 +287,56 @@ export default Plugin.define({
         description: "List the current project's in-progress and ready work without changing it.",
         input: { type: "object", properties: {}, additionalProperties: false },
         async execute(_input, context) {
-          try { return { content: renderWork(snapshot(await location(ctx, context.sessionID))) }; }
+          try { return { content: renderWork(await sessionWork(ctx, options, context)) }; }
           catch (error) { return { content: `Waystation cannot read work: ${error.message}` }; }
         },
       });
-      registerIssueTools(editor, (operation) => sessionTool(ctx, operation));
+      registerIssueTools(editor, (operation) => serviceSessionTool(ctx, options, operation));
+      editor.add({
+        name: "waystation_knowledge_get",
+        description: "Read knowledge at an explicitly named scope and path.",
+        input: knowledgeGetInput,
+        execute: serviceSessionTool(ctx, options, "knowledge-get"),
+      });
+      if (host) for (const [name, description, input] of knowledgeToolDefinitions) {
+        if (name !== "get") editor.add({
+          name: `waystation_knowledge_${name}`, description, input,
+          execute: protectedKnowledgeTool(ctx, options, host, hostConfigKey, hostFile, name),
+        });
+      }
       editor.add({
         name: "waystation_refresh",
         description: "Read fresh project work, selected issues and bounded knowledge without changing the chat history.",
         input: refreshInput,
-        execute: sessionTool(ctx, "refresh"),
+        execute: serviceSessionTool(ctx, options, "refresh"),
       });
     });
     await ctx.session.hook("context", async (event) => {
       let state;
-      try { state = `Active project: ${snapshot(await location(ctx, event.sessionID), false).project}.`; }
+      try {
+        const { project } = await sessionWork(ctx, options, event);
+        state = project ? `Active project: ${project}.` : "No linked Waystation project for this session.";
+      }
       catch (error) { state = `Project unavailable: ${error.message}`; }
       const text = `${marker} ${state} Use waystation_help(topic) for guidance, waystation_work() for work, and waystation_refresh() for current issues and knowledge.`;
       const index = event.system.findIndex((part) => part.text?.startsWith(marker));
       if (index < 0) event.system.push({ type: "text", text });
       else event.system[index] = { type: "text", text };
     });
-    return registerWickGuard(ctx, (directory) => snapshot(directory, false).project);
+    return registerWickGuard(ctx, async (directory, signal) => {
+      const current = serviceEnvironment(options);
+      requireServiceConfig(current);
+      const key = serviceConfigurationKey(current);
+      const repository = repositoryForLocation(directory);
+      if (!repository) return null;
+      // A configured project may narrow this scope but cannot substitute for
+      // the checkout's registered repository when issuing a Wick session.
+      const { WAYSTATION_PROJECT: configuredProject, ...byRepository } = current;
+      const work = await serviceWork(byRepository, signal, repository);
+      if (configuredProject && configuredProject !== work.project) return null;
+      if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
+          repositoryForLocation(directory) !== repository) return null;
+      return work.project;
+    });
   },
 });

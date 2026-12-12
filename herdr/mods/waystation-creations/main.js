@@ -3,10 +3,10 @@ import { View, div, image } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, machines, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
-import { creationCli } from "./creation-cli.js";
+import { creationClient, layoutService, sameService } from "./creation-cli.js";
 import { LinkedProjects } from "./linked-projects.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
-import { layoutObservationAuthority, observationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
+import { observationClient } from "./observation-cli.js";
 import { ObservationSidebar } from "./observation-sidebar.js";
 import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
@@ -24,14 +24,13 @@ export default class SheetSide extends View {
     }
     if (options?.observationDialog === true) {
       this.part = "observations";
-      const authority = persist && observationAuthority(options, window()?.platform);
-      const current = () => sameObservationAuthority(authority, layoutObservationAuthority());
-      const cli = authority && (!options.observationBound && !authority.observationService || current()) &&
-        observationCli(authority, options.observationBound || authority.observationService ? current : undefined);
-      if (cli) this.observations = new Observations(cli, {
-        ...options, defaultProject: options.defaultProject ?? authority.observationService?.project,
-        authorityCurrent: options.observationBound || authority.observationService ? current : () => true,
-      }, cx);
+      const service = persist && layoutService();
+      const current = () => sameService(service, layoutService());
+      if (service && sameService(service, options.waystationService)) {
+        this.observations = new Observations(observationClient(service, current), {
+          ...options, defaultProject: service.project ?? options.defaultProject, authorityCurrent: current,
+        }, cx);
+      }
       return;
     }
     this.part = options?.part ?? "spaces";
@@ -40,29 +39,39 @@ export default class SheetSide extends View {
     } else if (this.part === "wick-sidebar") {
       if (persist) this.wickSidebar = new WickSidebar(cx);
     } else if (this.part === "spaces") {
-      this.spaces = new SpaceList(cx, persist, known => this.linkedProjects?.invalidateUnavailableRoutes(known));
+      this.spaces = new SpaceList(cx, persist, known => this.creationScope?.projects?.invalidateUnavailableRoutes(known));
       this.scroll = ScrollHandle.new();
       this.foldedSections = new Set();
-      if (persist) {
-        const cli = creationCli(options?.creationCli, options?.creationStore);
-        if (cli) this.waitForCreationWindow(cli, cx);
-      }
+      if (persist) this.waitForCreationWindow(cx);
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     }
   }
 
-  waitForCreationWindow(cli, cx) {
-    // Timer callbacks have their own context and can notify. Only rearm while
-    // WindowInfo is missing; once the platform is known there is no pending timer.
-    cx.timer.after(150, cx => {
-      const platform = window()?.platform;
-      if (!platform) this.waitForCreationWindow(cli, cx);
-      else if (platform === "linux" && !this.linkedProjects) {
-        this.linkedProjects = new LinkedProjects(cli, cx);
-        cx.notify();
+  waitForCreationWindow(cx) {
+    this.creationTimer = cx.timer.after(150, cx => {
+      if (!window()?.platform) {
+        this.waitForCreationWindow(cx);
+        return;
       }
+      this.visitCreations(cx);
+      this.creationTimer = cx.timer.every(1_000, cx => this.visitCreations(cx));
     });
+  }
+
+  visitCreations(cx) {
+    const service = layoutService();
+    const previous = this.creationScope;
+    if (previous ? previous.current() : !service) return;
+    previous?.projects.cancel();
+    this.creationScope = null;
+    if (service) {
+      const scope = {};
+      scope.current = () => this.creationScope === scope && !scope.invalid && sameService(service, layoutService());
+      this.creationScope = scope;
+      scope.projects = new LinkedProjects(creationClient(service, scope.current), scope.current, cx);
+    }
+    cx.notify();
   }
 
   button(t, id, glyph, label, action) {
@@ -165,7 +174,10 @@ export default class SheetSide extends View {
     const allSpaces = spaces();
     const slots = machines();
     const colors = this.spaces.colors(allSpaces, slots);
-    const { notices = [], dormant = [], live } = this.linkedProjects?.rows(t, narrow, allSpaces, colors) ?? {};
+    const scope = this.creationScope;
+    if (scope && !scope.current()) scope.invalid = true;
+    const linked = scope && !scope.invalid ? scope.projects.rows(t, narrow, allSpaces, colors) : null;
+    const { notices = [], dormant = [], live } = linked ?? {};
     const spaceRows = this.spaces.rows(t, narrow, allSpaces, live, slots, colors);
     const openHeading = !narrow && spaceRows.length > 0;
     const closedHeading = !narrow && dormant.length > 0;
@@ -248,6 +260,9 @@ export default class SheetSide extends View {
   }
 
   close() {
+    this.creationTimer?.cancel();
+    this.creationScope?.projects.cancel();
+    this.creationScope = null;
     this.observationSidebar?.cancel();
     this.observations?.cancel();
     this.wickSidebar?.cancel();

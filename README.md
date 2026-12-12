@@ -1,16 +1,18 @@
 # The Waystation
 
-The Waystation is a personal creative engineering environment. This package currently ships Waystation, a personal project-management plugin for OpenCode, intended for one local, private Markdown checkout. The test suite runs against the installed OpenCode version; no supported-version range is declared. Waystation tracks this repository's work. This pilot is not a production cutover.
+The Waystation is a personal creative engineering environment. The Waystation service owns a private Markdown store. OpenCode, Herdr, and application CLI commands use the service over HTTPS, including when they run on the same machine as the daemon. The test suite runs against the installed OpenCode version; no supported-version range is declared. Waystation tracks this repository's work. This pilot is not a production cutover.
 
 ## Install
 
-OpenCode installs and manages the plugin package itself. The released channel is pinned by tag:
+OpenCode installs and manages the plugin package itself. Set `WAYSTATION_RELEASE_TAG` to the approved tag for a compatible build before running:
 
 ```sh
-opencode plugin add github:rjroy/the-waystation#v1.2.0
+opencode plugin add "github:rjroy/the-waystation#${WAYSTATION_RELEASE_TAG:?Set the approved release tag}"
 ```
 
-The command shims `waystation`, `waystation-backup` and `waystation-migrate` ship with the same release. [docs/ai-install.md](docs/ai-install.md) is the full runbook: the shared store, the configuration entry, and the development channel.
+An existing tag does not include later working-tree changes. The [OpenCode setup runbook](docs/ai-install.md) describes the HTTPS configuration for a compatible build. Use `serviceUrl` in the OpenCode plugin options and `WAYSTATION_URL` for application CLI commands. Use an HTTPS origin with a trusted certificate, without credentials, a path, a query, or a fragment. There is no socket or direct-store fallback.
+
+Only the daemon and authority-local administrative commands need store access. `waystation init`, `register`, and `setup`, along with `waystation-backup` and `waystation-migrate`, remain local operations. The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
 
 For an operator-managed Linux user service, CLI, OpenCode plugin, and Herdr profile from a versioned artifact, see the [standalone installer](docs/waystation-installer.md).
 
@@ -28,22 +30,24 @@ The released plugin stays installed and untouched while you work, so a change in
 
 ## Disposable local install
 
-This rehearsal installs the packed artifact from the working tree, not the released channel. Use only disposable checkouts for the plugin/store and project A. Linux, Git 2.31 or newer, `flock` (util-linux), Node.js, and OpenCode are required. Registration uses `git rev-parse --path-format=absolute` (Git 2.31+); backup checkpoints use plain Git plumbing. The local npm-pack/install/bin rehearsal was run with Node.js `v26.13.1` and Git `2.56.1`; these are tested runtimes, not declared minimums.
+This rehearsal installs the packed artifact from the working tree and exercises local administration, not HTTPS connectivity. Use only disposable checkouts for the store and project A. Linux, Git 2.31 or newer, `flock` (util-linux), and Node.js are required. Registration uses `git rev-parse --path-format=absolute` (Git 2.31+); backup checkpoints use plain Git plumbing. The earlier npm-pack/install/bin rehearsal used Node.js `v26.13.1` and Git `2.56.1`; these are tested runtimes, not declared minimums.
 
 Pack the package from the source checkout and install its tarball under an isolated prefix (no publish step):
 
 ```sh
-npm pack --ignore-scripts --pack-destination /tmp/opencode
+tarball="$(npm pack --ignore-scripts --pack-destination /tmp/opencode)"
 npm install --prefix /tmp/opencode/waystation-install --ignore-scripts --no-audit --no-fund \
-  /tmp/opencode/the-waystation-1.1.0.tgz
+  "/tmp/opencode/$tarball"
 ```
 
-Create a disposable Git checkout for the store and another Git repository for project A. Set the absolute `WAYSTATION_STORE` path **before** initializing the store:
+Create a disposable Git checkout for the store and another Git repository for project A. In this scratch shell, clear any inherited client routing and set the absolute `WAYSTATION_STORE` path **before** initializing the store:
 
 ```sh
 mkdir -p /tmp/opencode/waystation-checkout /tmp/opencode/project-A
 git -C /tmp/opencode/waystation-checkout init
 git -C /tmp/opencode/project-A init
+unset WAYSTATION_URL WAYSTATION_SOCKET WAYSTATION_PROJECT
+export WAYSTATION_MODE=local
 export WAYSTATION_STORE=/tmp/opencode/waystation-checkout/data
 export PATH="/tmp/opencode/waystation-install/node_modules/.bin:$PATH"
 cd /tmp/opencode/waystation-checkout
@@ -59,11 +63,16 @@ The installed package creates npm shims `waystation`, `waystation-backup`, and `
 
 `waystation setup` installs a managed block into each registered project's root `AGENTS.md`, marked with `<!-- BEGIN/END WAYSTATION INTEGRATION -->` comments. The block is generated from the single content constant in `src/agents-setup.mjs`; running setup again replaces the marked region in place, keeps hand-written content before and after it, and appends to files that have no block yet. It is an explicit command, never run implicitly at session start.
 
-Set the same `WAYSTATION_STORE` in the OpenCode process environment. In project A, create a project-local `opencode.json` with the absolute installed package path as **one** plugin entry:
+To continue with OpenCode, first make the disposable store available through an approved HTTPS origin. In a separate, isolated OpenCode configuration, use one plugin entry pointing to the installed package and that origin. Use an explicit `project` here because project A has no GitHub origin:
 
 ```json
 {
-  "plugins": ["/tmp/opencode/waystation-install/node_modules/the-waystation"]
+  "plugins": [
+    {
+      "package": "/tmp/opencode/waystation-install/node_modules/the-waystation",
+      "options": { "serviceUrl": "https://waystation.example.ts.net", "project": "alpha" }
+    }
+  ]
 }
 ```
 
@@ -71,10 +80,13 @@ Do not add `/tui` as a second plugin. Keep private data and credentials out of c
 
 ## Issue workflows
 
-From a registered Git checkout or any of its subdirectories, list issues in
-the configured local store:
+In a client shell, set `WAYSTATION_URL` to the approved HTTPS origin and
+leave legacy `WAYSTATION_SOCKET` and `WAYSTATION_MODE=local` unset. From a
+registered GitHub checkout or any of its subdirectories, list issues from the
+service:
 
 ```sh
+export WAYSTATION_URL=https://waystation.example.ts.net
 waystation issue list
 waystation issue list --priority P2 --json
 waystation issue list --project alpha --all
@@ -86,15 +98,11 @@ open and in-progress issues, even when blocked. `--all` also includes closed
 issues. `--status` selects exactly one status, and `--priority` filters by
 `P1`, `P2`, `P3`, or `P4`. JSON output uses the same filters and returns
 `{ project, issues }` with the title in each issue's `name` field.
-Use `--project <slug>` to override detection or when the checkout cannot be
-matched to one registered project. For observations, use `waystation observation list`.
-
-With `WAYSTATION_SOCKET` or `WAYSTATION_URL` configured, issue listing reads
-from the Waystation service and never falls back to a local store. Use
-`--project <slug>` or set `WAYSTATION_PROJECT` to select a project explicitly.
-When both are set, they must match. Otherwise, the service matches the
-checkout's GitHub `origin` to its registrations. If it cannot find one unique
-match, use `--project <slug>`. Listing does not require a session or write access.
+Use `--project <slug>` or set `WAYSTATION_PROJECT` to select a project
+explicitly. When both are set, they must match. Otherwise, the service
+matches the checkout's GitHub `origin` to its registrations. If it cannot
+find one unique match, use `--project <slug>`. Listing does not require a
+session or write access.
 
 The server primer points to `waystation_help()` and `waystation_work()`. Find searches issue IDs and names in the active project, including blocked and closed issues; use an explicit project only for a deliberate cross-project read. Use `waystation_help({topic:"issues"})` to see the issue-tool names and inputs:
 
@@ -147,15 +155,14 @@ With the TUI integration loaded, `/waystation-work` opens the read-only work vie
 
 An observation is an existing issue with status `observation`: capture a thought before deciding whether it is work. It is excluded from `waystation_work()` and the remote work response. The existing agent issue-create tool permits an explicit `observation` status while defaulting to `open`; find/get/patch use the existing issue tools. No new agent tool is added. If packaging a temporary reader-only artifact for rollout, suppress observation creation there until the human writer is activated.
 
-The authority-local Observation CLI can also read across registered projects without writing: its compact overview returns at most eight rows with the exact total. Ordering is stable, not chronological; browse a selected project for its full list.
+For Herdr capture, configure the [shared HTTPS adapter](herdr/README.md#configure-the-waystation-service). Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes and new Creations history entries separately require `WAYSTATION_APPLICATION_WRITE=1`. These writes are off by default. Trusted programs may assert session context for claims; OpenCode supplies session and scope from host context. Protected knowledge writes, imports, and redispatch also require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment or native Windows acceptance is claimed here.
 
-For remote Herdr capture, configure the [Windows observation service adapter](herdr/README.md#configure-windows-observation-capture-through-the-service) with one registered project and a Unix-socket or HTTPS service endpoint. HTTPS requires verified TLS. Service mode does not fall back to direct store access. Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes separately require `WAYSTATION_APPLICATION_WRITE=1`. Both are read-only by default. Trusted programs may assert session context for claims; OpenCode supplies the actual session and scope from host context, with no extra login. Read-only knowledge lookup and refresh are available. Protected knowledge writes/import/redispatch require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment is authorized or claimed. Native Windows acceptance remains outstanding.
-
-The human CLI also operates on the configured authority-local store and requires an explicit registered project. For local use:
+The Observation CLI requires the HTTPS origin. Set `WAYSTATION_PROJECT` and use the same slug with `--project` for project-specific operations. With `WAYSTATION_URL` set:
 
 ```sh
+export WAYSTATION_PROJECT=alpha
 waystation observation create --project alpha --text "Maybe retry hides the error"
-waystation observation projects
+waystation observation overview
 waystation observation list --project alpha
 waystation observation get --project alpha --id alpha-abc
 waystation observation patch --project alpha --id alpha-abc \
@@ -164,7 +171,7 @@ waystation observation patch --project alpha --id alpha-abc \
   --revision "<revision returned by the preceding patch>" --status open
 ```
 
-Re-read with `get` when needed and use the fresh opaque revision returned by that command; after each successful patch, use its returned revision for the next patch. Text and status may be changed together in one revision-checked patch; the human UI may present editing and promotion/closure as separate actions. Promotion is an explicit status change to `open`; closure is explicit `--status closed`. Observations are no longer returned by the observation list after promotion or closure. The current source/test contract is exercised by `tests/observation-cli.test.mjs`; do not assume the installed/released package includes this CLI until its package manifest and artifact have been verified.
+The overview returns at most eight rows with the exact total. `overview` and `projects` can run with `WAYSTATION_PROJECT` unset to read across projects. Use `list` for a project's full list. Re-read with `get` when needed and use the fresh opaque revision it returns; after each successful patch, use its returned revision for the next patch. Text and status may be changed together in one revision-checked patch; the human UI may present editing and promotion/closure as separate actions. Promotion is an explicit status change to `open`; closure is explicit `--status closed`. Observations are no longer returned by the observation list after promotion or closure.
 
 ### Wick: What's next?
 
@@ -175,25 +182,14 @@ Set `WAYSTATION_WICK=1` in the **Waystation service process** environment to opt
 Before trying Wick:
 
 1. Use an existing local checkout with its real GitHub `origin`. If it isn't already registered in the Waystation service's store, register the absolute checkout path with `waystation register <slug> <absolute-checkout-path>` against that store. Wick only uses a checkout whose GitHub identity Waystation can verify against the registered project.
-2. Use an already running shared OpenCode **2.5.1** service. It must load the updated Waystation plugin, which guards Wick's recommendation-only sessions and must resolve that checkout to the same Waystation project in the same store.
+2. Use an already running shared OpenCode **2.5.1** service. It must load the updated Waystation plugin and reach the Waystation authority over HTTPS. Its guard verifies that the checkout resolves to the same registered project. Wick uses the registered checkout on the daemon's side, not Herdr's Creations history.
 
 Wick connects through the official `@opencode/client` and reuses the shared service's normal project configuration, server plugins, and saved provider connection. No duplicate provider credentials are needed. Wick does not automatically approve reads or writes. If it cannot verify the checkout or reach the shared service and its guard, Wick defers without calling the model. It never starts or replaces the OpenCode service.
 
-For a new disposable local Waystation service, use an initialized store with a project that meets the prerequisites above and a private, writable socket directory. Substitute your own absolute paths:
+Read the saved answer for a registered project through the same HTTPS origin:
 
 ```sh
-WAYSTATION_WICK=1 \
-  WAYSTATION_STORE=/absolute/path/to/disposable/store \
-  WAYSTATION_SOCKET=/absolute/path/to/private/run/service.sock \
-  WAYSTATION_INGRESS=local \
-  node bin/waystation-service.mjs
-```
-
-Read the saved answer for a registered project with `waystation service wick latest --project <slug>`. The command uses one explicit endpoint: `WAYSTATION_SOCKET` (an absolute local socket path) or `WAYSTATION_URL` (an HTTPS origin). For a local query without setting either variable, pass the socket just to the command:
-
-```sh
-waystation service wick latest --project alpha \
-  --service-socket /absolute/path/to/private/run/service.sock
+WAYSTATION_URL=https://waystation.example.ts.net waystation service wick latest --project alpha
 ```
 
 For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in-herdr). Wick's mascot reference is `public/assets/moth-atlas.webp` from the `rjroy.github.io` vault. The sprite sheet is not a runtime dependency.

@@ -1,10 +1,7 @@
 import { debuglog } from "node:util";
 import { repositoryForLocation } from "./github-repository.mjs";
 import { issueListPriorities, issueListStatuses } from "./issue-list.mjs";
-import { serviceIssueList, serviceMode } from "./service-client.mjs";
-import { resolveStore } from "./store-config.mjs";
-import { gitCommonDirectory, withStoreLock } from "./store-init.mjs";
-import { projectRecords, readIssueListLocked, storePath } from "./work-query.mjs";
+import { requireServiceConfig, serviceIssueList } from "./service-client.mjs";
 
 export const issueListUsage = "Usage: waystation issue list [--project <slug>] " +
   "[--status open|in-progress|closed] [--priority P1|P2|P3|P4] [--all] [--json]";
@@ -36,49 +33,17 @@ function parseOptions(args) {
   return options;
 }
 
-function selectLocalProject(projects, explicit, cwd) {
-  if (explicit !== undefined) {
-    if (!projects.some(({ slug }) => slug === explicit)) throw new Error(`Project is not registered: ${explicit}`);
-    return explicit;
-  }
-  let common;
-  try {
-    common = gitCommonDirectory(cwd);
-  } catch (error) {
-    throw new Error(`Cannot detect a project from this directory. Specify --project <slug>. ${error.message}`, { cause: error });
-  }
-  const matches = projects.filter((project) => project.common === common);
-  if (matches.length > 1) {
-    throw new Error(`Project detection is ambiguous (${matches.map(({ slug }) => slug).sort().join(", ")}). Specify --project <slug>.`);
-  }
-  if (!matches.length) throw new Error("This Git checkout is not registered. Specify --project <slug>.");
-  return matches[0].slug;
-}
-
-function localIssueList(explicit, filters) {
-  const store = storePath(resolveStore());
-  return withStoreLock(store, () => {
-    // Duplicate checkout registrations prevent detection, but an exact slug
-    // still selects one project for this read-only query.
-    const projects = projectRecords(store, { allowDuplicateCommonDirectories: true });
-    const project = selectLocalProject(projects, explicit, process.cwd());
-    return readIssueListLocked(store, projects, project, filters);
-  });
-}
-
 export async function runIssueCommand([operation, ...args]) {
   if ((helpFlags.includes(operation) && !args.length) ||
       (operation === "list" && args.length === 1 && helpFlags.includes(args[0]))) return issueListUsage;
   if (operation !== "list") throw new Error(issueListUsage);
   const { project: explicit, json, ...filters } = parseOptions(args);
-  const remote = serviceMode();
-  const configured = remote && process.env.WAYSTATION_PROJECT !== undefined;
-  const repository = remote && !explicit && !configured ? repositoryForLocation(process.cwd()) : undefined;
-  const result = remote
-    ? await serviceIssueList({ project: explicit, repository, ...filters })
-    : localIssueList(explicit, filters);
-  log("listed issues mode=%s project=%s selection=%s status=%s priority=%s count=%d",
-    remote ? "service" : "local", result.project,
+  requireServiceConfig();
+  const configured = process.env.WAYSTATION_PROJECT !== undefined;
+  const repository = !explicit && !configured ? repositoryForLocation(process.cwd()) : undefined;
+  const result = await serviceIssueList({ project: explicit, repository, ...filters });
+  log("listed issues mode=service project=%s selection=%s status=%s priority=%s count=%d",
+    result.project,
     explicit ? "explicit" : configured ? "configured" : "checkout", filters.status ?? (filters.all ? "all" : "active"),
     filters.priority ?? "all", result.issues.length);
   if (json) return JSON.stringify(result);

@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanAbsolute, PlanError } from "./waystation-install.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { cleanAbsolute, PlanError, validClientService } from "./waystation-install.mjs";
 
 const layoutPath = "layouts/waystation.json";
 const modFiles = {
@@ -21,6 +22,7 @@ const managedMods = Object.entries(modFiles).flatMap(([mod, files]) =>
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const artifactError = "artifact_incompatible";
 const targetError = "target_drift";
+const legacyRouting = ["wickSocket", "creationCli", "creationStore", "observationService"];
 
 function fail(code, path, message) {
   throw new PlanError(code, path, message);
@@ -164,38 +166,31 @@ function addChange(changes, path, before, source, nextBytes = source.bytes) {
   changes.push({ path, kind: "file", before, after: { bytes: nextBytes, mode, uid, gid } });
 }
 
-function configureWick(props, { wickSocket, creationCli, creationStore }, path, live) {
-  if (wickSocket === undefined) return false;
-  const code = live ? targetError : artifactError;
-  // Herdr's remote Observations setting takes precedence over the local CLI and store.
-  if (Object.hasOwn(props, "observationService")) {
-    fail(code, path, "An explicit observationService is incompatible with local Wick opt-in.");
-  }
-
-  const additions = [];
-  for (const [key, requested] of Object.entries({ wickSocket, creationCli, creationStore })) {
-    const exists = Object.hasOwn(props, key);
-    const value = requested === undefined && live ? props[key] : requested;
-    if (!cleanAbsolute(value)) {
-      fail(code, path, `Expected an explicit, clean absolute ${key} path for local Wick authority.`);
+function configureClient(props, service, path) {
+  const legacy = legacyRouting.filter((key) => Object.hasOwn(props, key));
+  if (service === undefined) {
+    if (legacy.length || Object.hasOwn(props, "waystationService")) {
+      fail(targetError, path, "Upgrading a managed Herdr client requires an explicit waystationService HTTPS origin.");
     }
-    if (exists && props[key] !== value) {
-      fail(code, path, `The existing ${key} differs from the requested local Wick authority.`);
-    }
-    if (!exists) additions.push([key, value]);
+    return false;
   }
-  for (const [key, value] of additions) props[key] = value;
-  return additions.length > 0;
+  if (!legacy.length && isDeepStrictEqual(props.waystationService, service)) return false;
+  for (const key of legacy) delete props[key];
+  props.waystationService = service;
+  return true;
 }
 
-export function planHerdr({ artifact, herdrHome, wickSocket, creationCli, creationStore }) {
+export function planHerdr({ artifact, herdrHome, waystationService }) {
   if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
   if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
   if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
     fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
   }
-  if (wickSocket !== undefined && !cleanAbsolute(wickSocket)) {
-    fail(targetError, herdrHome, "Expected a clean, absolute wickSocket path.");
+  if (waystationService !== undefined &&
+      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
+        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
+        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
+    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
   }
 
   const payload = join(artifact, "herdr");
@@ -205,17 +200,18 @@ export function planHerdr({ artifact, herdrHome, wickSocket, creationCli, creati
   const before = managedFile(path, herdrHome);
   const packaged = parseLayout(source, sourcePath, artifactError);
   const packagedAnchors = layoutAnchors(packaged, sourcePath, artifactError, true);
+  if ([...legacyRouting, "waystationService"].some((key) => Object.hasOwn(packagedAnchors.spaces.content.props, key))) {
+    fail(artifactError, sourcePath, "A packaged Herdr profile must not seed host-specific routing.");
+  }
   const layout = before ? parseLayout(before, path, targetError) : packaged;
   const anchors = before ? layoutAnchors(layout, path, targetError, false) : packagedAnchors;
-  let edited = configureWick(anchors.spaces.content.props, { wickSocket, creationCli, creationStore },
-    before ? path : sourcePath, before !== null);
+  let edited = configureClient(anchors.spaces.content.props, waystationService, path);
   if (!anchors.wick) {
     anchors.list.children.splice(anchors.insertAt, 0, packagedAnchors.wick);
     edited = true;
   }
   if (!anchors.upper) {
-    // Move the existing blocks intact, not copies from the artifact. Their sizes
-    // and routing props belong to this profile.
+    // Move the existing blocks, keeping their sizes and unrelated local props.
     const upper = { ...packagedAnchors.upper, children: anchors.group };
     if (anchors.list.resizable === false) upper.resizable = false;
     anchors.list.children.splice(anchors.groupAt, anchors.group.length, upper);

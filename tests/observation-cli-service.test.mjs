@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { runIssueOperationLocked } from "../src/issue-store.mjs";
 import { startService } from "../src/service-socket.mjs";
+import { withStoreLock } from "../src/store-init.mjs";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -46,14 +48,19 @@ function json(result) {
   return JSON.parse(result.stdout);
 }
 
-test("native observation CLI uses the configured daemon and never falls back to a local store", { timeout: 60000 }, async (t) => {
+test("native observation CLI uses the HTTPS authority and never falls back to a local store", { timeout: 60000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-observation-cli-service-");
   let daemon;
+  let closeHttps;
   t.after(async () => {
     try {
-      if (daemon?.listening) {
-        daemon.stopWorkers();
-        await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+      try {
+        await closeHttps?.();
+      } finally {
+        if (daemon?.listening) {
+          daemon.stopWorkers();
+          await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -63,9 +70,7 @@ test("native observation CLI uses the configured daemon and never falls back to 
   const store = join(dir, "daemon-store");
   const decoy = join(dir, "decoy-store");
   const socket = join(dir, "service.sock");
-  const localEnv = { ...process.env, WAYSTATION_MODE: "local", WAYSTATION_STORE: store };
-  for (const key of ["WAYSTATION_SOCKET", "WAYSTATION_URL", "WAYSTATION_PROJECT",
-    "WAYSTATION_TEST_PAUSE_AT", "GIT_DIR", "GIT_WORK_TREE"]) delete localEnv[key];
+  const localEnv = { PATH: process.env.PATH, HOME: dir, WAYSTATION_MODE: "local", WAYSTATION_STORE: store };
   for (const project of ["alpha", "beta"]) {
     mkdirSync(join(dir, project));
     setupCommand("git", ["init", "-q", join(dir, project)], localEnv, dir);
@@ -73,18 +78,22 @@ test("native observation CLI uses the configured daemon and never falls back to 
   for (const target of [store, decoy]) {
     const env = { ...localEnv, WAYSTATION_STORE: target };
     setupCommand(process.execPath, [admin, "init"], env, dir);
-    for (const project of ["alpha", "beta"]) {
+    for (const project of target === store ? ["alpha", "beta"] : ["alpha"]) {
       setupCommand(process.execPath, [admin, "register", project, join(dir, project)], env, dir);
     }
   }
 
   const decoyEnv = { ...localEnv, WAYSTATION_STORE: decoy };
-  const local = json(await invoke(["create", "--project", "alpha", "--text", "Local decoy"], decoyEnv, dir));
-  assert.deepEqual(json(await invoke(["get", "--project", "alpha", "--id", local.id], decoyEnv, dir)), local);
+  const local = withStoreLock(decoy, () => runIssueOperationLocked(decoy, "create", {
+    project: "alpha", name: "Local decoy", status: "observation", type: "task",
+  }));
   const before = snapshot(decoy);
   daemon = await startService({ store, socket, observationWrite: true });
+  const { url, caFile, close } = await startHttpsFixture(t, dir, { socket });
+  closeHttps = close;
   const serviceEnv = {
-    ...decoyEnv, WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket, WAYSTATION_PROJECT: "alpha",
+    ...decoyEnv, WAYSTATION_MODE: "service", WAYSTATION_URL: url, WAYSTATION_PROJECT: "alpha",
+    NODE_EXTRA_CA_CERTS: caFile,
   };
   const run = (args, env = serviceEnv) => invoke(args, env, dir);
 
@@ -93,10 +102,9 @@ test("native observation CLI uses the configured daemon and never falls back to 
     { projects: ["beta"] });
   const unknownProject = await run(["projects"], { ...serviceEnv, WAYSTATION_PROJECT: "unknown" });
   assert.notEqual(unknownProject.status, 0, unknownProject.stdout);
-  const unconfigured = { ...serviceEnv };
-  delete unconfigured.WAYSTATION_PROJECT;
-  const discovery = await run(["projects"], unconfigured);
-  assert.notEqual(discovery.status, 0, discovery.stdout);
+  const unpinned = { ...serviceEnv };
+  delete unpinned.WAYSTATION_PROJECT;
+  assert.deepEqual(json(await run(["projects"], unpinned)), { projects: ["alpha", "beta"] });
 
   const argvEnv = { ...decoyEnv };
   delete argvEnv.WAYSTATION_MODE;
@@ -115,7 +123,7 @@ test("native observation CLI uses the configured daemon and never falls back to 
   const storeOverride = await run(["--service-url", "https://127.0.0.1:1", "--service-project", "alpha",
     "--store", decoy, "create", "--project", "alpha", "--text", "No local fallback"], argvEnv);
   assert.notEqual(storeOverride.status, 0, storeOverride.stdout);
-  assert.match(storeOverride.stderr, /store.*(?:service|override)|(?:service|override).*store/i);
+  assert.match(storeOverride.stderr, /invalid observation (?:command or options|store)/i);
   assert.deepEqual(snapshot(decoy), before);
 
   const created = json(await run(["create", "--project", "alpha", "--text", "Daemon observation"]));
@@ -126,11 +134,16 @@ test("native observation CLI uses the configured daemon and never falls back to 
   assert.ok(created.revision);
   assert.deepEqual(json(await run(["get", "--project", "alpha", "--id", created.id])), created);
   assert.deepEqual(json(await run(["list", "--project", "alpha"])).observations.map((row) => row.id), [created.id]);
-  const overview = json(await run(["overview"]));
-  assert.equal(overview.total, 1);
-  assert.deepEqual(overview.observations.map((row) => row.id), [created.id]);
-
   const betaEnv = { ...serviceEnv, WAYSTATION_PROJECT: "beta" };
+  const beta = json(await run(["create", "--project", "beta", "--text", "Beta authority observation"], betaEnv));
+  const summary = ({ id, project, name, status, revision }) => ({ id, project, name, status, revision });
+  const overview = json(await run(["overview"]));
+  assert.deepEqual(overview, { total: 1, observations: [summary(created)] });
+  const unpinnedOverview = json(await run(["overview"], unpinned));
+  assert.equal(unpinnedOverview.total, 2);
+  assert.deepEqual(unpinnedOverview.observations.sort((a, b) => a.project.localeCompare(b.project)),
+    [summary(created), summary(beta)]);
+
   for (const args of [
     ["get", "--project", "beta", "--id", created.id],
     ["patch", "--project", "beta", "--id", created.id, "--revision", String(created.revision), "--text", "Wrong project"],
@@ -146,8 +159,7 @@ test("native observation CLI uses the configured daemon and never falls back to 
   assert.deepEqual(json(await run(["get", "--project", "alpha", "--id", created.id])), patched);
   assert.deepEqual(snapshot(decoy), before);
 
-  daemon.stopWorkers();
-  await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+  await close();
   for (const args of [
     ["overview"], ["list", "--project", "alpha"],
     ["get", "--project", "alpha", "--id", local.id],
@@ -162,34 +174,30 @@ test("native observation CLI uses the configured daemon and never falls back to 
 
 test("an unknown service write outcome tells the CLI user to reread before retrying", { timeout: 15000 }, async (t) => {
   const dir = mkdtempSync("/tmp/opencode/ws-observation-unknown-");
-  const socket = join(dir, "service.sock");
   const store = join(dir, "must-not-create-store");
   const requests = [];
-  const server = createServer((req, res) => {
-    let body = "";
-    req.setEncoding("utf8").on("data", (chunk) => { body += chunk; });
-    req.on("end", () => {
-      requests.push({ method: req.method, path: req.url, body: JSON.parse(body) });
-      res.writeHead(503, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "write_outcome_unknown" }));
-    });
-  });
+  let closeHttps;
   t.after(async () => {
     try {
-      if (server.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+      await closeHttps?.();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  await new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(socket, done);
+  const { url, caFile, close } = await startHttpsFixture(t, dir, {
+    async handler(req, res) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      requests.push({ method: req.method, path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "write_outcome_unknown" }));
+    },
   });
+  closeHttps = close;
   const env = {
-    ...process.env, WAYSTATION_MODE: "service", WAYSTATION_SOCKET: socket,
+    PATH: process.env.PATH, HOME: dir, WAYSTATION_MODE: "service", WAYSTATION_URL: url, NODE_EXTRA_CA_CERTS: caFile,
     WAYSTATION_PROJECT: "alpha", WAYSTATION_STORE: store,
   };
-  for (const key of ["WAYSTATION_URL", "WAYSTATION_TEST_PAUSE_AT", "GIT_DIR", "GIT_WORK_TREE"]) delete env[key];
   const result = await invoke(["create", "--project", "alpha", "--text", "Uncertain write"], env, dir);
   assert.notEqual(result.status, 0, result.stdout);
   assert.match(result.stderr, /unknown/i);

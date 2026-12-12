@@ -1,15 +1,16 @@
 import { div } from "gpui-kit";
 import { Button, h_flex } from "gpui-base";
 import { focused, machines, panes, run, spaces, window } from "herdr";
-import { checkoutKey, coreRoutes, folderMatch, folderOn, ready, routeFor, routeForAlias } from "./creation-cli.js";
+import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, ready, routeFor, routeForAlias,
+  ServiceRejection } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { closedSpaceMark, spaceAppearance, validMarkColor } from "./spaces.js";
 
 const OFFLINE = "Can’t verify this machine. Reconnect it and try again.";
 const REFRESH = "Refresh Creations";
-const VISIT_DELAY = 900;
-const RETRY_DELAY = 30_000;
-const ROUTE_RETRIES = [2_000, 4_000, 8_000, 16_000];
+const RETRY_DELAYS = [2_000, 4_000, 8_000, 16_000];
+const DISCOVERY_BATCH = 4;
+const IDENTIFY_INTERVAL = 60_000;
 const MARKS = "creations.marks";
 const CLOSED_FOLDS = "creations.closedFolded";
 
@@ -28,13 +29,7 @@ export function focusedCheckout() {
   return { space: space.id, tab: focus.tab, pane: focus.pane, terminal: focus.terminal, folder: focus.cwd, machine };
 }
 
-const paneKey = ({ tab, pane, terminal }) => JSON.stringify([tab, pane, terminal]);
-
-function exactCheckout(checkouts, systemId, folder) {
-  const matches = [...checkouts.values()].filter(row =>
-    row.systemId === systemId && folderMatch(folder, row.folder) !== "none");
-  return matches.length === 1 && folderMatch(folder, matches[0].folder) === "exact" ? matches[0] : null;
-}
+const directoryKey = (folder, machineKey) => JSON.stringify([machineKey, folderKey(folder)]);
 
 export async function verifyObservationCheckout(cli, choice, pending) {
   const signature = JSON.stringify(choice);
@@ -44,30 +39,18 @@ export async function verifyObservationCheckout(cli, choice, pending) {
       JSON.stringify(focusedCheckout()) === signature;
   };
   if (!current()) return null;
-  const [routes, checkouts] = await Promise.all([coreRoutes(), cli.list(1_000)]);
-  if (!current()) return null;
-  const route = routeForAlias(routes, choice.machine);
-  if (!ready(route)) return null;
-  // Resolve inspects a saved root, not a child cwd where another repo may live.
-  const row = exactCheckout(checkouts, route.systemId, choice.folder);
-  if (!row) return null;
-  const resolved = await cli.resolve(row, 2_000);
-  if (!current() || resolved.machine !== choice.machine || !ready(route)) return null;
-  // Discovery is independent. Recheck alias, readiness and mapping uniqueness
-  // on fresh authority snapshots, without starting a watcher or writing a link.
-  const [latestRoutes, latestRows] = await Promise.all([coreRoutes(), cli.list(1_000)]);
-  const latestRoute = routeForAlias(latestRoutes, choice.machine);
-  const latest = exactCheckout(latestRows, route.systemId, choice.folder);
-  return current() && ready(latestRoute) && latestRoute.systemId === route.systemId &&
-    latest?.project === resolved.project && latest.folder === resolved.folder ? resolved.project : null;
+  const route = routeForAlias(await coreRoutes(), choice.machine);
+  if (!current() || !ready(route)) return null;
+  // The adapter inspects the live cwd and verifies the permanent core identity.
+  // A saved mapping alone does not prove which repository is currently there.
+  const project = await cli.identify(choice.folder, route);
+  return current() && ready(route) ? project : null;
 }
 
-function matchingSpaces(allSpaces, linked, route, observed) {
-  const key = checkoutKey(linked);
+function matchingSpaces(allSpaces, linked, route) {
   return allSpaces.flatMap(space => {
     if ((space.machine ?? null) !== route.machine) return [];
-    const proof = observed.get(space.id);
-    const match = proof ? (proof.key === key ? "exact" : "none") : folderMatch(space.folder, linked.folder);
+    const match = folderMatch(space.folder, linked.folder);
     return match === "none" ? [] : [{ space, match }];
   });
 }
@@ -96,37 +79,46 @@ function readClosedFolds() {
 }
 
 export class LinkedProjects {
-  constructor(cli, cx) {
+  constructor(cli, current, cx) {
     this.cli = cli;
+    this.current = current;
     this.checkouts = null;
     this.launches = new Map();
-    this.observed = new Map(); // one current checkout proof per native Space
-    this.attempted = new Map(); // machine ID + cwd -> next retry on a later visit
+    this.discovery = new Map();
+    this.unconfirmedWrites = new Set();
+    this.reportedDiscoveryFailures = new Set();
     this.marks = readMarks();
     this.closedFolded = readClosedFolds();
     this.routeRead = 0;
+    this.routeEpoch = 0;
+    this.routeLoss = new Map();
     this.loadQuietly(cx);
-    cx.timer.every(650, cx => this.discover(cx));
-    cx.timer.every(30_000, cx => {
-      if (!window()?.visible || this.busy || this.probing) return;
-      if (!this.checkouts) this.loadQuietly(cx);
-      else if (this.checkouts.size) cx.spawn(cx => this.refreshLabels(cx));
+    this.discoveryTimer = cx.timer.every(650, cx => this.discover(cx));
+    this.refreshTimer = cx.timer.every(30_000, cx => {
+      if (!this.current() || this.busy || this.probing) return;
+      this.loadQuietly(cx);
     });
   }
 
+  cancel() {
+    this.discoveryTimer.cancel();
+    this.refreshTimer.cancel();
+  }
+
   loadQuietly(cx) {
-    if (this.loadingCheckouts) return;
+    if (this.loadingCheckouts || !this.current()) return;
     this.loadingCheckouts = true;
     cx.spawn(async cx => {
       try { await this.readCheckouts(); }
-      catch { return; } // An unavailable store should not interrupt ordinary Spaces.
+      catch { return; } // An unavailable service should not interrupt ordinary Spaces.
       finally { this.loadingCheckouts = false; }
+      this.discover(cx);
       cx.notify();
     });
   }
 
   task(cx, busy, fallback, work, refresh = false) {
-    if (this.busy) return;
+    if (this.busy || !this.current()) return;
     this.busy = busy;
     this.notice = null;
     cx.notify();
@@ -143,7 +135,7 @@ export class LinkedProjects {
   }
 
   load(cx) {
-    if (this.probing) {
+    if (this.probing || this.loadingCheckouts) {
       this.notice = { text: "Try refreshing in a moment.", refresh: true };
       cx.notify();
       return;
@@ -152,144 +144,254 @@ export class LinkedProjects {
   }
 
   async readCheckouts() {
+    // Inventory reads and discovery writes are serialized by loadingCheckouts,
+    // busy and probing so a stale list cannot overwrite an in-flight remember.
+    const previousRoutes = this.routes;
     const checkouts = await this.cli.list();
-    // A missing core does not remove saved projects.
-    if (checkouts.size) await this.refreshLabels();
+    // A missing core does not remove shared history. Don't supersede a
+    // verification already in progress for a click with a background read.
+    if (checkouts.size && !(this.loadingCheckouts && this.busy)) {
+      try { await this.verifyRoutes(); }
+      catch {} // Labels are advisory. Actions will always ask again.
+    }
+    if (!this.current()) return;
+    this.reconcileHistory(checkouts, previousRoutes);
+    for (const [key, row] of checkouts) {
+      const previous = this.checkouts?.get(key);
+      if (previous?.folder === row.folder) checkouts.set(key, previous);
+    }
     this.checkouts = checkouts;
+  }
+
+  reconcileHistory(checkouts, previousRoutes) {
+    const removed = new Set();
+    for (const [key, row] of this.checkouts ?? []) {
+      if (!checkouts.has(key)) removed.add(directoryKey(row.folder, row.systemId));
+    }
+    for (const state of this.discovery.values()) {
+      const systems = new Set([...state.repairs.keys(), ...state.writes.keys()]);
+      for (const routes of [previousRoutes, this.routes]) {
+        const route = routes && routeForAlias(routes, state.machine);
+        if (route) systems.add(route.systemId);
+      }
+      if (state.identity) systems.add(state.identity.systemId);
+      for (const systemId of systems) {
+        let repair = state.repairs.get(systemId);
+        if (removed.has(directoryKey(state.folder, systemId))) {
+          // Change the repair object to revoke any proof obtained before this refresh.
+          repair = { attempted: repair?.attempted ?? new Set() };
+          state.repairs.set(systemId, repair);
+        }
+        if (repair) {
+          for (const key of repair.attempted) if (checkouts.has(key)) repair.attempted.delete(key);
+        }
+      }
+    }
   }
 
   async verifyRoutes() {
     const read = ++this.routeRead;
+    const epoch = this.routeEpoch;
     let routes;
     try { routes = await coreRoutes(); }
     catch { throw new Notice(OFFLINE); }
     finally {
       if (read === this.routeRead) {
-        this.routes = routes ?? null;
-        for (const [id, proof] of this.observed) {
-          if (proof.machine !== null && routeFor(this.routes, proof.systemId)?.machine !== proof.machine) this.observed.delete(id);
-        }
+        this.routes = routes ? {
+          ...routes,
+          localConnected: !(this.routeLoss.get(null) > epoch),
+          remotes: routes.remotes.map(route => this.routeLoss.get(route.machine) > epoch
+            ? { ...route, connected: false } : route),
+        } : null;
+        this.invalidateUnavailableRoutes();
       }
     }
     if (read !== this.routeRead) throw new Notice(OFFLINE);
-    return routes;
+    return this.routes;
   }
 
   invalidateUnavailableRoutes(known = null) {
-    if (!this.routes?.remotes.length) return false;
+    if (!this.routes) return false;
     const available = new Set(machines().filter(slot => slot.layout === "ready").map(slot => slot.name));
-    const removed = new Set(this.routes.remotes.filter(route => route.connected && (
-      !available.has(route.machine) ||
-      (known && !known.some(machine => machine.name === route.machine && machine.id === route.systemId && machine.state === "connected"))
-    )).map(route => route.machine));
-    if (!removed.size) return false;
+    const removed = new Set(this.routes.remotes.filter(route => {
+      if (!route.connected) return false;
+      if (!available.has(route.machine)) return true;
+      if (!known) return false;
+      const matches = known.filter(machine => machine.name === route.machine || machine.id === route.systemId);
+      return matches.length !== 1 || matches[0].name !== route.machine ||
+        matches[0].id !== route.systemId || matches[0].state !== "connected";
+    }).map(route => route.machine));
+    const localLost = this.routes.localConnected && !available.has(null);
+    if (!removed.size && !localLost) return false;
     // A ready slot with the same name later may belong to a different core.
-    ++this.routeRead;
-    this.routes = { ...this.routes, remotes: this.routes.remotes.map(route =>
-      removed.has(route.machine) ? { ...route, connected: false } : route) };
-    for (const [id, proof] of this.observed) if (removed.has(proof.machine)) this.observed.delete(id);
+    const epoch = ++this.routeEpoch;
+    for (const machine of removed) this.routeLoss.set(machine, epoch);
+    if (localLost) this.routeLoss.set(null, epoch);
+    this.routes = { ...this.routes, localConnected: this.routes.localConnected && !localLost,
+      remotes: this.routes.remotes.map(route =>
+        removed.has(route.machine) ? { ...route, connected: false } : route) };
     return true;
   }
 
-  async refreshLabels(cx = null) {
-    if (this.refreshingLabels) return;
-    this.refreshingLabels = true;
-    try { await this.verifyRoutes(); }
-    catch {} // Labels are advisory. Actions will always ask again.
-    finally {
-      this.refreshingLabels = false;
-      cx?.notify();
+  routeCurrent(route, loss) {
+    const latest = routeFor(this.routes, route.systemId);
+    return this.current() && ready(latest) && latest.machine === route.machine &&
+      this.routeLoss.get(route.machine) === loss;
+  }
+
+  openDirectories() {
+    const directories = new Map();
+    for (const space of spaces()) {
+      const { folder, machine = null } = space;
+      if (!folderOn(folder, machine)) continue;
+      const key = directoryKey(folder, machine);
+      if (!directories.has(key)) directories.set(key, { folder, machine, spaces: new Set() });
+      directories.get(key).spaces.add(space.id);
     }
+    return directories;
+  }
+
+  saved(target, route, project = null) {
+    for (const row of this.checkouts.values()) {
+      if (row.systemId === route.systemId && (!project || row.project === project) &&
+          folderMatch(target.folder, row.folder) === "exact") return true;
+    }
+    return false;
+  }
+
+  identity(state, route) {
+    const proof = state?.identity;
+    return proof?.systemId === route.systemId && proof.loss === this.routeLoss.get(route.machine) &&
+      proof.repair === state.repairs.get(route.systemId) ? proof : null;
+  }
+
+  discoveryAction(target, route, state) {
+    if (!ready(route)) return "route";
+    const proof = this.identity(state, route);
+    const saved = this.saved(target, route);
+    const repair = state.repairs.get(route.systemId);
+    if ((saved || repair) && (!proof || Date.now() - proof.at >= IDENTIFY_INTERVAL)) {
+      return "identify";
+    }
+    if (proof && (!proof.project || this.saved(target, route, proof.project))) return null;
+    // A success that the authority never lists gets one repair per identity.
+    // A later authoritative listing clears that guard; mere write success does not.
+    if (repair && proof && repair.attempted.has(checkoutKey({
+      project: proof.project, systemId: route.systemId, folder: target.folder,
+    }))) return null;
+    if (this.unconfirmedWrites.has(directoryKey(target.folder, route.systemId))) return null;
+    const write = state.writes.get(route.systemId);
+    if (write?.blocked) return null;
+    if (write && Date.now() < write.retryAt) return null;
+    return "remember";
+  }
+
+  scheduleRetry(state) {
+    state.retryAt = Date.now() + RETRY_DELAYS[state.backoff];
+    state.backoff = Math.min(state.backoff + 1, RETRY_DELAYS.length - 1);
   }
 
   discover(cx) {
+    if (!this.current()) return;
     if (this.invalidateUnavailableRoutes()) cx.notify();
-    const win = window();
-    const choice = win?.visible && win.active !== false && this.checkouts ? focusedCheckout() : null;
-    if (!choice) { this.visit = null; return; }
-    const signature = JSON.stringify(choice);
+    if (!this.checkouts || this.loadingCheckouts || this.busy || this.probing) return;
+    const open = this.openDirectories();
     const now = Date.now();
-    if (this.visit?.signature !== signature) {
-      this.visit = { signature, tryAt: now + VISIT_DELAY, routeBackoff: 0, done: false };
+    const due = [];
+    for (const key of this.discovery.keys()) if (!open.has(key)) this.discovery.delete(key);
+    for (const [key, target] of open) {
+      if (!this.discovery.has(key)) {
+        this.discovery.set(key, { folder: target.folder, machine: target.machine,
+          retryAt: 0, backoff: 0, writes: new Map(), repairs: new Map() });
+      }
+      const state = this.discovery.get(key);
+      if (state.spaces && ![...target.spaces].some(id => state.spaces.has(id))) state.identity = null;
+      state.spaces = target.spaces;
+      const route = this.routes && routeForAlias(this.routes, target.machine);
+      if (now >= state.retryAt && this.discoveryAction(target, route, state)) due.push([key, state]);
     }
-    const visit = this.visit;
-    if (now < visit.tryAt || visit.done || this.busy || this.probing || this.refreshingLabels) return;
-
-    const known = this.routes && routeForAlias(this.routes, choice.machine);
-    if (known && this.retryAt(known, choice) > now) return;
+    if (!due.length) return;
     this.probing = true;
     cx.spawn(async cx => {
       try {
-        const route = routeForAlias(await this.verifyRoutes(), choice.machine);
-        // Only the stable terminal that prompted this probe can authorize the link.
-        const currentWindow = window();
-        if (this.visit !== visit || !currentWindow?.visible || currentWindow.active === false ||
-            JSON.stringify(focusedCheckout()) !== signature) return;
-        if (!ready(route)) throw new Notice(OFFLINE);
-        if (this.retryAt(route, choice) > Date.now()) return;
-        visit.done = true;
-        const seen = this.observed.get(choice.space);
-        const verified = seen?.systemId === route.systemId && seen.signature === signature;
-        const stored = verified ? this.checkouts.get(seen.key) : [...this.checkouts.values()].find(row =>
-          row.systemId === route.systemId && folderMatch(choice.folder, row.folder) === "exact");
-        // An exact saved root needs no new write. Subdirectories still need the CLI,
-        // since another checkout could be nested there.
-        if (stored && (!verified || stored.folder === seen.root)) {
-          this.rememberSpace(choice, signature, stored);
-          return;
+        const routes = await this.verifyRoutes();
+        if (!this.current() || this.routes !== routes || this.busy) return;
+        const open = this.openDirectories();
+        const requests = [];
+        for (const [key, state] of due) {
+          const target = open.get(key);
+          if (!target) continue; // The Space closed or moved during the route read.
+          const route = routeForAlias(routes, target.machine);
+          const action = this.discoveryAction(target, route, state);
+          if (action === "route") this.scheduleRetry(state);
+          else if (action && requests.length < DISCOVERY_BATCH) {
+            requests.push(this.inspectDirectory(key, target, route, state, action));
+          }
         }
-        const candidate = this.candidateKey(route, choice);
-        this.attempted.delete(candidate);
-        this.attempted.set(candidate, Date.now() + RETRY_DELAY);
-        if (this.attempted.size > 64) this.attempted.delete(this.attempted.keys().next().value);
-        const row = await this.cli.link(choice.folder, route);
-        const key = checkoutKey(row);
-        const prior = this.checkouts.get(key);
-        if (prior && prior.folder !== row.folder) return;
-        if (!prior) this.checkouts.set(key, row);
-        this.rememberSpace(choice, signature, row);
-        this.attempted.delete(candidate);
+        await Promise.all(requests);
       } catch {
-        // Keep waiting for the route at a capped interval. A rejected link ends this visit.
-        if (!visit.done) {
-          visit.tryAt = Date.now() + ROUTE_RETRIES[visit.routeBackoff];
-          visit.routeBackoff = Math.min(visit.routeBackoff + 1, ROUTE_RETRIES.length - 1);
-        }
-      }
-      finally {
+        for (const [, state] of due) this.scheduleRetry(state);
+      } finally {
         this.probing = false;
         cx.notify();
       }
     });
   }
 
-  candidateKey(route, choice) {
-    return JSON.stringify([route.systemId, choice.folder]);
+  async inspectDirectory(key, target, route, state, action) {
+    const loss = this.routeLoss.get(route.machine);
+    const repair = state.repairs.get(route.systemId);
+    if (action === "identify") {
+      let project = null;
+      try { project = await this.cli.identify(target.folder, route, 45_000); }
+      catch {} // A stored row alone does not prove the current repository.
+      if (!this.routeCurrent(route, loss)) return;
+      state.identity = { project, loss, repair, systemId: route.systemId, at: Date.now() };
+      const open = this.openDirectories().get(key);
+      if (!open || this.busy || this.discoveryAction(open, route, state) !== "remember") return;
+      target = open;
+    }
+    await this.remember(target, route, loss, repair, state);
   }
 
-  retryAt(route, choice) {
-    return this.attempted.get(this.candidateKey(route, choice)) ?? 0;
-  }
-
-  rememberSpace(choice, signature, row) {
-    this.observed.set(choice.space, { ...choice, signature, key: checkoutKey(row), systemId: row.systemId, root: row.folder });
-  }
-
-  observations(allSpaces) {
-    if (!this.observed.size) return this.observed;
-    const bySpace = new Map(allSpaces.map(space => [space.id, space]));
-    const byPane = new Map(panes().map(pane => [paneKey(pane), pane]));
-    for (const [id, proof] of this.observed) {
-      const space = bySpace.get(proof.space);
-      const pane = byPane.get(paneKey(proof));
-      if (!space?.tabs?.some(tab => tab.id === proof.tab) || (space.machine ?? null) !== proof.machine ||
-          pane?.cwd !== proof.folder ||
-          this.checkouts?.get(proof.key)?.folder !== proof.root) {
-        this.observed.delete(id);
-        continue;
+  async remember(target, route, loss, repair, state) {
+    if (!state.writes.has(route.systemId)) {
+      state.writes.set(route.systemId, { backoff: 0, retryAt: 0, blocked: false });
+    }
+    const write = state.writes.get(route.systemId);
+    try {
+      const row = await this.cli.remember(target.folder, route);
+      if (!this.current()) return;
+      const key = checkoutKey(row);
+      if (!this.checkouts.has(key)) this.checkouts.set(key, row);
+      repair?.attempted.add(key);
+      write.backoff = 0;
+      write.retryAt = 0;
+      if (this.routeCurrent(route, loss)) {
+        state.identity = { project: row.project, loss, repair, systemId: route.systemId, at: Date.now() };
+      }
+    } catch (error) {
+      const code = error instanceof ServiceRejection ? error.code : "write_outcome_unknown";
+      if (code === "verification_failed" || code === "service_unreachable") {
+        // Nothing was dispatched. Cap the delay, not the number of attempts.
+        this.scheduleRetry(write);
+        return;
+      }
+      // Never replay an uncertain or definitively refused write while this directory stays open.
+      write.blocked = true;
+      if (["write_outcome_unknown", "service_error"].includes(code)) {
+        this.unconfirmedWrites.add(directoryKey(target.folder, route.systemId));
+      }
+      if (code === "unregistered" && this.routeCurrent(route, loss)) {
+        state.identity = { project: null, loss, repair, systemId: route.systemId, at: Date.now() };
+      }
+      const reason = ["writes_disabled", "write_outcome_unknown", "service_error"].includes(code)
+        ? code : "refused";
+      if (this.current() && code !== "unregistered" && !this.reportedDiscoveryFailures.has(reason)) {
+        this.reportedDiscoveryFailures.add(reason);
+        console.log(`Waystation creation.remember did not confirm a directory: ${reason}`);
       }
     }
-    return this.observed;
   }
 
   observeSpaces(allSpaces) {
@@ -304,6 +406,20 @@ export class LinkedProjects {
     }
   }
 
+  async withResolved(linked, act) {
+    const routes = await this.verifyRoutes();
+    const route = routeFor(routes, linked.systemId);
+    if (!this.current() || !ready(route)) throw new Notice(OFFLINE);
+    const loss = this.routeLoss.get(route.machine);
+    // The adapter checks the exact directory and permanent core after the
+    // route read. Once it replies there is no more asynchronous work before acting.
+    const checkout = await this.cli.resolve(linked);
+    this.invalidateUnavailableRoutes();
+    if (!this.routeCurrent(route, loss) || route.machine !== checkout.machine ||
+        this.checkouts?.get(checkoutKey(linked)) !== linked) throw new Notice(OFFLINE);
+    act(checkout, route);
+  }
+
   open(linked, cx) {
     const key = checkoutKey(linked);
     if (this.busy || this.checkouts?.get(key) !== linked) return;
@@ -313,45 +429,35 @@ export class LinkedProjects {
       cx.notify();
       return;
     }
-    this.task(cx, "Checking checkout…", "Can’t verify this checkout. Refresh and try again.", async () => {
-      const routes = await this.verifyRoutes();
-      const route = routeFor(routes, linked.systemId);
-      if (!ready(route)) throw new Notice(OFFLINE);
-      // Resolve checks both the root and the live core. Nothing awaits after it.
-      const checkout = await this.cli.resolve(linked);
-      if (this.routes !== routes || !ready(route) || route.machine !== checkout.machine) throw new Notice(OFFLINE);
-      const allSpaces = spaces();
-      const matches = matchingSpaces(allSpaces, checkout, route, this.observations(allSpaces));
-      if (matches.length > 1) throw new Notice("More than one Space matches. Select a Space below.");
-      if (matches[0]?.match === "uncertain") {
-        throw new Notice("A Space uses a differently spelled folder. Select it below.");
-      }
-      if (matches.length === 1) {
-        const id = matches[0].space.id;
-        if (typeof id !== "string" || !id) throw new Notice("Can’t verify this Space. Try again.");
-        run("space.select", { id });
-      } else {
-        run("space.new", { name: checkout.project, folder: checkout.folder, machine: route.machine ?? "" });
-        // run only queues the command. Keep the guard until Herdr shows the Space or the wait expires.
-        this.launches.set(key, { until: Date.now() + 3_000, folder: checkout.folder, machine: route.machine });
-      }
-    }, true);
+    this.task(cx, "Checking checkout…", "Can’t verify this checkout. Refresh and try again.", () =>
+      this.withResolved(linked, (checkout, route) => {
+        const matches = matchingSpaces(spaces(), checkout, route);
+        if (matches.length > 1) throw new Notice("More than one Space matches. Select a Space below.");
+        if (matches[0]?.match === "uncertain") {
+          throw new Notice("A Space uses a differently spelled folder. Select it below.");
+        }
+        if (matches.length === 1) {
+          const id = matches[0].space.id;
+          if (typeof id !== "string" || !id) throw new Notice("Can’t verify this Space. Try again.");
+          run("space.select", { id });
+        } else {
+          run("space.new", { name: checkout.project, folder: checkout.folder, machine: route.machine ?? "" });
+          // run only queues the command. Keep the guard until Herdr shows the Space or the wait expires.
+          this.launches.set(key, { until: Date.now() + 3_000, folder: checkout.folder, machine: route.machine });
+        }
+      }), true);
   }
 
   selectRemote(linked, id, cx) {
     if (this.checkouts?.get(checkoutKey(linked)) !== linked) return;
-    this.task(cx, "Checking checkout…", "Can’t verify this checkout. Refresh and try again.", async () => {
-      const routes = await this.verifyRoutes();
-      const route = routeFor(routes, linked.systemId);
-      if (!ready(route) || route.machine === null) throw new Notice(OFFLINE);
-      const checkout = await this.cli.resolve(linked);
-      if (this.routes !== routes || !ready(route) || route.machine !== checkout.machine) throw new Notice(OFFLINE);
-      const allSpaces = spaces();
-      const selected = allSpaces.find(space => space.id === id);
-      const match = selected && matchingSpaces([selected], checkout, route, this.observations(allSpaces))[0];
-      if (match?.match !== "exact") throw new Notice("This Space no longer matches. Select a Space from the list.");
-      run("space.select", { id });
-    }, true);
+    this.task(cx, "Checking checkout…", "Can’t verify this checkout. Refresh and try again.", () =>
+      this.withResolved(linked, (checkout, route) => {
+        if (route.machine === null) throw new Notice(OFFLINE);
+        const selected = spaces().find(space => space.id === id);
+        const match = selected && matchingSpaces([selected], checkout, route)[0];
+        if (match?.match !== "exact") throw new Notice("This Space no longer matches. Select a Space from the list.");
+        run("space.select", { id });
+      }), true);
   }
 
   target(systemId) {
@@ -389,13 +495,13 @@ export class LinkedProjects {
           .when(!online, el => el.child(div().flex_none().child("Unavailable"))))
         .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11));
       if (collapsed) return [cell(head)];
-      const entries = rows.sort((a, b) => a.project.localeCompare(b.project)).map(row => {
-        const { project } = row;
+      const entries = rows.sort((a, b) => a.project.localeCompare(b.project) || a.folder.localeCompare(b.folder)).map(row => {
+        const { project, folder } = row;
         const key = checkoutKey(row);
         const mark = this.marks.get(key) ?? spaceAppearance(project);
-        return cell(action(t, `closed-creation-${key}`, `Open ${project} on ${system}`, !this.busy,
+        return cell(action(t, `closed-creation-${key}`, `Open ${project} on ${system} in ${folder}`, !this.busy,
           (_e, cx) => this.open(row, cx))
-          .tooltip(`${project} · ${system}`).h(narrow ? 26 : 30)
+          .tooltip(`${project} · ${system} · ${folder}`).h(narrow ? 26 : 30)
           .when(narrow, el => el.w(32).px(0).justify_center())
           .child(closedSpaceMark(t, mark))
           .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().font_semibold().child(project))));
@@ -427,17 +533,17 @@ export class LinkedProjects {
     if (!this.checkouts?.size) return { notices: output, dormant: [], live };
 
     const groups = new Map();
-    const proofs = this.observations(allSpaces);
-    const claimed = new Map();
     const matches = [...this.checkouts.values()].map(row => {
       const route = routeFor(this.routes, row.systemId);
-      const exact = ready(route) ? matchingSpaces(allSpaces, row, route, proofs).filter(({ match }) => match === "exact") : [];
-      for (const { space } of exact) claimed.set(space.id, (claimed.get(space.id) ?? 0) + 1);
-      return { row, exact };
+      const verified = ready(route) ? matchingSpaces(allSpaces, row, route).filter(({ space, match }) => {
+        if (match !== "exact") return false;
+        const state = this.discovery.get(directoryKey(space.folder, route.machine));
+        return state?.spaces.has(space.id) && this.identity(state, route)?.project === row.project;
+      }) : [];
+      return { row, verified };
     });
     let marksChanged = false;
-    for (const { row, exact } of matches) {
-      const verified = exact.filter(({ space }) => claimed.get(space.id) === 1);
+    for (const { row, verified } of matches) {
       if (!verified.length) {
         if (!groups.has(row.systemId)) groups.set(row.systemId, []);
         groups.get(row.systemId).push(row);
@@ -455,6 +561,7 @@ export class LinkedProjects {
         }
       }
       for (const { space } of verified) {
+        if (live.has(space.id)) continue;
         const title = verified.length === 1 ? row.project : null;
         const select = title && space.machine ? cx => this.selectRemote(row, space.id, cx) : null;
         live.set(space.id, { title, select });

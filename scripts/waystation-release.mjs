@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { cleanAbsolute, inspectPath, runInstaller } from "./waystation-install.mjs";
+import { appBins, cleanAbsolute, inspectPath, runInstaller } from "./waystation-install.mjs";
 
 const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const extractor = fileURLToPath(new URL("./waystation-release-extract.py", import.meta.url));
@@ -160,8 +160,7 @@ function copyHerdr(payload) {
 
 function makeAppBinsExecutable(app) {
   const { bin } = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
-  for (const command of ["waystation", "waystation-service", "waystation-backup", "waystation-migrate"]) {
-    const relativePath = `./bin/${command}.mjs`;
+  for (const [command, relativePath] of Object.entries(appBins)) {
     if (bin?.[command] !== relativePath) fail("manifest_invalid", `Unexpected package bin for ${command}.`);
     const path = join(app, relativePath);
     inspectPath(path, "file", { code: "manifest_invalid" });

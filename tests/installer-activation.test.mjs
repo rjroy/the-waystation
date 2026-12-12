@@ -8,6 +8,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import jsonc from "jsonc-parser";
 
 const installer = fileURLToPath(new URL("../scripts/waystation-install.mjs", import.meta.url));
 const lifecycleModule = new URL("../scripts/waystation-lifecycle.mjs", import.meta.url);
@@ -16,6 +17,7 @@ const nextVersion = "2.3.4";
 const unitSecret = "fixture-only-inline-unit-credential";
 const pluginSecret = "fixture-only-plugin-option";
 const authSecret = "fixture-only-opencode-auth-credential";
+const waystationService = { url: "https://waystation.fixture.invalid", project: "fixture" };
 
 function write(path, contents, mode = 0o600) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -32,6 +34,7 @@ function writeApp(dir, version, marker) {
     "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs",
     "waystation-migrate": "./bin/waystation-migrate.mjs",
+    ...(version === nextVersion ? { "waystation-herdr": "./bin/waystation-herdr.mjs" } : {}),
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   writeJson(join(dir, "package.json"), { name: "the-waystation", version, type: "module", bin, exports });
@@ -101,7 +104,7 @@ function fixture(t, form = "string") {
     socket: join(runtimeDir, "waystation/service.sock"),
     ingress: "tailscale",
   };
-  writeJson(config, { appDir, openCodeConfig, herdrHome, service, activation: { cli } });
+  writeJson(config, { appDir, openCodeConfig, herdrHome, service, activation: { cli }, waystationService });
 
   const marker = join(dir, "unexpected-command");
   writeApp(appDir, currentVersion, marker);
@@ -110,8 +113,9 @@ function fixture(t, form = "string") {
   writeJson(join(herdrHome, "layouts/main.json"), { id: "stock-layout" });
 
   const packagePath = JSON.stringify(appDir);
+  const legacyTransport = `"store": ${JSON.stringify(service.store)}, "serviceSocket": ${JSON.stringify(service.socket)}`;
   const managedEntry = form === "object"
-    ? `{ "package": ${packagePath}, "options": { "token": "${pluginSecret}", "enabled": true, }, }`
+    ? `{ "package": ${packagePath}, "options": { "token": "${pluginSecret}", "enabled": true, ${legacyTransport}, }, }`
     : packagePath;
   writeOpenCodeConfig(openCodeConfig, managedEntry);
   // Discovery of the default config must not override the explicit host setting.
@@ -233,6 +237,46 @@ for (const form of ["string", "object"]) {
     }
   });
 }
+
+test("activation refuses to update an existing managed client without an approved origin", (t) => {
+  const f = fixture(t);
+  const host = JSON.parse(readFileSync(f.config, "utf8"));
+  delete host.waystationService;
+  writeJson(f.config, host);
+  const { status, body } = plan(f);
+  assert.notEqual(status, 0, JSON.stringify(body));
+  assert.match(JSON.stringify(body.errors), /waystationService|HTTPS origin/i);
+});
+
+test("upgrade without an origin can still update the daemon and local admin CLI alone", (t) => {
+  const f = lifecycleFixture(t);
+  const host = JSON.parse(readFileSync(f.config, "utf8"));
+  delete host.waystationService;
+  writeJson(f.config, host);
+  const unrelated = '{ "plugins": ["fixture-unrelated-plugin"] }\n';
+  write(f.openCodeConfig, unrelated);
+  const { status, body } = plan(f);
+  assert.equal(status, 0, JSON.stringify(body.errors));
+  assert.ok(!body.activation.components.includes("opencode"));
+  const approve = body.activation.digest;
+  const applied = lifecycle(f, "apply", { approve, publicCommand: true });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.equal(readlinkSync(f.cli), join(f.nextAppDir, "bin/waystation.mjs"));
+  assert.equal(readFileSync(f.openCodeConfig, "utf8"), unrelated);
+  assert.equal(lifecycle(f, "rollback", { approve, publicCommand: true }).status, 0);
+  assert.equal(readlinkSync(f.cli), f.before.cli);
+  assert.equal(readFileSync(f.openCodeConfig, "utf8"), unrelated);
+});
+
+test("activation digest binds the explicit desktop origin and project", (t) => {
+  const f = fixture(t);
+  const initial = approvedDigest(f);
+  const host = JSON.parse(readFileSync(f.config, "utf8"));
+  for (const override of [{ url: "https://other.fixture.invalid" }, { project: "other" }]) {
+    writeJson(f.config, { ...host, waystationService: { ...waystationService, ...override } });
+    assert.notEqual(approvedDigest(f), initial);
+  }
+});
 
 test("activation preview rejects duplicate managed OpenCode plugin entries", (t) => {
   const f = fixture(t);
@@ -450,12 +494,16 @@ test("installer applies and rolls back only the approved linked upgrade", (t) =>
   assert.equal(readlinkSync(f.cli), nextCli);
   const entry = "bin/waystation-service.mjs";
   const expectedUnit = f.before.unit.toString("utf8").replace(join(f.appDir, entry), join(f.nextAppDir, entry));
-  const expectedConfig = f.before.openCode.toString("utf8")
-    .replace(JSON.stringify(f.appDir), JSON.stringify(f.nextAppDir));
   assert.equal(readFileSync(f.service.unitSource).equals(Buffer.from(expectedUnit)), true,
     "change only the service entrypoint, preserving settings, credentials, and all other unit bytes");
-  assert.equal(readFileSync(f.openCodeConfig).equals(Buffer.from(expectedConfig)), true,
-    "change only the managed package path, preserving JSONC comments, options and credentials");
+  const config = readFileSync(f.openCodeConfig, "utf8");
+  assert.match(config, /\/\/ Keep the unrelated entry, comments, options, and trailing commas\./);
+  assert.deepEqual(jsonc.parse(config), {
+    plugins: ["fixture-unrelated-plugin", {
+      package: f.nextAppDir,
+      options: { token: pluginSecret, enabled: true, serviceUrl: waystationService.url, project: waystationService.project },
+    }],
+  });
   assertUnrelatedState(f);
   const receipt = lstatSync(f.receipt);
   assert.ok(receipt.isFile() && (receipt.mode & 0o077) === 0, "receipt must be a private regular file");
@@ -655,6 +703,7 @@ function configureHerdrActivation(f) {
     creationCli: f.cli,
     creationStore: f.service.store,
     wickSocket: f.service.socket,
+    observationService: { command: f.cli, args: [], url: "https://old.fixture.invalid" },
   });
   entries.push({ id: "local-note", type: "block", content: { mod: "local" } });
   const oldLayout = Buffer.from(JSON.stringify(installed));
@@ -662,6 +711,13 @@ function configureHerdrActivation(f) {
   write(layout, oldLayout);
   const expectedLayout = structuredClone(installed);
   const expectedChildren = expectedLayout.children[0].children;
+  expectedChildren[0].content.props = {
+    part: "spaces",
+    localLabel: "Local spaces",
+    waystationService: {
+      command: process.execPath, args: [join(f.nextAppDir, "bin/waystation-herdr.mjs")], ...waystationService,
+    },
+  };
   expectedChildren.splice(0, 3, { ...upper, children: expectedChildren.slice(0, 3) }, wick);
 
   const modPath = "mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf";

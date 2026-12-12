@@ -4,11 +4,12 @@ import { basename, dirname, isAbsolute, join, normalize, relative, resolve } fro
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ArtifactError, inventoryApplication, inventoryArtifact, stageArtifact } from "./waystation-artifact.mjs";
 
-const appBins = {
+export const appBins = {
   waystation: "./bin/waystation.mjs",
   "waystation-service": "./bin/waystation-service.mjs",
   "waystation-backup": "./bin/waystation-backup.mjs",
   "waystation-migrate": "./bin/waystation-migrate.mjs",
+  "waystation-herdr": "./bin/waystation-herdr.mjs",
 };
 const appExports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
 const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations"];
@@ -190,11 +191,22 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export function validClientService(value) {
+  if (!isObject(value) || typeof value.url !== "string" ||
+      /[\s\x00-\x1f\x7f]/.test(value.url) || !/^https:\/\/[^/?#\\@]+\/?$/i.test(value.url)) return false;
+  if (!URL.canParse(value.url)) return false;
+  const url = new URL(value.url);
+  return url.protocol === "https:" && Boolean(url.hostname) && !url.username && !url.password &&
+    url.pathname === "/" && !url.search && !url.hash &&
+    (value.project === undefined || (typeof value.project === "string" && value.project !== "" &&
+      !/[^a-z0-9]/.test(value.project) && value.project !== "global"));
+}
+
 export function hostSettings(config) {
   const code = "config_invalid";
   const state = fileState(config, code);
   const host = parseJson(state.text, config, code);
-  const fields = ["appDir", "openCodeConfig", "herdrHome", "service", "activation"];
+  const fields = ["appDir", "openCodeConfig", "herdrHome", "service", "activation", "waystationService"];
   const serviceFields = ["unit", "environmentFile", "unitSource", "runtimeDir", "store", "socket", "ingress",
     ...(host?.appDir === null ? ["node"] : [])];
   if (!isObject(host) || Object.keys(host).some((key) => !fields.includes(key)) ||
@@ -215,6 +227,11 @@ export function hostSettings(config) {
   if (service.ingress !== "local" && service.ingress !== "tailscale") {
     fail(code, config, "service.ingress must be local or tailscale.");
   }
+  const { waystationService } = host;
+  if (Object.hasOwn(host, "waystationService") && (!validClientService(waystationService) ||
+      Object.keys(waystationService).some((key) => key !== "url" && key !== "project"))) {
+    fail(code, config, "waystationService must specify an HTTPS origin without credentials, path, query or fragment, and an optional project slug.");
+  }
   if (Object.hasOwn(host, "activation")) {
     const { activation } = host;
     if (!isObject(activation) || Object.keys(activation).some((key) => !["cli", "herdr"].includes(key)) ||
@@ -223,6 +240,9 @@ export function hostSettings(config) {
     }
     if (activation.herdr && !linked) {
       fail("activation_unsupported", config, "Herdr cutover requires an explicitly linked user service.");
+    }
+    if (activation.herdr && !waystationService) {
+      fail("activation_unsupported", config, "Herdr activation requires an explicit waystationService HTTPS origin.");
     }
   }
   if (fresh && (!host.activation || !linked || service.ingress !== "local")) {
@@ -251,7 +271,7 @@ function inspectArtifact(directory, complete = false) {
   for (const [field, entries] of [["bin", appBins], ["exports", appExports]]) {
     for (const [key, relative] of Object.entries(entries)) {
       if (pkg[field]?.[key] !== relative) {
-        fail(code, join(app, "package.json"), "Package entries do not match the Waystation application.");
+        fail(code, join(app, "package.json"), `Expected ${field} entry ${key} to point to ${relative}.`);
       }
       inspectPath(join(app, relative), "file", { code });
     }
@@ -474,35 +494,119 @@ function foreignWaystationSpec(spec, config, appDirs) {
   return appDirs.some((app) => path === app || path.startsWith(`${app}/`));
 }
 
-async function openCodePluginImage(path, state, currentApp, nextApp) {
+export function desktopPluginOptions({ url, project }) {
+  return { serviceUrl: url, ...(project === undefined ? {} : { project }) };
+}
+
+export function appendJsonc(jsonc, text, container, value) {
+  const close = container.offset + container.length - 1;
+  const last = container.children.at(-1);
+  const lastEnd = last ? last.offset + last.length : close;
+  const scanner = jsonc.createScanner(text, true);
+  scanner.setPosition(lastEnd);
+  const comma = last && scanner.scan() !== jsonc.SyntaxKind.CommaToken ? "," : "";
+  const lineStart = text.lastIndexOf("\n", close - 1) + 1;
+  const indent = text.slice(lineStart, close);
+  // Add only new bytes, including when a comment or trailing comma precedes the close.
+  const addition = lineStart > container.offset && /^[ \t]*$/.test(indent)
+    ? `  ${value}${text[lineStart - 2] === "\r" ? "\r\n" : "\n"}${indent}` : value;
+  return text.slice(0, lastEnd) + comma + text.slice(lastEnd, close) + addition + text.slice(close);
+}
+
+function updateDesktopOptions(jsonc, text, values, path) {
+  const managed = ["store", "serviceSocket", "serviceUrl", "project"];
+  for (const key of managed) {
+    const root = jsonc.parseTree(text, [], { allowTrailingComma: true });
+    const matches = root.children.filter((property) => property.children[0].value === key);
+    const [property] = matches;
+    if (matches.length > 1) fail("target_drift", path, "Managed OpenCode options must not be repeated.");
+    if (Object.hasOwn(values, key)) {
+      const value = JSON.stringify(values[key]);
+      if (property) {
+        const [, node] = property.children;
+        text = replaceSpan(text, node.offset, node.length, value);
+      } else {
+        text = appendJsonc(jsonc, text, root, `${JSON.stringify(key)}: ${value}`);
+      }
+    } else if (property) {
+      const scanner = jsonc.createScanner(text, true);
+      scanner.setPosition(property.offset + property.length);
+      if (scanner.scan() !== jsonc.SyntaxKind.CommaToken) {
+        const previous = root.children[root.children.indexOf(property) - 1];
+        if (previous) {
+          scanner.setPosition(previous.offset + previous.length);
+          scanner.scan(); // The separator immediately before this final property.
+        }
+      }
+      const comma = scanner.getToken() === jsonc.SyntaxKind.CommaToken ? scanner.getTokenOffset() : null;
+      // Remove the comma separately so comments or whitespace between it and the option survive.
+      if (comma !== null && comma > property.offset) text = replaceSpan(text, comma, 1, "");
+      text = replaceSpan(text, property.offset, property.length, "");
+      if (comma !== null && comma < property.offset) text = replaceSpan(text, comma, 1, "");
+    }
+  }
+  return text;
+}
+
+async function openCodePluginChange(path, state, currentApp, nextApp, service) {
   const code = "target_drift";
-  const { text } = state;
+  if (!state && !service) return null;
+  if (!state) fail(code, path, "An existing managed OpenCode configuration is required for client upgrade.");
+  const bom = state.text.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const text = state.text.slice(bom.length);
   const { default: jsonc } = await import("jsonc-parser");
   const errors = [];
   const root = jsonc.parseTree(text, errors, { allowTrailingComma: true });
   if (errors.length > 0 || root?.type !== "object") fail(code, path, "Expected an OpenCode JSONC object.");
   const [plugins, duplicate] = jsoncProperties(root, "plugins");
+  if (!plugins && !service) return null;
   if (duplicate || plugins?.type !== "array") fail(code, path, "Expected one OpenCode plugins array.");
 
   let managed;
   for (const entry of plugins.children) {
-    const [pkg, duplicatePackage] = entry.type === "object" ? jsoncProperties(entry, "package") : [entry];
+    const [pkg, duplicatePackage] = entry.type === "object" ? jsoncProperties(entry, "package")
+      : entry.type === "array" && entry.children.length === 2 && entry.children[1].type === "object"
+        ? [entry.children[0]] : [entry];
     if (duplicatePackage || pkg?.type !== "string") fail(code, path, "Cannot identify an OpenCode plugin package.");
-    if (pkg.value === "-waystation") fail(code, path, "OpenCode explicitly disables the Waystation plugin.");
+    if (pkg.value === "-waystation" && service) fail(code, path, "OpenCode explicitly disables the Waystation plugin.");
     if (pkg.value === currentApp) {
       if (managed) fail(code, path, "Multiple OpenCode plugin entries point to the current Waystation app.");
-      managed = pkg;
+      managed = { entry, pkg };
     } else if (foreignWaystationSpec(pkg.value, path, [currentApp, nextApp])) {
       fail(code, path, "A foreign Waystation plugin is configured in OpenCode.");
     }
   }
+  if (!service) {
+    if (managed) fail("activation_unsupported", path, "Upgrading a managed OpenCode client requires an explicit waystationService HTTPS origin.");
+    return null;
+  }
   if (!managed) fail(code, path, "No OpenCode plugin entry points to the current Waystation app.");
-  // Keep the exact token span with its source so a later edit need not reserialize JSONC.
-  return { path, state, offset: managed.offset, length: managed.length };
-}
 
-function inspectOpenCodePlugin(path, currentApp, nextApp) {
-  return openCodePluginImage(path, fileState(path, "target_drift"), currentApp, nextApp);
+  const { entry, pkg } = managed;
+  const values = desktopPluginOptions(service);
+  let next;
+  if (entry.type === "string") {
+    next = replaceSpan(text, entry.offset, entry.length, JSON.stringify({ package: nextApp, options: values }));
+  } else {
+    const [options, repeated] = entry.type === "array" ? [entry.children[1]] : jsoncProperties(entry, "options");
+    if (repeated || (options && options.type !== "object")) {
+      fail(code, path, "Expected at most one managed OpenCode options object.");
+    }
+    const end = entry.offset + entry.length;
+    let rewritten = text.slice(entry.offset, end);
+    if (options) {
+      const offset = options.offset - entry.offset;
+      const migrated = updateDesktopOptions(jsonc, rewritten.slice(offset, offset + options.length), values, path);
+      // The package token may occur on either side of options.
+      const edits = [[offset, options.length, migrated], [pkg.offset - entry.offset, pkg.length, JSON.stringify(nextApp)]];
+      for (const edit of edits.sort((a, b) => b[0] - a[0])) rewritten = replaceSpan(rewritten, ...edit);
+      next = replaceSpan(text, entry.offset, entry.length, rewritten);
+    } else {
+      next = appendJsonc(jsonc, text, entry, `"options": ${JSON.stringify(values)}`);
+      next = replaceSpan(next, pkg.offset, pkg.length, JSON.stringify(nextApp));
+    }
+  }
+  return { path, kind: "file", before: state, after: { ...state, text: bom + next } };
 }
 
 function inspectExecutableCli(path, code) {
@@ -554,16 +658,19 @@ function completeCandidate(artifact, manifest, manifestDigest) {
   return { next, candidateDigest, entries };
 }
 
-async function inspectActivation(artifact, manifest, manifestDigest, targets, currentVersion, cli) {
-  const current = { appDir: targets.appDir, version: currentVersion };
+async function inspectActivation(artifact, manifest, manifestDigest, host, currentVersion) {
+  const { appDir, openCodeConfig, activation, waystationService } = host;
+  const current = { appDir, version: currentVersion };
   const { next, candidateDigest, entries } = completeCandidate(artifact, manifest, manifestDigest);
+  const openCode = await openCodePluginChange(openCodeConfig, fileState(openCodeConfig, "target_drift", { optional: true }),
+    current.appDir, next.appDir, waystationService);
   return {
-    preview: { current, next, components: ["service", "cli", "opencode"] },
+    preview: { current, next, components: ["service", "cli", ...(openCode ? ["opencode"] : [])] },
     candidateDigest,
     entries,
-    cli: inspectManagedCli(cli, current.appDir, next.appDir),
+    cli: inspectManagedCli(activation.cli, current.appDir, next.appDir),
     previousApp: retainedApplication(current.appDir),
-    openCode: await inspectOpenCodePlugin(targets.openCodeConfig, current.appDir, next.appDir),
+    openCode,
   };
 }
 
@@ -580,9 +687,7 @@ function upgradeChanges(record, openCode, cli, nextApp) {
     { path: record.unit, kind: "file", before: record.state, after: {
       ...record.state, text: replaceSpan(record.state.text, record.entryOffset, record.entry.length, nextService),
     } },
-    { path: openCode.path, kind: "file", before: openCode.state, after: {
-      ...openCode.state, text: replaceSpan(openCode.state.text, openCode.offset, openCode.length, JSON.stringify(nextApp)),
-    } },
+    ...(openCode ? [openCode] : []),
     { path: cli.path, kind: "link", before: cli.state, after: { ...cli.state, target: cli.nextTarget } },
   ];
 }
@@ -590,13 +695,14 @@ function upgradeChanges(record, openCode, cli, nextApp) {
 // Re-derive the only permitted edits from the receipt preimages and freshly
 // authorized paths, without reading files at any path named by those preimages.
 export async function receiptMatchesUpgrade(host, artifactDirectory, changes, readiness) {
-  const { appDir, service, openCodeConfig, activation } = host;
+  const { appDir, service, openCodeConfig, activation, waystationService } = host;
   const nextApp = join(artifactDirectory, "app");
   const record = linkedUnitImage(service.unitSource, changes[0].before,
     join(appDir, appBins["waystation-service"]), service.runtimeDir);
   inspectIngress(service, record);
-  const openCode = await openCodePluginImage(openCodeConfig, changes[1].before, appDir, nextApp);
-  const cli = { path: activation.cli, state: changes[2].before, nextTarget: join(nextApp, appBins.waystation) };
+  const openCode = waystationService
+    ? await openCodePluginChange(openCodeConfig, changes[1].before, appDir, nextApp, waystationService) : null;
+  const cli = { path: activation.cli, state: changes.at(-1).before, nextTarget: join(nextApp, appBins.waystation) };
   return fingerprint(changes) === fingerprint(upgradeChanges(record, openCode, cli, nextApp)) &&
     fingerprint(readiness ?? null) === fingerprint(upgradeReadiness(service, record, appDir, nextApp));
 }
@@ -622,30 +728,6 @@ function upgradeReadiness(service, record, currentApp, nextApp) {
   return { before: serviceReadiness(service, record, currentApp), after: serviceReadiness(service, record, nextApp) };
 }
 
-function assertHerdrRouting(host, path, installed, planned) {
-  const image = installed ?? planned;
-  const tree = JSON.parse(Buffer.from(image.bytes, "base64").toString("utf8"));
-  const pending = [tree];
-  while (pending.length) {
-    const node = pending.pop();
-    if (node.id !== "spaces") {
-      pending.push(...(node.children ?? []));
-      continue;
-    }
-    const props = node.content.props;
-    if (!installed && ["wickSocket", "creationCli", "creationStore", "observationService"]
-      .some((name) => Object.hasOwn(props, name))) {
-      fail("artifact_incompatible", path, "A new Herdr profile must not seed host-specific routing.");
-    }
-    if (installed && Object.hasOwn(props, "wickSocket") &&
-        (props.wickSocket !== host.service.socket || props.creationCli !== host.activation.cli ||
-          props.creationStore !== host.service.store || Object.hasOwn(props, "observationService"))) {
-      fail("target_drift", path, "Existing Herdr Wick routing does not match the approved local service.");
-    }
-    return;
-  }
-}
-
 export function receiptMatchesHerdr(host, herdr) {
   if (!host.activation.herdr) return herdr === undefined;
   if (herdr?.home !== host.herdrHome || !Array.isArray(herdr.changes) || !Array.isArray(herdr.parents)) return false;
@@ -661,16 +743,13 @@ export function receiptMatchesHerdr(host, herdr) {
   return true;
 }
 
-async function prepareHerdr(artifact, host, intent) {
+async function prepareHerdr(artifact, host, intent, node) {
   const { planHerdr } = await import("./waystation-herdr.mjs");
-  // Installing the profile is not a Wick opt-in. Preserve existing local or
-  // remote routing props and never add socket/store/CLI authority implicitly.
   const home = host.herdrHome;
-  const { changes } = planHerdr({ artifact: artifact.directory, herdrHome: home });
-  const profile = join(home, layout);
-  const layoutChange = changes.find(({ path }) => path === profile);
-  const installed = layoutChange ? layoutChange.before : fileState(profile, "target_drift", { binary: true });
-  assertHerdrRouting(host, profile, installed, layoutChange?.after);
+  const waystationService = {
+    command: node, args: [join(artifact.directory, "app", appBins["waystation-herdr"])], ...host.waystationService,
+  };
+  const { changes } = planHerdr({ artifact: artifact.directory, herdrHome: home, waystationService });
   for (const { path, after } of changes) {
     const relativePath = relative(home, path);
     if (!herdrFiles.includes(relativePath)) fail("target_drift", path, "Herdr change is outside the managed profile.");
@@ -705,8 +784,9 @@ async function freshPlan({ artifact, manifest, manifestDigest, config, host, sta
   const { planFreshCore } = await import("./waystation-fresh.mjs");
   const candidate = completeCandidate(artifact, manifest, manifestDigest);
   const { changes, readiness } = planFreshCore({ host, config, directory: artifact.directory });
-  const herdr = host.activation.herdr ? await prepareHerdr(artifact, host, candidate) : undefined;
-  const activation = { mode: "fresh", current: null, next: candidate.next, components: ["service", "cli", "opencode"] };
+  const herdr = host.activation.herdr ? await prepareHerdr(artifact, host, candidate, readiness.node) : undefined;
+  const components = ["service", "cli", ...(host.waystationService ? ["opencode"] : [])];
+  const activation = { mode: "fresh", current: null, next: candidate.next, components };
   addHerdrPreview(activation, herdr);
   const transaction = {
     kind: "fresh", config, configHash: fingerprint(state), registration: null, unit: host.service.unit,
@@ -742,8 +822,8 @@ export async function inspectPlan(directory, config) {
   const record = recordedEnvironment(targets, service.runtimeDir);
   const preview = { artifact, targets, ingress: inspectIngress(service, record) };
   if (activation === undefined) return { preview };
-  const intent = await inspectActivation(artifact, manifest, manifestDigest, targets, current.version, activation.cli);
-  const herdr = activation.herdr ? await prepareHerdr(artifact, host, intent) : undefined;
+  const intent = await inspectActivation(artifact, manifest, manifestDigest, host, current.version);
+  const herdr = activation.herdr ? await prepareHerdr(artifact, host, intent, record.node) : undefined;
   addHerdrPreview(intent.preview, herdr);
   const configHash = fingerprint(state);
   const registration = service.unitSource === undefined ? null : linkState(service.unit, "target_drift");

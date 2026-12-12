@@ -1,6 +1,6 @@
 # Standalone Waystation installer
 
-Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. This is separate from the [OpenCode package installer](ai-install.md). The script does not require Ansible or CI and does not download packages, initialize a store, install credentials, or change ingress.
+Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. This is separate from the [OpenCode package installer](ai-install.md). The script does not require Ansible or CI and does not download packages, initialize a store, install credentials, or provision or change HTTPS ingress.
 
 ## Prepare the payload
 
@@ -14,7 +14,7 @@ The release directory has exactly two entries:
   herdr/     layouts/waystation.json and the version's three Waystation mods
 ```
 
-Take both trees from the same release. Include the packaged CLI executables and preserve their executable bits. Dependency symlinks must be relative and resolve inside `app/`; the installer rejects symlinks in the Herdr payload. Do not include environment files, credentials, stores, or host configuration.
+Take both trees from the same release. Include the packaged CLI executables, including `app/bin/waystation-herdr.mjs`, and preserve their executable bits. Dependency symlinks must be relative and resolve inside `app/`; the installer rejects symlinks in the Herdr payload. Do not include environment files, credentials, stores, or host configuration.
 
 ```sh
 node scripts/waystation-install.mjs stage \
@@ -41,7 +41,11 @@ For an upgrade, `appDir` is the **currently installed** application, not the can
     "runtimeDir": "/run/user/1000",
     "store": "/home/operator/waystation-data/data",
     "socket": "/run/user/1000/waystation/service.sock",
-    "ingress": "local"
+    "ingress": "tailscale"
+  },
+  "waystationService": {
+    "url": "https://waystation.example.ts.net",
+    "project": "orchard"
   },
   "activation": {
     "cli": "/home/operator/.local/bin/waystation",
@@ -50,17 +54,21 @@ For an upgrade, `appDir` is the **currently installed** application, not the can
 }
 ```
 
-The supported upgrade uses a user-owned unit registration symlink named `waystation-service.service`, pointing to `unitSource` outside the user unit search paths. The unit runs an absolute Node executable and the currently installed service entry point, using literal inline environment settings. Its store, socket, and ingress must match the host file; choose `tailscale` only if it is already the unit's recorded ingress. The effective unit must be running without drop-ins before an upgrade. An existing direct unit using an environment file can be inspected, but the installer does not convert or activate it.
+The supported upgrade uses a user-owned unit registration symlink named `waystation-service.service`, pointing to `unitSource` outside the user unit search paths. The unit runs an absolute Node executable and the currently installed service entry point, using literal inline environment settings. Its store, private socket, and ingress must match the host file; choose `tailscale` only if it is already the unit's recorded ingress. The effective unit must be running without drop-ins before an upgrade. An existing direct unit using an environment file can be inspected, but the installer does not convert or activate it.
 
-OpenCode must already have one Waystation entry pointing to `appDir`, either as a string or as an object with a `package` field. The installer replaces only that package path. Keep project overlays and other copies of the plugin out of the managed scope. Existing plugin options and unrelated JSONC are preserved. The existing CLI link must resolve to `appDir/bin/waystation.mjs`.
+Top-level `waystationService` supplies the client HTTPS origin and, optionally, a registered `project`. It is required to upgrade a managed OpenCode entry or to activate Herdr. It is not the daemon's `service` block and does not create a Serve mapping, certificate, or access policy. Confirm the approved origin reaches the intended authority; do not point Serve at a daemon configured with `service.ingress: "local"`.
 
-Set `activation.herdr` to `true` to update the managed Waystation Herdr files. The installer leaves the selected layout, session state, unrelated mods, and existing user properties alone. It does not opt the profile into Wick or grant local store authority. See the [Herdr documentation](../herdr/README.md) for those settings.
+For a managed upgrade, OpenCode must already have one Waystation entry pointing to `appDir`. The installer advances its package path, removes the legacy `store` and `serviceSocket` options, and writes `serviceUrl` and the requested `project` (if supplied). Other plugin options and unrelated JSONC are preserved. Keep competing entries and project overlays out of the managed scope. Remove any legacy socket or local-mode setting from the OpenCode process environment separately. If protected knowledge is enabled, verify that its separately provisioned host credential is bound to the new HTTPS origin. The existing CLI link must resolve to `appDir/bin/waystation.mjs`.
+
+Set `activation.herdr` to `true` to update the managed Waystation Herdr files. The installer replaces legacy service props in the layout’s `spaces` block with `waystationService: { command, args, url, project? }`. It sets `command` to the absolute Node executable and `args` to a single absolute path to the new release’s `app/bin/waystation-herdr.mjs`. It leaves the selected layout, session state, unrelated mods, and unrelated user properties alone. It does not enable Wick in the daemon or grant direct store access. See the [Herdr documentation](../herdr/README.md#configure-the-waystation-service).
 
 ### Fresh install
 
 Use the same host settings shape with `"appDir": null` and an absolute `"node"` path in `service`, for example `"/usr/bin/node"`. Set `"ingress": "local"` and use the user manager's runtime directory, normally `/run/user/<uid>`. Put the socket one directory below it, for example `/run/user/1000/waystation/service.sock`. Prepare the private authority store separately before applying. If it does not exist, follow the [store runbook](ai-install.md#3-initialize-once-and-register-projects) using `node "$release/app/bin/waystation.mjs"` as your CLI. The installer never replaces or initializes the store.
 
-The CLI link, socket, unit registration and unit source must not exist. The registration, source, CLI and OpenCode config parents must already exist and be controlled by the deployment user. Provision `default.target.wants/` as a sibling of the unit in the user unit directory. The installer adds only the managed Waystation link there so the service starts with that user manager. It does not enable linger. Start with no existing Waystation OpenCode entry; the installer adds one with the configured store, creating the selected config file if absent. If a Herdr update is requested, existing settings and unrelated files still belong to the operator.
+The CLI link, socket, unit registration and unit source must not exist. The registration, source, CLI and OpenCode config parents must already exist and be controlled by the deployment user. Provision `default.target.wants/` as a sibling of the unit in the user unit directory. The installer adds only the managed Waystation link there so the service starts with that user manager. It does not enable linger.
+
+For a fresh daemon and CLI only, omit `waystationService` and leave Herdr activation off. To configure clients as well, start with no existing Waystation entry and supply `waystationService`. The installer adds an HTTPS OpenCode entry, creating the selected configuration file if absent, and configures Herdr if requested. A fresh install still starts a local-ingress daemon; the presence of client configuration does not make that daemon reachable over HTTPS. Ingress preparation is a separate operation, as described in the [service pilot](waystation-service-pilot.md).
 
 Treat disagreement with this baseline as drift, not permission to overwrite an existing installation. For a later upgrade, use the staged release's `app/` as the current `appDir` and omit the fresh-only `service.node` field.
 
@@ -72,7 +80,7 @@ Use absolute paths in `host.json`. Inspect the staged release and host settings 
 node scripts/waystation-install.mjs plan --artifact "$release" --config "$host"
 ```
 
-Review the targets, current and next release, ingress, and any Herdr actions. `plan` does not write anything. It checks the supplied paths and unit files; apply also checks the effective user manager before publishing. Save the `activation.digest` separately from the transaction receipt. If an activation digest is missing, the reported plan is inspection-only.
+Review the targets, current and next release, daemon ingress, and any HTTPS client configuration changes. `plan` does not write anything. It checks the supplied paths and unit files; apply also checks the effective user manager before publishing. Save the `activation.digest` separately from the transaction receipt. If an activation digest is missing, the reported plan is inspection-only.
 
 Use a new receipt path in an existing private directory (mode `0700`), separate from the artifact and managed configuration:
 
@@ -85,7 +93,7 @@ node scripts/waystation-install.mjs verify \
 
 Commands return JSON and exit nonzero on rejection. Keep the receipt private: it contains the before and after contents needed to restore managed files, which can include sensitive configuration. Keep the original host settings, receipt, digest, and release directories to verify, repeat, or roll back the same transaction.
 
-Apply reloads unit definitions in the user manager and starts or restarts only the Waystation unit. It verifies the Waystation main process and connects to the configured Unix socket to check its peer credentials before publishing Herdr changes. It does not restart Herdr or OpenCode. OpenCode watches supported config paths, but verification of the managed entry alone is not proof that a running host has loaded it. Check plugin loading from a registered project using the existing [OpenCode verification steps](ai-install.md#5-verify-and-hand-off). Do not interrupt running sessions.
+Apply reloads unit definitions in the user manager and starts or restarts only the Waystation unit. It verifies the Waystation main process and checks Unix-socket peer credentials before publishing Herdr changes. This checks private daemon readiness, not HTTPS ingress or application connectivity. The installer does not restart Herdr or OpenCode. For client acceptance, verify trusted HTTPS access from the intended client and check plugin loading from a registered project using the [OpenCode verification steps](ai-install.md#5-verify-and-hand-off). Do not interrupt running sessions.
 
 In a private OpenCode v2.5.1 rehearsal, replacing the watched config switched between two staged builds and back without changing the server PID or session ID. This verified plugin and tool registration, not continuity of an in-progress model response.
 
@@ -99,5 +107,7 @@ node scripts/waystation-install.mjs rollback \
 ```
 
 Use the original approval digest. For upgrades, retain the previous app at its original path. Rollback restores the approved previous files and service. For a fresh install, rollback stops the installed unit and removes its managed files and links, restoring any pre-existing managed file contents. It leaves stores, credentials, staged releases, and directories intact. It refuses conflicting edits. On a recovery-required error, keep the receipt and releases, stop other configuration writers, and inspect the error before retrying rollback.
+
+Creations history needs no manual migration. The first remember operation that changes history atomically seeds `$WAYSTATION_STORE/creation-checkouts-v2.json` from the existing entries, if any, and applies the change. Once that file is present, the new daemon uses it rather than falling back to `creation-checkouts.json`. The legacy file is left unchanged for older binaries. Rolling back to an older binary leaves both files in place, but entries saved only in v2 are not visible until a v2-aware daemon is restored.
 
 Only run one deployment or recovery at a time. The installer serializes cooperating invocations with a lock and checks for drift, but it cannot atomically compare and replace every file against unrelated writers. Do not edit the target files or run dotfiles deployment, package updates, or Herdr configuration changes during cutover.

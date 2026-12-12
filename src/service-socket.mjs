@@ -4,6 +4,7 @@ import { chmodSync, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { debuglog } from "node:util";
 import { issueIdPattern, withStoreLockTimeout } from "./store-init.mjs";
 import { orderWork, projectRecords, readIssueListLocked, readIssues, storePath } from "./work-query.mjs";
 import { workIssue, workRow } from "./work-view.mjs";
@@ -18,11 +19,12 @@ import { KnowledgeConflictError, KnowledgeGrantDeniedError, KnowledgeNotFoundErr
   KnowledgeRevisionConflictError, dispatchKnowledgeLocked, readKnowledgeLocked, runKnowledgeOperationLocked } from "./knowledge-store.mjs";
 import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-host-auth.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
-import { resolveWickCheckout } from "./creation-checkouts.mjs";
+import { creationOperation, creationRequest, resolveWickCheckout } from "./creation-checkouts.mjs";
 import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 
 const maxBody = 16 * 1024;
 const workerFile = fileURLToPath(import.meta.url);
+const log = debuglog("waystation");
 
 function validateSocketPath(socket) {
   if (typeof socket !== "string" || !isAbsolute(socket) || socket.includes("\0") || resolve(socket) !== socket) {
@@ -599,12 +601,13 @@ export async function startService({
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
+      const creationRoute = /^\/v1\/creation\/(list|identify|remember|resolve)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
       const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" :
         req.url === "/v1/issue/list" ? "issue-list" : null;
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
-      const observation = /^\/v1\/observation\/(overview|list|get|create|patch)$/.exec(req.url)?.[1];
-      if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !applicationIssueRoute && !readRoute &&
+      const observation = /^\/v1\/observation\/(projects|overview|list|get|create|patch)$/.exec(req.url)?.[1];
+      if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !creationRoute && !applicationIssueRoute && !readRoute &&
           !hostOperation && !observation && !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
       }
@@ -635,6 +638,26 @@ export async function startService({
         res.once("close", release);
       }
       readBody(req, res, async (body) => {
+        if (creationRoute) {
+          const write = creationRoute === "remember";
+          if (write && applicationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
+          const request = creationRequest(creationRoute, body);
+          if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
+          const task = pool.run(`creation/${creationRoute}`, undefined, undefined, request);
+          const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const result = await task.promise;
+            log("Creation %s completed: %d %s", creationRoute, result.status, result.body.error ?? "ok");
+            if (!res.destroyed) reply(res, result.status, result.body);
+          } catch {
+            log("Creation %s worker failed or was interrupted", creationRoute);
+            if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
+          return;
+        }
         if (hostOperation) {
           const request = hostKnowledgeRequest(hostOperation, body);
           if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
@@ -717,15 +740,16 @@ export async function startService({
         if (observation) {
           const write = observation === "create" || observation === "patch";
           if (write && observationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
-          const required = ["project", ...(["get", "patch"].includes(observation) ? ["id"] : []),
+          const inventory = observation === "projects" || observation === "overview";
+          const required = [...(inventory ? [] : ["project"]), ...(["get", "patch"].includes(observation) ? ["id"] : []),
             ...(observation === "create" ? ["text"] : []), ...(observation === "patch" ? ["revision"] : [])];
-          const allowed = new Set([...required, ...(observation === "patch" ? ["text", "status"] : []),
+          const allowed = new Set(["project", ...required, ...(observation === "patch" ? ["text", "status"] : []),
             ...(observation === "list" ? ["after"] : [])]);
           const validText = (value) => typeof value === "string" && !!value.trim() &&
             !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value);
           if (!body || typeof body !== "object" || Array.isArray(body) ||
               Object.keys(body).some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(body, key)) ||
-              typeof body.project !== "string" || !/^[a-z0-9]+$/.test(body.project) || body.project === "global" ||
+              (Object.hasOwn(body, "project") && !slug(body.project)) ||
               (Object.hasOwn(body, "id") && (typeof body.id !== "string" || !issueIdPattern.test(body.id))) ||
               (Object.hasOwn(body, "after") && (typeof body.after !== "string" || !issueIdPattern.test(body.after))) ||
               (Object.hasOwn(body, "revision") && (typeof body.revision !== "string" || !/^[a-f0-9]{64}$/.test(body.revision))) ||
@@ -855,12 +879,14 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
               ? withStoreLockTimeout(store, () => reconcileWickLocked(store, operation.slice(5), request), 3)
             : operation === "knowledge-get" ? knowledgeRead(store, request)
             : operation === "issue-list" ? issueListRead(store, request)
+            : /^creation\/(list|identify|remember|resolve)$/.test(operation)
+              ? creationOperation(store, operation.slice(9), request)
             : /^knowledge-host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.test(operation)
               ? hostKnowledgeOperation(store, operation.slice(15), request)
             : operation === "refresh" ? refreshRead(store, request)
             : /^application-issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.test(operation)
               ? applicationIssue(store, operation.slice(18), request)
-            : /^observation\/(overview|list|get|create|patch)$/.test(operation)
+            : /^observation\/(projects|overview|list|get|create|patch)$/.test(operation)
               ? withStoreLockTimeout(store, () => observationOperationLocked(store, operation.slice(12), request), 3)
               : (() => { throw new Error("Invalid operation"); })();
       message = { type: "result", ok: true, value };

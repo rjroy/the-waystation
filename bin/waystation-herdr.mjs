@@ -1,0 +1,109 @@
+#!/usr/bin/env node
+import { creationRequest } from "../src/creation-client.mjs";
+import { requireServiceConfig, serviceObservation, serviceWick } from "../src/service-client.mjs";
+
+const fields = new Map([
+  ["creation.list", []],
+  ["creation.identify", ["folder", "machine", "systemId"]],
+  ["creation.remember", ["folder", "machine", "systemId"]],
+  ["creation.resolve", ["project", "systemId"]],
+  ["projects.list", []],
+  ["observation.overview", []],
+  ["observation.list", ["project"]],
+  ["observation.get", ["project", "id"]],
+  ["observation.create", ["project", "text"]],
+  ["observation.patch", ["project", "id", "revision"]],
+  ["wick.latest", ["project"]],
+  ["wick.issue", ["project", "id"]],
+]);
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const nonempty = (value) => typeof value === "string" && !!value.trim();
+const failure = (code, message) => ({ ok: false, error: { code, message } });
+
+function parseRequest(args) {
+  if (args.length !== 1) throw new Error("Expected one JSON request argument.");
+  let request;
+  try { request = JSON.parse(args[0]); }
+  catch { throw new Error("Expected a valid JSON request."); }
+  if (!isObject(request) ||
+      Object.keys(request).some((key) => !["url", "project", "operation", "params"].includes(key))) {
+    throw new Error("Invalid request fields.");
+  }
+  const { project, operation, params } = request;
+  const required = fields.get(operation);
+  if (!required) throw new Error("Unsupported operation.");
+  const patch = operation === "observation.patch";
+  const optional = patch ? ["text", "status"] : operation === "creation.resolve" ? ["folder"] : [];
+  const allowed = [...required, ...optional];
+  if (!isObject(params) || required.some((key) => !Object.hasOwn(params, key)) ||
+      Object.entries(params).some(([key, value]) =>
+        !allowed.includes(key) || !(nonempty(value) || (key === "machine" && value === null))) ||
+      (patch && ((!Object.hasOwn(params, "text") && !Object.hasOwn(params, "status")) ||
+        (Object.hasOwn(params, "status") && !["open", "closed"].includes(params.status))))) {
+    throw new Error("Invalid operation parameters.");
+  }
+  if (project !== undefined && params.project !== undefined && project !== params.project) {
+    throw new Error("The requested project does not match the configured scope.");
+  }
+  return request;
+}
+
+function serviceEnvironment({ url, project, params, operation }) {
+  if (!nonempty(url) || (project !== undefined && !nonempty(project))) {
+    throw new Error("An explicit HTTPS origin and, if provided, a project slug are required.");
+  }
+  // Do not inherit Waystation mode, transport, or project from the launching process.
+  const env = { WAYSTATION_URL: url, WAYSTATION_PROJECT: project };
+  if (operation.startsWith("observation.") && params.project !== undefined) {
+    env.WAYSTATION_PROJECT = params.project;
+  }
+  requireServiceConfig(env);
+  return env;
+}
+
+async function dispatch(operation, params, env) {
+  if (operation === "projects.list") return serviceObservation("projects", params, env);
+  const [resource, action] = operation.split(".");
+  if (resource === "creation") return creationRequest(action, params, env);
+  if (resource === "observation") return serviceObservation(action, params, env);
+  return serviceWick(action, params, env);
+}
+
+async function reply(args) {
+  let request;
+  try { request = parseRequest(args); }
+  catch (error) { return failure("invalid_request", error.message); }
+  let env;
+  try { env = serviceEnvironment(request); }
+  catch (error) { return failure("invalid_configuration", error.message); }
+  try {
+    return { ok: true, result: await dispatch(request.operation, request.params, env) };
+  } catch (error) {
+    switch (error?.code) {
+      case "ECONNREFUSED":
+        return failure("service_unreachable", "The Waystation service refused the connection.");
+      case "write_disabled":
+        return failure("writes_disabled", "Writes are disabled on the Waystation service.");
+      case "project_unregistered":
+      case "project_unavailable":
+        return failure("unregistered", "No registered project is available for this request.");
+      case "body_too_large":
+        return failure("request_too_large", "The request exceeds the Waystation service size limit.");
+      case "observation_unavailable":
+        return failure(error.code, "The observation is no longer available.");
+      case "verification_failed":
+        return failure(error.code, "Could not verify the checkout and its Herdr machine.");
+      case "revision_conflict":
+        return failure(error.code, "The observation changed. Review the latest version before saving.");
+      case "write_outcome_unknown": {
+        const resource = request.operation === "creation.remember" ? "checkout" : "observation";
+        return failure(error.code, `The ${resource} write may have succeeded. Check the service before trying again.`);
+      }
+      default:
+        return failure("service_error", `The Waystation service could not complete ${request.operation}.`);
+    }
+  }
+}
+
+process.stdout.write(`${JSON.stringify(await reply(process.argv.slice(2)))}\n`);

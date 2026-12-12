@@ -47,37 +47,6 @@ export const workRpc = Rpc.define({
 });
 
 export async function registerWorkRpc(ctx, serviceOptions) {
-  // Import the store only on the server. The same contract runs in the TUI
-  // when it is attached to another machine and has no local store.
-  const [
-    { readSnapshot, storePath }, { withStoreLock }, { resolveStore }, { workRow, workIssue },
-  ] = await Promise.all([
-    import("./work-query.mjs"), import("./store-init.mjs"), import("./store-config.mjs"), import("./work-view.mjs"),
-  ]);
-
-  async function atSession({ sessionID }, { error, signal }, read) {
-    let directory;
-    try {
-      const session = await ctx.session.get({ sessionID });
-      if (!session || session.id !== sessionID) throw new Error("Session identity unavailable");
-      directory = session.location?.directory;
-    } catch {
-      return error("session_unavailable", "Open an active session to see its project work.", {});
-    }
-    if (!directory || directory !== ctx.location.directory) {
-      return error("location_mismatch", "The session has moved. Reopen the work list from its active location.", {});
-    }
-    try {
-      signal.throwIfAborted();
-      const store = storePath(resolveStore());
-      return withStoreLock(store, () => read(readSnapshot(store, directory), store));
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "Could not read the project store.";
-      const type = message.startsWith("This repository is not registered.") ? "project_unregistered" : "read_failed";
-      return error(type, message, {});
-    }
-  }
-
   async function serviceRead(input, context, detail) {
     const { error, signal } = context;
     const sessionDirectory = async () => {
@@ -94,9 +63,10 @@ export async function registerWorkRpc(ctx, serviceOptions) {
       const directory = await sessionDirectory();
       const repository = env.WAYSTATION_PROJECT ? null : repositoryForLocation(directory);
       const unchanged = async () => {
+        const latestDirectory = await sessionDirectory();
         signal.throwIfAborted();
         if (serviceConfigurationKey(serviceEnvironment(serviceOptions)) !== config ||
-            await sessionDirectory() !== directory ||
+            latestDirectory !== directory ||
             (!env.WAYSTATION_PROJECT && repositoryForLocation(directory) !== repository)) {
           throw new Error("Session or service scope changed");
         }
@@ -119,18 +89,10 @@ export async function registerWorkRpc(ctx, serviceOptions) {
 
   await ctx.rpc.register(workRpc, {
     async work(input, context) {
-      if (serviceOptions) return serviceRead(input, context, false);
-      return atSession(input, context, ({ project, inProgress, ready }) => ({
-        project,
-        inProgress: inProgress.map(workRow),
-        ready: ready.map(workRow),
-      }));
+      return serviceRead(input, context, false);
     },
     async issue(input, context) {
-      if (serviceOptions) return serviceRead(input, context, true);
-      return atSession(input, context, (snapshot, store) =>
-        (input.project === undefined || input.project === snapshot.project ? workIssue(snapshot, store, input.id) : null) ??
-          context.error("issue_unavailable", "This issue is no longer in the work list.", {}));
+      return serviceRead(input, context, true);
     },
   });
 }

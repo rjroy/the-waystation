@@ -22,6 +22,7 @@ function fixture(t) {
     appDir: null,
     openCodeConfig: join(root, "config", "opencode", "opencode.jsonc"),
     herdrHome: join(root, "config", "herdr"),
+    waystationService: { url: "https://waystation.fixture.invalid:8443", project: "fixture" },
     activation: { cli: join(root, "bin", "waystation") },
     service: {
       unit,
@@ -51,7 +52,7 @@ function fixture(t) {
 
 test("fresh plan describes only its five publication targets and leaves the baseline untouched", (t) => {
   const input = fixture(t);
-  const { host: { service, openCodeConfig, activation }, app, cliTarget, entrypoint, wants } = input;
+  const { host: { service, waystationService, openCodeConfig, activation }, app, cliTarget, entrypoint, wants } = input;
   const plan = planFreshCore(input);
   const { changes, readiness } = plan;
   assert.deepEqual(readiness, {
@@ -61,7 +62,9 @@ test("fresh plan describes only its five publication targets and leaves the base
     ["file", openCodeConfig, null], ["link", activation.cli, null], ["file", service.unitSource, null],
     ["link", service.unit, null], ["link", wants, null],
   ]);
-  assert.deepEqual(JSON.parse(changes[0].after.text), { plugins: [{ package: app, options: { store: service.store } }] });
+  assert.deepEqual(JSON.parse(changes[0].after.text), {
+    plugins: [{ package: app, options: { serviceUrl: waystationService.url, project: waystationService.project } }],
+  });
   assert.equal(changes[0].after.mode, 0o600);
   assert.equal(changes[1].after.target, cliTarget);
   assert.equal(changes[2].after.text.split("\n").find((line) => line.startsWith("ExecStart=")),
@@ -82,12 +85,12 @@ test("fresh plan describes only its five publication targets and leaves the base
 
 test("fresh OpenCode insertion preserves source bytes, permissions, and the original preimage", (t) => {
   const input = fixture(t);
-  const { host: { openCodeConfig, service }, app } = input;
+  const { host: { openCodeConfig, waystationService }, app } = input;
   const source = "\uFEFF{\r\n\t// keep the original spelling\r\n\t\"plugins\": [\r\n\t\t\"other\", // tail\r\n\t],\r\n}\r\n";
   writeFileSync(openCodeConfig, source, { mode: 0o640 });
   chmodSync(openCodeConfig, 0o640);
   const { before, after } = planFreshCore(input).changes[0];
-  const plugin = { package: app, options: { store: service.store } };
+  const plugin = { package: app, options: { serviceUrl: waystationService.url, project: waystationService.project } };
   const addition = `  ${JSON.stringify(plugin)}\r\n\t`;
   assert.equal(after.text.replace(addition, ""), source);
   assert.deepEqual(jsonc.parse(after.text.slice(1), [], { allowTrailingComma: true }), { plugins: ["other", plugin] });

@@ -1,48 +1,13 @@
-import { exec, layout } from "herdr";
-import { layoutObservationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
-import { findNode } from "./sidebar.js";
+import { issueId, registeredProjects, scopedProject, serviceRequest } from "./creation-cli.js";
 
-export const wickProject = value => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
-const issueId = value => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
-
-export function layoutWickAuthority() {
-  // The same local opt-in that exposes inventory must authorize this client.
-  // An explicit remote Observations authority does not authorize a local Wick read.
-  const authority = layoutObservationAuthority();
-  const socket = findNode(layout(), "spaces")?.content?.props?.wickSocket;
-  if (!authority?.creationCli || typeof socket !== "string" || !socket.startsWith("/") || socket.includes("\0")) return null;
-  return { ...authority, socket };
-}
-
-export function sameWickAuthority(a, b) {
-  return a?.socket === b?.socket && sameObservationAuthority(a, b);
-}
-
-export function wickCli(authority, current) {
-  // A registered project can have a Wick answer without a Creations checkout mapping.
-  const { projects } = observationCli(authority, current);
-  const check = () => {
-    if (!current()) throw new Error("Wick authority changed.");
-  };
-  async function ask(operation, project, id) {
-    check();
-    if (!wickProject(project) || (id !== undefined && !issueId(id))) {
-      throw new Error("Invalid Wick target.");
-    }
-    const args = ["service", "wick", operation, "--project", project, "--service-socket", authority.socket];
-    if (id !== undefined) args.push("--id", id);
-    const result = await exec(authority.creationCli, args, { on: null, timeout: 10_000 });
-    check();
-    if (result?.code !== 0 || typeof result.stdout !== "string" || result.stdout.length > 1024 * 1024) {
-      throw new Error("Wick read failed.");
-    }
-    return JSON.parse(result.stdout);
-  }
-
+export function wickClient(service, current) {
+  const ask = serviceRequest(service, current);
   return {
-    projects,
+    // A registered project can have a saved answer without a Creations checkout.
+    projects: () => registeredProjects(service, ask),
     async latest(project) {
-      const result = await ask("latest", project);
+      if (!scopedProject(service, project)) throw new Error("Invalid Wick project.");
+      const result = await ask("wick.latest", { project });
       if (result?.project !== project) throw new Error("Invalid Wick answer scope.");
       if (result.answer === null) return null;
       const { text, issueIds } = result.answer ?? {};
@@ -53,7 +18,8 @@ export function wickCli(authority, current) {
       return { text, issueIds: [...new Set(issueIds)] };
     },
     async issue(project, id) {
-      const issue = await ask("issue", project, id);
+      if (!scopedProject(service, project) || !issueId(id)) throw new Error("Invalid Wick target.");
+      const issue = await ask("wick.issue", { project, id });
       if (issue?.id !== id || typeof issue.name !== "string" || typeof issue.status !== "string" ||
           typeof issue.blocked !== "boolean" || typeof issue.description !== "string" ||
           typeof issue.notes !== "string" || !(issue.priority === null || /^P[1-4]$/.test(issue.priority))) {

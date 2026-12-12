@@ -1,76 +1,26 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:https";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-// Test-only self-signed CA/server certificate for 127.0.0.1, valid through 2036.
-// Its private key is public and must never be used outside this loopback fixture.
-const cert = `-----BEGIN CERTIFICATE-----
-MIIDCTCCAfGgAwIBAgIUX06KVLfaxvPDlinyTTmVQiAfJLgwDQYJKoZIhvcNAQEL
-BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIxMDE1MzYwNFoXDTM2MTIw
-NzE1MzYwNFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG9w0BAQEF
-AAOCAQ8AMIIBCgKCAQEAj9Cunh49cH99vf+CKDeotMxVJU0QQKa5zVCRBgoykbHs
-A2Q0gxaLdcGVsNinMg9eAjTI6v0p+OiRwh4rXzgHV5XBluSugHDs+NgzxamVOylY
-T2HAClIv1bU/cWXheSUdYuGB+eivFcaqspsP2+u8TSSoW6dszMsj+dYnlAEdt2pK
-I85uCrjz+l1qtligYipheXYx9RCyJhjoBXeo0CE1TVu2Kq0z2jX9IqTX0MFZwdVB
-x0DQnJzPiqw1NorGMeV2Dm9keLr2aq35+3Opq6ty+aMJqZmfcKW3aRRKIn+/JEg4
-IPg4Y0SfiqBhl/4Xumuolsmkl9y/rgEBNM0DJrABjwIDAQABo1MwUTAdBgNVHQ4E
-FgQUAEc+MCmKO98JZwkj4W6FVO6AzScwDwYDVR0RBAgwBocEfwAAATAPBgNVHRMB
-Af8EBTADAQH/MA4GA1UdDwEB/wQEAwICpDANBgkqhkiG9w0BAQsFAAOCAQEAcFQN
-VlNuWiiPk/su1V1Z1SC6eIy7C2bElH/xMOrm6zYs0ySpqILhDwkTCGSHXgtLEDk5
-St0W3noGCKVQsT0bHybc9P3mJKdzK9tRODhQ16zbMR2WSfquXpgWBYF/gWuKfXlM
-8DF3XKt7krzCUCiwEHyxIgby3qhX9WQ2mFeEQCX0KMOQwmFdbtQM8wV5n/nvOIib
-UfHTs6ijOZONSU5BX6njrf+kshtPFT2ODHXyWQxSKNqMFlfQyhEJcJEcbcxjpFiU
-KjswG4pgJkyRA0/Kurs/qlLUElh2Cj1Mv9mIJ1QcIwWOiaF6B/hWzTHLRnjd/Pou
-weq0R5/YYlY7BMDKRA==
------END CERTIFICATE-----
-`;
-const key = `-----BEGIN PRIVATE KEY-----
-MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCP0K6eHj1wf329
-/4IoN6i0zFUlTRBAprnNUJEGCjKRsewDZDSDFot1wZWw2KcyD14CNMjq/Sn46JHC
-HitfOAdXlcGW5K6AcOz42DPFqZU7KVhPYcAKUi/VtT9xZeF5JR1i4YH56K8Vxqqy
-mw/b67xNJKhbp2zMyyP51ieUAR23akojzm4KuPP6XWq2WKBiKmF5djH1ELImGOgF
-d6jQITVNW7YqrTPaNf0ipNfQwVnB1UHHQNCcnM+KrDU2isYx5XYOb2R4uvZqrfn7
-c6mrq3L5owmpmZ9wpbdpFEoif78kSDgg+DhjRJ+KoGGX/he6a6iWyaSX3L+uAQE0
-zQMmsAGPAgMBAAECggEAI7JNlWu2HlVW1bE1Elx2YKITRFXzgcigd8jWpmQjlyxN
-g638pskSxqDNUf8EyRUtZWjKsiEyqNi5TTCF3XWfxOqkCZsrgTAGceHgP+DO7Mdf
-ZxzBOQ6bVvVNEQ2TwKkouSF2TJyn0MTmG70HW7QQoilGLLHK/K4zeNDiNAdu49Z7
-3XzFYndY4R3ozQQMBmPasQf5e91UPA4XFLGUjVvpj4EGhq8YtQed89krb3ZxBzZr
-Lk7AMumdGBVCsXu8c5mrdWp1WB/xxIlmuaExJxXeDNGTPV8WEjngAy7jSPLvdgH8
-359Xb4+TlOyY0rbYR05SikXjS8/bbswjKKazw5bRGQKBgQDAxE2PoN+TOLHL9vi+
-EHmb9leosvA2HClcUMRZwjTIBDq3woFdDcGcReLarbrw7pxhXEzb9hS+KxTuL8RP
-zqus04OEsVLEb4+q3+YHqid3E+iOE7Df5LblQETx1PdDwONHZmTSZwPhPMRYn0mr
-9VojMqpnt0Dw2npMxy+FeFGVZQKBgQC+/aNqFDnr3iB8uXm1XcNTGmx5rkr5UWzw
-ZaQiVGdqckXdsYd0uKbhQZ3h/uDSJSTaPL/DNX4rQBxPHphKPSu7TR13ZkFvjcG0
-xUhACU4k7f8YyYHFhZt41UcJPaaQvqn/cwvFz9N5+vPBWITo8Uv43NY1F5Ou/rdh
-lwW+m+ZV4wKBgFAWPpMZp0mnGFdBOH7eoWempSy1iw8wDA8Kj0krYnpnJ24JJW3f
-tTyT3Hg2DaDjwZzBmD0as+t+QqfiuJDfsHuRNOcANP7fyrSXaR5uFw9l+gxtKeMb
-RtFgLkS60jAYB1U2uVSg7/+4G2smYplKyjQtbJbCj/yBCKa1aoztPBfxAoGATKx6
-nC1+i0hjdm7ng34e2g/zmG32P10HBQNo/zcvRTaXAccxgBRZOnkjLwUpsHOk9dAJ
-lA63lhloxAKeVL91/P2aZMKyZlxcdXv1429Y5c596K+M34Uhw0Kr//O2GMnSaXEA
-OuuSFJhAn1AwG2wzebb+b9YFPe2YJR+B+OGReM0CgYB9l2tPi8PP0PkF6Gdt4j8S
-jhDPkKz81myZrer5zZmDX5vDEFLPPHSTrErJOzNeWiaihNowiD5/eJ4OiXlTD+Yp
-BLiI0Vxl8eBYbh0Zyj/JnZzDH4GMy7GqVuegzyiWFZlFrRwBD213rsJoCdCZ0A8h
-LQB/BrwZPRKQ5aCRzOQ1jA==
------END PRIVATE KEY-----
-`;
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = pathToFileURL(join(root, "src", "server.mjs")).href;
 const clientScript = `
   import plugin from ${JSON.stringify(entry)};
   const tools = new Map();
-  let localAccess = false;
+  let sessionLookup = false;
   const ctx = {
-    options: {}, location: { directory: process.env.FIXTURE_DIR },
+    options: JSON.parse(process.env.FIXTURE_OPTIONS ?? "{}"), location: { directory: process.env.FIXTURE_DIR },
     rpc: { async register() {} },
     tool: { async transform(register) { register({ add(tool) { tools.set(tool.name, tool); } }); } },
     session: {
-      async get() { localAccess = true; throw new Error("LOCAL_STORE_FALLBACK"); },
+      async get() { sessionLookup = true; throw new Error("UNEXPECTED_SESSION_LOOKUP"); },
       async hook() {},
     },
   };
@@ -83,7 +33,7 @@ const clientScript = `
   } catch (error) {
     result = { phase: "setup", error: error.message };
   }
-  console.log(JSON.stringify({ ...result, localAccess }));
+  console.log(JSON.stringify({ ...result, sessionLookup }));
 `;
 
 function runClient(env) {
@@ -137,11 +87,10 @@ function runObservationCli(url, env = {}) {
 }
 
 test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 30000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "waystation-https-"));
-  const caFile = join(dir, "ca.pem");
-  writeFileSync(caFile, cert);
+  const dir = mkdtempSync("/tmp/opencode/ws-https-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const requests = [];
-  const server = createServer({ key, cert }, (req, res) => {
+  const { url, caFile } = await startHttpsFixture(t, dir, { handler(req, res) {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -156,28 +105,54 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
         ready: [{ id: "alpha-1", name: "HTTPS authority work", priority: null, blocked: false }],
       }));
     });
-  });
-  t.after(async () => {
-    try {
-      if (server.listening) await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  await new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(0, "127.0.0.1", done);
-  });
-  const url = `https://127.0.0.1:${server.address().port}`;
+  } });
   const base = { WAYSTATION_URL: url, WAYSTATION_PROJECT: "alpha", FIXTURE_DIR: dir, WAYSTATION_STORE: join(dir, "decoy") };
 
   await t.test("URL alone selects service mode and posts the explicit project", async () => {
     const result = await runClient({ ...base, NODE_EXTRA_CA_CERTS: caFile });
     assert.equal(result.phase, "work", JSON.stringify(result));
-    assert.equal(result.localAccess, false);
+    assert.equal(result.sessionLookup, false);
     assert.match(result.content, /Project: alpha/);
     assert.match(result.content, /HTTPS authority work/);
     assert.deepEqual(requests, [{ method: "POST", path: "/v1/work", body: { project: "alpha" } }]);
+    assert.equal(existsSync(base.WAYSTATION_STORE), false);
+  });
+
+  await t.test("missing HTTPS does not use a configured store or connect to a live legacy socket", async () => {
+    const socket = join(dir, "legacy.sock");
+    let socketConnections = 0;
+    const legacy = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ project: "alpha", inProgress: [], ready: [
+        { id: "alpha-2", name: "UNIX SOCKET DECOY", priority: null, blocked: false },
+      ] }));
+    });
+    legacy.on("connection", () => { socketConnections++; });
+    const ready = once(legacy, "listening");
+    legacy.listen(socket);
+    await ready;
+    try {
+      for (const config of [
+        {},
+        { WAYSTATION_MODE: "local" },
+        { WAYSTATION_MODE: "service" },
+        { FIXTURE_OPTIONS: JSON.stringify({ store: base.WAYSTATION_STORE }) },
+        { WAYSTATION_SOCKET: socket },
+        { FIXTURE_OPTIONS: JSON.stringify({ serviceSocket: socket }) },
+        { WAYSTATION_URL: url, FIXTURE_OPTIONS: JSON.stringify({ serviceSocket: socket }) },
+      ]) {
+        const before = requests.length;
+        const result = await runClient({ ...base, WAYSTATION_URL: undefined, ...config, NODE_EXTRA_CA_CERTS: caFile });
+        const message = result.error ?? result.content;
+        assert.match(message, /waystation_url|https|socket|local mode|transport/i, JSON.stringify({ config, result }));
+        assert.equal(result.sessionLookup, false, JSON.stringify({ config, result }));
+        assert.equal(requests.length, before);
+        assert.equal(socketConnections, 0);
+        assert.equal(existsSync(base.WAYSTATION_STORE), false);
+      }
+    } finally {
+      await new Promise((done, fail) => legacy.close((error) => error ? fail(error) : done()));
+    }
   });
 
   for (const [name, config] of [
@@ -192,7 +167,7 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
       const result = await runClient({ ...base, ...config, NODE_EXTRA_CA_CERTS: caFile });
       assert.equal(result.phase, "setup", JSON.stringify(result));
       assert.match(result.error, /url|https|transport|conflict|project|socket/i);
-      assert.equal(result.localAccess, false);
+      assert.equal(result.sessionLookup, false);
       assert.equal(requests.length, before);
     });
   }
@@ -207,7 +182,7 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
         });
         assert.equal(result.phase, "setup", JSON.stringify(result));
         assert.match(result.error, /socket|transport|conflict/i);
-        assert.equal(result.localAccess, false);
+        assert.equal(result.sessionLookup, false);
         assert.equal(requests.length, before);
       });
     }
@@ -225,9 +200,9 @@ test("plugin HTTPS transport uses trusted TLS and fails closed", { timeout: 3000
         assert.equal(result.phase, "work", JSON.stringify(result));
         assert.match(result.content, /cannot read work|failed|error/i);
         assert.match(result.content, /certificate|cert|self.signed|issuer|tls/i);
-        assert.doesNotMatch(result.content, /LOCAL_STORE_FALLBACK|HTTPS authority work/);
+        assert.doesNotMatch(result.content, /UNEXPECTED_SESSION_LOOKUP|HTTPS authority work/);
       }
-      assert.equal(result.localAccess, false);
+      assert.equal(result.sessionLookup, false);
       assert.equal(requests.length, before);
     });
   }

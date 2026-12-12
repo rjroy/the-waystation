@@ -67,9 +67,9 @@ function overlaps(a, b) {
 }
 
 function authorizeTargets(host, transaction, config, receipt) {
-  const { service, appDir, herdrHome } = host;
+  const { service, appDir, herdrHome, openCodeConfig } = host;
   const paths = transaction.changes.map(({ path }) => path);
-  const scope = [config, appDir, herdrHome, service.store, service.socket, service.runtimeDir, service.unit, service.unitSource,
+  const scope = [config, appDir, herdrHome, openCodeConfig, service.store, service.socket, service.runtimeDir, service.unit, service.unitSource,
     transaction.artifact?.directory, ...paths].filter((path) => typeof path === "string");
   if (!cleanAbsolute(transaction.artifact?.directory) || !cleanAbsolute(receipt) ||
       scope.some((path) => overlaps(path, receipt))) {
@@ -116,7 +116,7 @@ async function authorizeFresh(host, transaction, config, receipt) {
 
 async function authorize(transaction, config, receipt) {
   const { host, state } = hostSettings(config);
-  const { service, activation, appDir, openCodeConfig } = host;
+  const { service, activation, appDir, openCodeConfig, waystationService } = host;
   const unitName = basename(service.unit);
   if (!service.unitSource || !activation || !/^[A-Za-z0-9][A-Za-z0-9_.@-]*\.service$/.test(unitName)) {
     fail("activation_unsupported", config, "Upgrade requires an explicitly linked user service and managed CLI.");
@@ -128,7 +128,8 @@ async function authorize(transaction, config, receipt) {
   if (isFresh(transaction)) return authorizeFresh(host, transaction, config, receipt);
 
   const { changes, registration, artifact, previousApp } = transaction;
-  const allowed = [[service.unitSource, "file"], [openCodeConfig, "file"], [activation.cli, "link"]];
+  const allowed = [[service.unitSource, "file"], ...(waystationService ? [[openCodeConfig, "file"]] : []),
+    [activation.cli, "link"]];
   if (registration?.target !== service.unitSource ||
       !Array.isArray(changes) || changes.length !== allowed.length ||
       allowed.some(([path, kind], index) => changes[index]?.path !== path || changes[index].kind !== kind)) {
@@ -140,7 +141,7 @@ async function authorize(transaction, config, receipt) {
   authorizeTargets(host, transaction, config, receipt);
   const oldCli = join(appDir, "bin/waystation.mjs");
   const nextCli = join(artifact.directory, "app/bin/waystation.mjs");
-  const cli = changes[2];
+  const cli = changes.at(-1);
   if (![oldCli, relative(dirname(cli.path), oldCli)].includes(cli.before?.target) ||
       cli.after?.target !== nextCli) {
     fail(invalidReceipt, receipt, "Receipt CLI targets do not match the authorized upgrade.");

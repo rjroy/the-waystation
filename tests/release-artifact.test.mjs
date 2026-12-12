@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const entrypoint = "scripts/waystation-release.mjs";
+const herdrClient = "bin/waystation-herdr.mjs";
 const manifest = {
   name: "the-waystation",
   version: "3.7.4",
@@ -20,10 +21,11 @@ const manifest = {
     "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs",
     "waystation-migrate": "./bin/waystation-migrate.mjs",
+    "waystation-herdr": `./${herdrClient}`,
   },
   exports: { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" },
   files: ["bin/waystation.mjs", "bin/waystation-service.mjs", "bin/waystation-backup.mjs",
-    "bin/waystation-migrate.mjs", "src/server.mjs", "src/tui.tsx"],
+    "bin/waystation-migrate.mjs", herdrClient, "src/server.mjs", "src/tui.tsx"],
   dependencies: { "release-fixture-prod": "^1.0.0" },
   devDependencies: { "release-fixture-dev": "^1.0.0" },
 };
@@ -84,7 +86,7 @@ function run(f, command, args, cwd = f.dir) {
   });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
-  return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+  return { status: result.status, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
 }
 
 function requireSuccess(result) {
@@ -176,10 +178,19 @@ function uploadedPair(f, kind) {
   }
   if (kind === "missing-font") unlinkSync(join(payload, font));
   if (kind === "missing-icon") unlinkSync(join(payload, sectionIcons[0]));
+  if (kind === "missing-herdr-client") unlinkSync(join(app, herdrClient));
   requireSuccess(run(f, "tar", ["--format=ustar", "-czf", archive, "-C", payload, ...roots]));
   write(checksum, `${hash(archive, "sha256", "hex")}  ${basename(archive)}\n`);
   return { archive, checksum };
 }
+
+test("the source package ships the Herdr client at its installed application path", (t) => {
+  const f = fixture(t);
+  const result = run(f, "npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], repo);
+  requireSuccess(result);
+  const [pack] = JSON.parse(result.stdout);
+  assert.ok(pack.files.some(({ path }) => path === herdrClient), `npm pack must include ${herdrClient}`);
+});
 
 test("build packages the versioned npm app with locked production dependencies and the Herdr payload", (t) => {
   const f = fixture(t);
@@ -220,6 +231,14 @@ test("validate accepts an independently assembled, stageable upload", (t) => {
   const f = fixture(t);
   const { archive, checksum } = uploadedPair(f, "complete");
   requireSuccess(validate(f, archive, checksum));
+});
+
+test("validate rejects an otherwise stageable upload without the Herdr client", (t) => {
+  const f = fixture(t);
+  const { archive, checksum } = uploadedPair(f, "missing-herdr-client");
+  const result = validate(f, archive, checksum);
+  assert.notEqual(result.status, 0, result.output);
+  assert.match(result.output, /waystation-herdr\.mjs/);
 });
 
 test("validate rejects a checksum mismatch before treating invalid gzip bytes as an archive", (t) => {

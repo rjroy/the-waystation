@@ -30,6 +30,7 @@ function writePackage(dir, packageVersion) {
     "waystation-service": "./bin/waystation-service.mjs",
     "waystation-backup": "./bin/waystation-backup.mjs",
     "waystation-migrate": "./bin/waystation-migrate.mjs",
+    "waystation-herdr": "./bin/waystation-herdr.mjs",
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   writeJson(join(dir, "package.json"), {

@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Only disposable fixtures: no OpenCode process, real service manager, or external network.
+// Only disposable fixtures: no native OpenCode or Herdr host, real service manager, or external network.
 const tests = [
   "tests/installer.test.mjs",
   "tests/installer-activation.test.mjs",
@@ -15,9 +15,21 @@ const tests = [
   "tests/release-artifact.test.mjs",
   "tests/release-publish.test.mjs",
   "tests/service-client.test.mjs",
+  "tests/service-client-https.test.mjs",
+  "tests/service-inventory.test.mjs",
   "tests/service-issue-operations.test.mjs",
   "tests/service-socket.test.mjs",
+  "tests/service-plugin-issues.test.mjs",
+  "tests/service-plugin-knowledge-dispatch.test.mjs",
+  "tests/service-plugin-knowledge-host.test.mjs",
+  "tests/service-plugin-knowledge-read.test.mjs",
+  "tests/wick-opencode.test.mjs",
   "tests/issue-cli.test.mjs",
+  "tests/observation-cli.test.mjs",
+  "tests/observation-cli-service.test.mjs",
+  "tests/https-application-cli.test.mjs",
+  "tests/creation-service.test.mjs",
+  "tests/herdr-adapter.test.mjs",
   "herdr/tests/waystation-sidebar.test.mjs",
 ];
 

@@ -319,12 +319,87 @@ const nativeSpace = (id, folder, machine = null, fields = {}) => ({
   id, folder, machine, name: id, active: false, tabs: [], ...fields,
 });
 const json = value => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+const serviceResult = result => json({ ok: true, result });
+const serviceError = (code, message) => json({ ok: false, error: { code, message } });
+const linuxService = {
+  command: "/usr/bin/node",
+  args: ["/opt/Waystation Tools/waystation-herdr.mjs"],
+  url: "https://waystation.example.test",
+};
+const windowsService = {
+  command: "C:\\Program Files\\nodejs\\node.exe",
+  args: ["C:\\Waystation Tools\\waystation-herdr.mjs"],
+  url: linuxService.url,
+};
+
+function withService(service) {
+  const configured = structuredClone(layout);
+  const props = find(configured, "spaces").content.props;
+  if (service) props.waystationService = structuredClone(service);
+  return configured;
+}
+
+function serviceExec(service, invocations, handle) {
+  return (file, args, options) => {
+    const call = { file, argv: [...args], on: options?.on ?? null };
+    invocations.push(call);
+    assert.equal(file, service?.command, "only the configured adapter can call Waystation");
+    assert.equal(options?.on, null, "the adapter runs on the local Herdr host");
+    assert.equal(Object.hasOwn(options, "env"), false, "Herdr exec does not support env injection");
+    assert.deepEqual(call.argv.slice(0, -1), service.args, "exactly one JSON argument follows the adapter prefix");
+    const request = JSON.parse(call.argv.at(-1));
+    const { operation, params } = request;
+    assert.equal(typeof operation, "string");
+    assert.ok(params && typeof params === "object" && !Array.isArray(params));
+    const { url, project } = service;
+    assert.deepEqual(request, { url, ...(project === undefined ? {} : { project }), operation, params });
+    Object.assign(call, request);
+    return handle(request, call);
+  };
+}
+
+test("one Windows service powers both Wick and Observations with a shared optional project scope", async () => {
+  const service = { ...windowsService, project: "orchard" };
+  const configured = withService(service);
+  const wick = find(configured, "wick");
+  wick.size.px = wick.min + 100;
+  const observation = { id: "orchard-1", project: "orchard", status: "observation",
+    name: "A Windows observation", revision: "opaque:windows" };
+  const answer = { text: "Inspect the Windows checkout.", issueIds: [] };
+  const invocations = [];
+  const state = {
+    liveCreations: true, layout: configured, window: { platform: "windows", active: true, visible: true },
+    agents: [], terminals: [], spaces: [], machines: [{ name: null, layout: "ready" }],
+    exec: serviceExec(service, invocations, ({ operation, params }) => {
+      if (operation === "projects.list") {
+        assert.deepEqual(params, {});
+        return serviceResult({ projects: ["orchard"] });
+      }
+      if (operation === "observation.overview") {
+        assert.deepEqual(params, {});
+        return serviceResult({ observations: [observation], total: 1 });
+      }
+      if (operation === "wick.latest") {
+        assert.deepEqual(params, { project: "orchard" });
+        return serviceResult({ project: "orchard", answer });
+      }
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
+  };
+  const [observations, recommendations] = await Promise.all(["observations", "wick"].map(id => {
+    const { mod, props } = find(configured, id).content;
+    return host({ ...state, creationProps: props }, mod);
+  }));
+  const [observationTree, wickTree] = await Promise.all([visit(observations), visit(recommendations)]);
+  assert.ok(clickable(observationTree, observation.name), "Windows renders service-backed Observations");
+  assert.ok(actionableRows(wickTree, answer.text).length, "Windows renders service-backed Wick previews");
+  assert.deepEqual([...new Set(invocations.map(call => call.operation))].sort(),
+    ["observation.overview", "projects.list", "wick.latest"]);
+  assert.deepEqual([...observations.calls, ...recommendations.calls], [], "reads do not launch agents or terminals");
+});
 
 // Observation integration uses the same description-level host as Creations.
-// It records argument vectors, so literal input is never interpreted by a shell.
-async function observationHost({ platform = "linux", options = {
-  creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces",
-} } = {}) {
+async function observationHost({ platform = "linux", options = { waystationService: linuxService } } = {}) {
   const invocations = [];
   const issue = { id: "obs-1", project: "orchard", name: "A fallen branch",
     status: "observation", revision: "rev:original" };
@@ -338,19 +413,17 @@ async function observationHost({ platform = "linux", options = {
     agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
     hc: args => [...args].includes("status")
       ? json({ core: { id: "linux-core", name: "workstation" } }) : json({ machines: [] }),
-    exec: (file, args, execOptions) => {
-      const argv = [...args];
-      invocations.push({ file, args: argv, on: execOptions?.on ?? null });
-      if (file === "git") return { code: 128, stdout: "", stderr: "not a repository" };
-      if (argv[0] === "creation") return json({ checkouts: [] });
-      if (argv[0] === "observation") {
-        if (argv.includes("overview")) return json({ observations: [issue, second], total: 2 });
-        if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
-        if (argv.includes("list")) return json({ observations: argv.includes("mill") ? [second] : [issue] });
-        if (argv.includes("get")) return json(argv.includes("obs-2") ? second : issue);
+    exec: serviceExec(options.waystationService, invocations, ({ project, operation, params }) => {
+      if (operation === "creation.list") return serviceResult({ checkouts: [] });
+      if (operation === "observation.overview") {
+        const observations = [issue, second].filter(row => project === undefined || row.project === project);
+        return serviceResult({ observations, total: observations.length });
       }
-      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
-    },
+      if (operation === "projects.list") return serviceResult({ projects: project ? [project] : ["orchard", "mill"] });
+      if (operation === "observation.list") return serviceResult({ observations: params.project === "mill" ? [second] : [issue] });
+      if (operation === "observation.get") return serviceResult(params.id === "obs-2" ? second : issue);
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
   const h = await host(state, "waystation-creations");
   h.view.render();
@@ -405,10 +478,11 @@ test("the visible Observations heading folds its rows without taking over captur
     [["overlay", "dialog", true]], "capture opens only its own dialog");
 });
 
-test("Observation does not grant CLI authority without trusted Linux opt-in", async t => {
+test("Observations require a supported platform and trust only the unified service", async t => {
   for (const [name, platform, options] of [
-    ["Windows", "windows", { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
-    ["unknown platform", null, { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
+    ["obsolete Linux config", "linux", { creationCli: "/opt/waystation", creationStore: "/tmp/store" }],
+    ["obsolete Windows config", "windows", { observationService: { ...windowsService, project: "orchard" } }],
+    ["unknown platform", null, { waystationService: linuxService }],
     ["not configured", "linux", {}],
   ]) {
     await t.test(name, async () => {
@@ -419,38 +493,30 @@ test("Observation does not grant CLI authority without trusted Linux opt-in", as
         await action.click({}, h.cx);
         await h.settle();
       }
-      assert.ok(!h.invocations.some(call => call.args[0] === "observation"));
+      assert.deepEqual(h.invocations, []);
       assert.ok(!h.calls.some(call => call.command !== "overlay"));
     });
   }
 });
 
-const windowsObservationService = {
-  command: "C:\\Program Files\\nodejs\\node.exe",
-  args: ["C:\\Waystation Tools\\waystation.mjs"],
-  url: "https://waystation.example.test",
-  project: "orchard",
-};
+const scopedWindowsService = { ...windowsService, project: "orchard" };
 
 test("Windows observation capture uses the configured local service command and literal argv", async () => {
-  const service = windowsObservationService;
-  const configuredLayout = structuredClone(layout);
-  find(configuredLayout, "spaces").content.props = { part: "spaces", observationService: service };
+  const service = scopedWindowsService;
+  const configuredLayout = withService(service);
   const invocations = [];
   const state = {
     liveCreations: true, creationProps: { part: "observation-sidebar" }, layout: configuredLayout,
     window: { platform: "windows", active: true, visible: true },
     agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
-    exec: (file, args, options) => {
-      const argv = [...args];
-      invocations.push({ file, args: argv, options });
-      if (argv.includes("overview")) return json({ observations: [], total: 0 });
-      if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
-      if (argv.includes("list")) return json({ observations: [] });
-      if (argv.includes("create")) return json({ id: "obs-1", project: "orchard",
-        name: argv[argv.indexOf("--text") + 1], status: "observation", revision: "rev:created" });
-      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
-    },
+    exec: serviceExec(service, invocations, ({ operation, params }) => {
+      if (operation === "observation.overview") return serviceResult({ observations: [], total: 0 });
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") return serviceResult({ observations: [] });
+      if (operation === "observation.create") return serviceResult({ id: "obs-1", project: "orchard",
+        name: params.text, status: "observation", revision: "rev:created" });
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
   const sidebar = await host(state, "waystation-creations");
   await sidebar.settle();
@@ -478,37 +544,28 @@ test("Windows observation capture uses the configured local service command and 
   assert.ok(save);
   await save.click({}, dialog.cx);
   await dialog.settle();
-  const create = invocations.find(call => call.args.includes("create"));
+  const create = invocations.find(call => call.operation === "observation.create");
   assert.ok(create, "capture invokes observation create");
-  assertFlag(create.args, "--project", "orchard");
-  assertFlag(create.args, "--text", draft);
-  for (const call of invocations) {
-    assert.equal(call.file, service.command);
-    assert.equal(call.options?.on, null, "service runs on the local Windows host");
-    assert.equal(Object.hasOwn(call.options, "env"), false, "Herdr exec does not support env injection");
-    assert.deepEqual(call.args.slice(0, 2), [...service.args, "observation"]);
-    assertFlag(call.args, "--service-url", service.url);
-    assertFlag(call.args, "--service-project", service.project);
-    assert.ok(!call.args.includes("--store"));
-  }
+  assert.deepEqual(create.params, { project: "orchard", text: draft });
+  assert.ok(invocations.every(call => call.operation && call.project === "orchard"));
   assert.deepEqual([...sidebar.calls, ...dialog.calls].filter(call => call.command !== "overlay"), [],
     "capture does not use a terminal or launch an agent");
 });
 
-test("Invalid configured observation service never falls back to local authority", async t => {
+test("Invalid unified service never falls back to local authority", async t => {
   for (const [name, service] of [
-    ["insecure URL", { ...windowsObservationService, url: "http://waystation.example.test" }],
-    ["URL path", { ...windowsObservationService, url: "https://waystation.example.test/base" }],
-    ["URL query", { ...windowsObservationService, url: "https://waystation.example.test?tenant=orchard" }],
-    ["numeric final hostname label", { ...windowsObservationService, url: "https://waystation.123" }],
-    ["missing project", { ...windowsObservationService, project: "" }],
-    ["invalid project", { ...windowsObservationService, project: "global" }],
-    ["invalid args", { ...windowsObservationService, args: "waystation.mjs" }],
+    ["insecure URL", { ...windowsService, url: "http://waystation.example.test" }],
+    ["URL path", { ...windowsService, url: "https://waystation.example.test/base" }],
+    ["URL query", { ...windowsService, url: "https://waystation.example.test?tenant=orchard" }],
+    ["numeric final hostname label", { ...windowsService, url: "https://waystation.123" }],
+    ["empty project", { ...windowsService, project: "" }],
+    ["invalid project", { ...windowsService, project: "global" }],
+    ["invalid args", { ...windowsService, args: "waystation-herdr.mjs" }],
   ]) {
     for (const platform of ["windows", "linux"]) {
       await t.test(`${name} on ${platform}`, async () => {
         const h = await observationHost({ platform, options: {
-          creationCli: "/opt/waystation", creationStore: "/tmp/store", observationService: service,
+          creationCli: "/opt/waystation", creationStore: "/tmp/store", waystationService: service,
         } });
         await h.tick(1_000);
         const add = clickable(h.view.render(), "+ Observation");
@@ -521,22 +578,21 @@ test("Invalid configured observation service never falls back to local authority
 });
 
 test("Windows accepts a bracketed IPv6 HTTPS origin with a port", async () => {
-  const service = { ...windowsObservationService, url: "https://[2001:db8::1]:8443" };
-  const h = await observationHost({ platform: "windows", options: { observationService: service } });
+  const service = { ...windowsService, url: "https://[2001:db8::1]:8443" };
+  const h = await observationHost({ platform: "windows", options: { waystationService: service } });
   assert.ok(clickable(h.view.render(), "+ Observation"), "valid IPv6 origin enables capture");
-  const read = h.invocations.find(call => call.args.includes("observation"));
+  const read = h.invocations.find(call => call.operation === "observation.overview");
   assert.ok(read, "valid IPv6 origin reaches the configured service adapter");
   assert.equal(read.file, service.command);
-  assertFlag(read.args, "--service-url", service.url);
+  assert.equal(read.url, service.url);
   assert.equal(read.on, null);
 });
 
 test("A confirmed create is not retried after observation authority changes and returns", async () => {
-  const serviceA = windowsObservationService;
+  const serviceA = scopedWindowsService;
   const serviceB = { ...serviceA, url: "https://other.example.test" };
-  const configuredLayout = structuredClone(layout);
+  const configuredLayout = withService(serviceA);
   const spacesProps = find(configuredLayout, "spaces").content.props;
-  spacesProps.observationService = serviceA;
   const draft = "A note saved while changing authority";
   const previous = { id: "obs-1", project: "orchard", name: "Only in authority A",
     status: "observation", revision: "rev:previous" };
@@ -544,22 +600,21 @@ test("A confirmed create is not retried after observation authority changes and 
   let resolveCreate;
   const pendingCreate = new Promise(resolve => { resolveCreate = resolve; });
   const state = {
-    liveCreations: true, creationProps: { observationDialog: true, observationBound: true,
-      observationService: serviceA }, layout: configuredLayout,
+    liveCreations: true, layout: configuredLayout,
     window: { platform: "windows", active: true, visible: true },
     agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
-    exec: (_file, args) => {
-      const argv = [...args];
-      if (argv.includes("projects")) return json({ projects: ["orchard"] });
-      if (argv.includes("list")) return json({ observations: [previous] });
-      if (argv.includes("create")) {
-        writes.push(argv);
-        return writes.length === 1 ? pendingCreate : json({ ...previous, id: "obs-2", name: draft });
+    exec: serviceExec(serviceA, [], ({ operation, params }) => {
+      if (operation === "observation.overview") return serviceResult({ observations: [previous], total: 1 });
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard"] });
+      if (operation === "observation.list") return serviceResult({ observations: [previous] });
+      if (operation === "observation.create") {
+        writes.push(params);
+        return writes.length === 1 ? pendingCreate : serviceResult({ ...previous, id: "obs-2", name: draft });
       }
-      throw new Error(`Unexpected exec: ${argv.join(" ")}`);
-    },
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
-  const dialog = await host(state, "waystation-creations");
+  const dialog = await openObservationCapture(state);
   await dialog.settle();
   const choice = clickable(dialog.view.render(), "orchard");
   if (choice && !findInput(dialog.view.render(), "Observation text")) {
@@ -574,12 +629,12 @@ test("A confirmed create is not retried after observation authority changes and 
   assert.ok(save);
   await save.click({}, dialog.cx);
   assert.equal(writes.length, 1, "first create was dispatched before the authority change");
-  spacesProps.observationService = serviceB;
-  resolveCreate(json({ ...previous, id: "obs-2", name: draft, revision: "rev:created" }));
+  spacesProps.waystationService = serviceB;
+  resolveCreate(serviceResult({ ...previous, id: "obs-2", name: draft, revision: "rev:created" }));
   await dialog.settle();
   const changedTree = dialog.view.render();
   const staleRowVisible = text(changedTree).includes("Only in authority A");
-  spacesProps.observationService = serviceA;
+  spacesProps.waystationService = serviceA;
   const restoredTree = dialog.view.render();
   const confirmedShownAsFailure = /can.t save|failed|retry/i.test(`${text(changedTree)} ${text(restoredTree)}`);
   const retry = clickable(restoredTree, "Save observation");
@@ -593,11 +648,10 @@ test("A confirmed create is not retried after observation authority changes and 
 });
 
 test("Unknown create outcome remains visible after the observation authority changes", async () => {
-  const serviceA = windowsObservationService;
+  const serviceA = scopedWindowsService;
   const serviceB = { ...serviceA, url: "https://other.example.test" };
-  const configuredLayout = structuredClone(layout);
+  const configuredLayout = withService(serviceA);
   const spacesProps = find(configuredLayout, "spaces").content.props;
-  spacesProps.observationService = serviceA;
   const draft = "Private pending observation";
   const previous = { id: "obs-1", project: "orchard", name: "Only in authority A",
     status: "observation", revision: "rev:previous" };
@@ -605,22 +659,21 @@ test("Unknown create outcome remains visible after the observation authority cha
   const pendingCreate = new Promise(resolve => { resolveCreate = resolve; });
   const writes = [];
   const state = {
-    liveCreations: true, creationProps: { observationDialog: true, observationBound: true,
-      observationService: serviceA }, layout: configuredLayout,
+    liveCreations: true, layout: configuredLayout,
     window: { platform: "windows", active: true, visible: true },
     agents: [], terminals: [], panes: [], spaces: [], machines: [{ name: null, layout: "ready" }],
-    exec: (_file, args) => {
-      const argv = [...args];
-      if (argv.includes("projects")) return json({ projects: ["orchard"] });
-      if (argv.includes("list")) return json({ observations: [previous] });
-      if (argv.includes("create")) {
-        writes.push(argv);
+    exec: serviceExec(serviceA, [], ({ operation, params }) => {
+      if (operation === "observation.overview") return serviceResult({ observations: [previous], total: 1 });
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard"] });
+      if (operation === "observation.list") return serviceResult({ observations: [previous] });
+      if (operation === "observation.create") {
+        writes.push(params);
         return pendingCreate;
       }
-      throw new Error(`Unexpected exec: ${argv.join(" ")}`);
-    },
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
-  const dialog = await host(state, "waystation-creations");
+  const dialog = await openObservationCapture(state);
   await dialog.settle();
   const choice = clickable(dialog.view.render(), "orchard");
   if (choice && !findInput(dialog.view.render(), "Observation text")) {
@@ -635,8 +688,8 @@ test("Unknown create outcome remains visible after the observation authority cha
   assert.ok(save);
   await save.click({}, dialog.cx);
   assert.equal(writes.length, 1, "A create was dispatched before the configuration changed");
-  spacesProps.observationService = serviceB;
-  resolveCreate({ code: 1, stdout: "", stderr: "observation write outcome unknown" });
+  spacesProps.waystationService = serviceB;
+  resolveCreate(serviceError("write_outcome_unknown", "The connection ended before confirmation."));
   await dialog.settle();
   await dialog.tick(1_000);
   const changedTree = dialog.view.render();
@@ -651,7 +704,7 @@ test("Unknown create outcome remains visible after the observation authority cha
   assert.ok(clickable(changedTree, "Done"), "the warning is visible before the user closes the dialog");
 });
 
-test("Observation dialog obtains registered projects and loads selected observation details through CLI", async () => {
+test("Observation dialog obtains registered projects and loads selected details through the adapter", async () => {
   const h = await observationHost();
   const action = clickable(h.view.render(), "+ Observation");
   assert.ok(action, "expected Observation action");
@@ -665,37 +718,26 @@ test("Observation dialog obtains registered projects and loads selected observat
   const dialog = await host(dialogState, overlay.args.mod);
   dialog.view.render();
   await dialog.tick();
-  const projects = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("projects"));
-  assert.ok(projects, "project choices come from the registered-project CLI");
-  assert.equal(projects.file, "/opt/Waystation Tools/waystation");
-  assert.equal(projects.on, null);
-  assert.ok(projects.args.includes("/tmp/store with spaces"));
+  assert.deepEqual(operationCalls(h, "projects.list")[0]?.params, {}, "project choices come from the adapter");
   const project = clickable(dialog.view.render(), "orchard");
   assert.ok(project, "a registered project must be selectable");
   await project.click({}, dialog.cx);
   await dialog.settle();
-  const list = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("list"));
-  assert.ok(list?.args.includes("orchard"), "listing is scoped to the selected project");
-  assertSummary(list.args, "list");
+  assert.deepEqual(operationCalls(h, "observation.list")[0]?.params, { project: "orchard" });
   const row = clickable(dialog.view.render(), "A fallen branch");
   assert.ok(row, "the selected Creation's observation is actionable");
   await row.click({}, dialog.cx);
   await dialog.settle();
-  const get = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("get"));
-  assert.ok(get?.args.includes("orchard") && get.args.includes("obs-1"),
+  assert.deepEqual(operationCalls(h, "observation.get")[0]?.params, { project: "orchard", id: "obs-1" },
     "opening a row fetches that observation in its project");
-  assertSummary(get.args, "get");
   assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), []);
 });
 
 test("Observation sidebar shows overview rows with Creation and opens a row directly without terminal effects", async () => {
   const h = await observationHost();
   await h.tick(1_000);
-  const overview = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("overview"));
-  assert.ok(overview, "sidebar reads one cross-project overview snapshot");
-  assert.equal(overview.file, "/opt/Waystation Tools/waystation");
-  assert.equal(overview.on, null);
-  assert.ok(overview.args.includes("/tmp/store with spaces"));
+  assert.deepEqual(operationCalls(h, "observation.overview")[0]?.params, {},
+    "sidebar reads a cross-project overview snapshot");
   const tree = h.view.render();
   assert.match(text(tree), /Observations/);
   const row = clickable(tree, "A loose hinge");
@@ -708,16 +750,11 @@ test("Observation sidebar shows overview rows with Creation and opens a row dire
   assert.equal(overlay.args.props?.observationDialog, true);
   assert.equal(overlay.args.props?.project, "mill");
   assert.equal(overlay.args.props?.id, "obs-2");
-  assert.equal(overlay.args.props?.creationCli, "/opt/Waystation Tools/waystation");
-  assert.equal(overlay.args.props?.creationStore, "/tmp/store with spaces");
   const dialog = await host({ ...h.state, creationProps: overlay.args.props }, overlay.args.mod);
   dialog.view.render();
   await dialog.tick();
-  const get = h.invocations.find(call => call.args[0] === "observation" && call.args.includes("get"));
-  assert.ok(get, "opening a sidebar row fetches its current detail");
-  assertFlag(get.args, "--project", "mill");
-  assertFlag(get.args, "--id", "obs-2");
-  assertSummary(get.args, "get");
+  assert.deepEqual(operationCalls(h, "observation.get")[0]?.params, { project: "mill", id: "obs-2" },
+    "opening a sidebar row fetches its current detail");
   assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), [],
     "row selection must not change focus, write a terminal, or launch an agent");
 });
@@ -750,8 +787,8 @@ test("Observation row menu copies its reference without opening detail", async (
 
 test("The Creations section no longer contains an Observation action", async () => {
   const h = await observationHost();
-  const spaces = await host({ ...h.state, creationProps: { part: "spaces",
-    creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces" } }, "waystation-creations");
+  const spaces = await host({ ...h.state, creationProps: find(h.state.layout, "spaces").content.props },
+    "waystation-creations");
   spaces.view.render();
   await spaces.tick();
   assert.equal(clickable(spaces.view.render(), "+ Observation"), null);
@@ -763,60 +800,93 @@ function findInput(node, label) {
   return node.items.map(child => findInput(child, label)).find(Boolean) ?? null;
 }
 
+async function openObservationCapture(state, sidebar) {
+  const section = find(state.layout, "observations").content;
+  if (!sidebar) {
+    sidebar = await host({ ...state, creationProps: section.props }, section.mod);
+    sidebar.view.render();
+    await sidebar.tick();
+  }
+  const add = clickable(sidebar.view.render(), "+ Observation");
+  assert.ok(add, "the configured service enables capture");
+  await add.click({}, sidebar.cx);
+  const overlay = sidebar.calls.find(call => call.command === "overlay");
+  assert.equal(overlay?.args?.kind, "dialog");
+  // Herdr supplies the opened overlay ID to the dialog's props.
+  return host({ ...state, creationProps: { ...overlay.args.props, overlay: "observation-dialog" } }, overlay.args.mod);
+}
+
+function operationCalls(h, operation) {
+  return h.invocations.filter(call => call.operation === operation);
+}
+
+function remembers(h, folder) {
+  return operationCalls(h, "creation.remember").map(call => call.params).filter(params => params.folder === folder);
+}
+
+// Model current Git identity explicitly; history alone does not prove it.
+function identifyLocalOrchard(openFolder = repo.folder) {
+  return ({ folder, machine, systemId }) =>
+    folder === openFolder && machine === null && systemId === repo.systemId
+      ? serviceResult({ project: repo.project })
+      : serviceError("unregistered", "The live directory is not this registered repository.");
+}
+
 async function observationDialog({ conflict = false, listFailsOnce = false, title = "A fallen branch",
-  failedDetail = false, onCloseOverlay, beforeCreate } = {}) {
+   failedDetail = false, onCloseOverlay, beforeCreate, firstWriteRefusal } = {}) {
   const invocations = [];
   let row = { id: "obs-1", project: "orchard", name: title,
     status: "observation", revision: "opaque:before" };
   let created = null;
   let failList = listFailsOnce;
   let rejectPatch = conflict;
+  let refusal = firstWriteRefusal;
   const state = {
-    liveCreations: true, agents: [], terminals: [], panes: [], spaces: [],
+    liveCreations: true, agents: [], terminals: [], panes: [], spaces: [], layout: withService(linuxService),
     machines: [{ name: null, layout: "ready" }],
     onCloseOverlay,
-    creationProps: { observationDialog: true, creationCli: "/opt/Waystation Tools/waystation",
-      creationStore: "/tmp/store with spaces", overlay: "observation-dialog" },
-    exec: async (file, args, options) => {
-      const argv = [...args];
-      invocations.push({ file, args: argv, on: options?.on ?? null });
-      const flag = name => argv[argv.indexOf(name) + 1];
-      if (argv.includes("projects")) return json({ projects: ["orchard", "mill"] });
-      if (argv.includes("list")) {
+    exec: serviceExec(linuxService, invocations, async ({ operation, params }) => {
+      if (operation === "observation.overview") return serviceResult({ observations: [], total: 0 });
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") {
         if (failList) {
           failList = false;
-          return { code: 1, stdout: "", stderr: "Temporary list failure" };
+          return serviceError("unavailable", "Temporary list failure");
         }
         const unavailable = failedDetail ? { ...row, id: "obs-unavailable", name: "A missing note",
           revision: "opaque:missing" } : null;
-        return json({ observations: [row, unavailable, created].filter(item => item?.status === "observation") });
+        return serviceResult({ observations: [row, unavailable, created].filter(item => item?.status === "observation") });
       }
-      if (argv.includes("get")) {
-        if (failedDetail && flag("--id") === "obs-unavailable") {
-          return { code: 1, stdout: "", stderr: "Observation temporarily unavailable" };
+      if (operation === "observation.get") {
+        if (failedDetail && params.id === "obs-unavailable") {
+          return serviceError("unavailable", "Observation temporarily unavailable");
         }
-        return json(row);
+        return serviceResult(row);
       }
-      if (argv.includes("create")) {
+      if (refusal && ["observation.create", "observation.patch"].includes(operation)) {
+        const { code, message } = refusal;
+        refusal = null;
+        return serviceError(code, message);
+      }
+      if (operation === "observation.create") {
         if (beforeCreate) await beforeCreate;
-        created = { ...row, id: "obs-2", name: flag("--text"), revision: "opaque:created" };
-        return json(created);
+        created = { ...row, id: "obs-2", name: params.text, revision: "opaque:created" };
+        return serviceResult(created);
       }
-      if (argv.includes("patch")) {
+      if (operation === "observation.patch") {
         if (rejectPatch) {
           rejectPatch = false;
           row = { ...row, name: "Changed elsewhere", revision: "opaque:remote" };
-          return { code: 1, stdout: "", stderr: "Revision conflict: current revision opaque:remote" };
+          return serviceError("revision_conflict", "Changed elsewhere");
         }
-        if (flag("--revision") !== row.revision) return { code: 1, stdout: "", stderr: "Revision conflict" };
-        row = { ...row, name: argv.includes("--text") ? flag("--text") : row.name,
-          status: argv.includes("--status") ? flag("--status") : row.status, revision: "opaque:after" };
-        return json(row);
+        if (params.revision !== row.revision) return serviceError("revision_conflict", "Changed elsewhere");
+        row = { ...row, name: params.text ?? row.name, status: params.status ?? row.status, revision: "opaque:after" };
+        return serviceResult(row);
       }
-      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
-    },
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
-  const h = await host(state, "waystation-creations");
+  const h = await openObservationCapture(state);
   async function click(label) {
     const control = clickable(h.view.render(), label);
     assert.ok(control, `Expected ${label}: ${text(h.view.render())}`);
@@ -834,26 +904,10 @@ async function observationDialog({ conflict = false, listFailsOnce = false, titl
   return { ...h, invocations, click, input };
 }
 
-function observationCommand(h, command) {
-  const call = h.invocations.filter(entry => entry.args[0] === "observation" && entry.args.includes(command)).at(-1);
+function observationParams(h, command) {
+  const call = operationCalls(h, `observation.${command}`).at(-1);
   assert.ok(call, `Expected observation ${command}`);
-  assert.equal(call.file, "/opt/Waystation Tools/waystation");
-  assert.equal(call.on, null);
-  assert.ok(call.args.includes("/tmp/store with spaces"));
-  assertSummary(call.args, command);
-  return call.args;
-}
-
-function assertSummary(args, command) {
-  const format = args.indexOf("--format");
-  assert.ok(format > 0 && format < args.indexOf(command), `Expected summary prefix before ${command}`);
-  assert.equal(args[format + 1], "summary");
-}
-
-function assertFlag(args, name, value) {
-  const index = args.indexOf(name);
-  assert.ok(index >= 0, `Expected ${name} in ${args.join(" ")}`);
-  assert.equal(args[index + 1], value);
+  return call.params;
 }
 
 test("Observation capture sends literal text to the selected project without terminal effects", async () => {
@@ -861,12 +915,36 @@ test("Observation capture sends literal text to the selected project without ter
   const draft = `  Maybe "retry" hides $error; $(literal) & [details]?  `;
   h.input().type(draft);
   await h.click("Save observation");
-  const args = observationCommand(h, "create");
-  assertFlag(args, "--project", "orchard");
-  assertFlag(args, "--text", draft);
-  assert.deepEqual(h.invocations.filter(call => call.file !== "/opt/Waystation Tools/waystation"), []);
-  assert.deepEqual(h.invocations.filter(call => call.on !== null), []);
+  assert.deepEqual(observationParams(h, "create"), { project: "orchard", text: draft });
   assert.deepEqual(h.calls, [], "capture must not invoke terminal or agent commands");
+});
+
+test("Definite Observation refusals preserve an editable draft without locking saves", async t => {
+  for (const [command, code, message] of [
+    ["create", "unregistered", "This Creation is no longer registered."],
+    ["patch", "request_too_large", "The request exceeds the service limit."],
+  ]) {
+    await t.test(code, async () => {
+      const h = await observationDialog({ firstWriteRefusal: { code, message } });
+      if (command === "patch") await h.click("A fallen branch");
+      const draft = "Draft that was refused";
+      h.input().type(draft);
+      await h.click("Save observation");
+      const writes = () => operationCalls(h, `observation.${command}`).map(call => call.params.text);
+      assert.deepEqual(writes(), [draft], "the refused write is not replayed automatically");
+      assert.equal(h.input().value(), draft);
+      assert.doesNotMatch(text(h.view.render()), /outcome is unknown/i);
+
+      const edited = "Revised draft";
+      h.input().type(edited);
+      assert.equal(h.input().value(), edited, "the refused draft remains editable");
+      const save = clickable(h.view.render(), "Save observation");
+      assert.ok(save && !save.isDisabled, "a definite refusal must not lock the save control");
+      await h.click("Save observation");
+      assert.deepEqual(writes(), [draft, edited], "only the explicit retry sends the new text");
+      assert.match(text(h.view.render()), /Observation saved/);
+    });
+  }
 });
 
 test("Observation backdrop closes a clean dialog but preserves a draft and waits for an active save", async () => {
@@ -885,10 +963,10 @@ test("Observation backdrop closes a clean dialog but preserves a draft and waits
   assert.deepEqual(closed, []);
   assert.equal(h.input().value(), draft);
   assert.match(text(h.view.render()), /Save or discard your changes before leaving/);
-  assert.ok(h.invocations.every(call => !call.args.includes("create")), "dismissal must not save");
+  assert.deepEqual(operationCalls(h, "observation.create"), [], "dismissal must not save");
 
   clickable(h.view.render(), "Save observation").click({}, h.cx);
-  observationCommand(h, "create");
+  observationParams(h, "create");
   pressOutside();
   assert.deepEqual(closed, [], "stay open until the write outcome is known");
   finishCreate();
@@ -916,9 +994,7 @@ test("Observation sidebar rejects an in-flight overview invalidated by a modal s
   const delayedOverview = new Promise(resolve => { resolveOverview = resolve; });
   const sharedState = {};
   const win = { platform: "linux", active: true, visible: true };
-  const configuredLayout = structuredClone(layout);
-  const authority = { creationCli: "/opt/Waystation Tools/waystation", creationStore: "/tmp/store with spaces" };
-  find(configuredLayout, "spaces").content.props = { part: "spaces", ...authority };
+  const configuredLayout = withService(linuxService);
   const stale = { id: "obs-1", project: "orchard", name: "Stale snapshot",
     status: "observation", revision: "opaque:old" };
   let saved;
@@ -929,28 +1005,26 @@ test("Observation sidebar rejects an in-flight overview invalidated by a modal s
     machines: [{ name: null, layout: "ready" }], layout: configuredLayout,
     window: win, shared: sharedState,
     onSharedWrite: (key, value) => { sharedState[key] = value; },
-    exec: (file, args, options) => {
-      const argv = [...args];
-      invocations.push({ file, args: argv, on: options?.on ?? null });
-      if (argv.includes("overview")) {
+    exec: serviceExec(linuxService, invocations, ({ operation, params }) => {
+      if (operation === "observation.overview") {
         overviewReads++;
-        return overviewReads === 1 ? delayedOverview : json({ observations: [saved], total: 1 });
+        return overviewReads === 1 ? delayedOverview : serviceResult({ observations: [saved], total: 1 });
       }
-      if (argv.includes("projects")) return json({ projects: ["orchard"] });
-      if (argv.includes("list")) return json({ observations: saved ? [saved] : [] });
-      if (argv.includes("create")) {
-        saved = { id: "obs-2", project: "orchard", name: argv[argv.indexOf("--text") + 1],
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") return serviceResult({ observations: saved ? [saved] : [] });
+      if (operation === "observation.create") {
+        saved = { id: "obs-2", project: "orchard", name: params.text,
           status: "observation", revision: "opaque:new" };
-        return json(saved);
+        return serviceResult(saved);
       }
-      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
-    },
+      assert.fail(`Unexpected operation: ${operation}`);
+    }),
   };
   const sidebar = await host({ ...state, creationProps: { part: "observation-sidebar" } }, "waystation-creations");
   sidebar.view.render();
   assert.equal(overviewReads, 1, "the initial snapshot is in flight");
 
-  const dialog = await host({ ...state, creationProps: { observationDialog: true, ...authority } }, "waystation-creations");
+  const dialog = await openObservationCapture(state, sidebar);
   dialog.view.render();
   await dialog.tick();
   const project = clickable(dialog.view.render(), "orchard");
@@ -967,34 +1041,31 @@ test("Observation sidebar rejects an in-flight overview invalidated by a modal s
   assert.ok(saved, "the other view saved before the older snapshot completed");
   assert.ok(Object.keys(sharedState).length, "the successful save publishes an invalidation marker");
 
-  resolveOverview(json({ observations: [stale], total: 1 }));
+  resolveOverview(serviceResult({ observations: [stale], total: 1 }));
   await sidebar.settle();
   assert.ok(overviewReads >= 2, "the sidebar rereads after the in-flight snapshot becomes stale");
   const output = text(sidebar.view.render());
   assert.match(output, /Freshly saved note/);
   assert.doesNotMatch(output, /Stale snapshot/);
-  assert.deepEqual(sidebar.calls, []);
+  assert.deepEqual(sidebar.calls.map(call => call.command), ["overlay"]);
   assert.deepEqual(dialog.calls, []);
   assert.ok(invocations.every(call => call.on === null));
 });
 
 test("Observation edit, promotion and closure use the loaded opaque revision", async t => {
-  for (const [action, flag, value] of [
-    ["Save observation", "--text", "Edited $literally"],
-    ["Promote to issue", "--status", "open"],
-    ["Close observation", "--status", "closed"],
+  for (const [action, field, value] of [
+    ["Save observation", "text", "Edited $literally"],
+    ["Promote to issue", "status", "open"],
+    ["Close observation", "status", "closed"],
   ]) {
     await t.test(action, async () => {
       const h = await observationDialog();
       await h.click("A fallen branch");
-      if (flag === "--text") h.input().type(value);
+      if (field === "text") h.input().type(value);
       await h.click(action);
-      const args = observationCommand(h, "patch");
-      assertFlag(args, "--project", "orchard");
-      assertFlag(args, "--id", "obs-1");
-      assertFlag(args, "--revision", "opaque:before");
-      assertFlag(args, flag, value);
-      assert.ok(h.invocations.every(call => call.on === null));
+      assert.deepEqual(observationParams(h, "patch"), {
+        project: "orchard", id: "obs-1", revision: "opaque:before", [field]: value,
+      });
       assert.deepEqual(h.calls, [], "editing and transitions must not invoke terminal or agent commands");
     });
   }
@@ -1006,14 +1077,13 @@ test("Observation revision conflict preserves the unsaved draft until the user r
   const draft = "My unsaved draft $without overwrite";
   h.input().type(draft);
   await h.click("Save observation");
-  const args = observationCommand(h, "patch");
-  assertFlag(args, "--revision", "opaque:before");
+  assert.equal(observationParams(h, "patch").revision, "opaque:before");
   assert.equal(h.input().value(), draft);
-  const patches = h.invocations.filter(call => call.args.includes("patch")).length;
+  const patches = operationCalls(h, "observation.patch").length;
   await h.click("Review latest");
-  assert.ok(h.invocations.filter(call => call.args.includes("get")).length >= 2,
+  assert.ok(operationCalls(h, "observation.get").length >= 2,
     "review must reread the current observation");
-  assert.equal(h.invocations.filter(call => call.args.includes("patch")).length, patches,
+  assert.equal(operationCalls(h, "observation.patch").length, patches,
     "review does not silently overwrite the latest observation");
 });
 
@@ -1022,19 +1092,19 @@ test("A failed target detail load does not trap a clean observation draft", asyn
   await h.click("A fallen branch");
   assert.equal(h.input().value(), "A fallen branch", "the original detail begins clean");
   await h.click("A missing note");
-  const reads = () => h.invocations.filter(call => call.args.includes("get"));
-  assertFlag(reads().at(-1).args, "--id", "obs-unavailable");
+  const reads = () => operationCalls(h, "observation.get");
+  assert.equal(reads().at(-1).params.id, "obs-unavailable");
 
   const original = clickable(h.view.render(), "A fallen branch");
   assert.ok(original && !original.isDisabled,
     "a failed load from a clean detail must leave the original row available without retry or discard");
   await original.click({}, h.cx);
   await h.settle();
-  assertFlag(reads().at(-1).args, "--id", "obs-1");
-  assert.equal(reads().filter(call => call.args.includes("obs-unavailable")).length, 1,
+  assert.equal(reads().at(-1).params.id, "obs-1");
+  assert.equal(reads().filter(call => call.params.id === "obs-unavailable").length, 1,
     "returning to the original row must not require a successful retry of the failed target");
   assert.equal(h.input().value(), "A fallen branch");
-  assert.ok(!h.invocations.some(call => call.args.includes("create") || call.args.includes("patch")),
+  assert.ok(!h.invocations.some(call => ["observation.create", "observation.patch"].includes(call.operation)),
     "navigation after a failed read must not write an observation");
   assert.deepEqual(h.calls, [], "navigation must not invoke terminal or agent actions");
 });
@@ -1044,13 +1114,11 @@ test("Observation capture remains available when the selected project's list fai
   const initial = text(h.view.render());
   assert.doesNotMatch(initial, /\bno observations\b|\bno notes\b/i,
     "a failed read must not claim that existing observations are absent");
-  assert.equal(h.invocations.filter(call => call.args.includes("list")).length, 1);
+  assert.equal(operationCalls(h, "observation.list").length, 1);
   const draft = `Literal "$value" and $(not a shell)`;
   h.input().type(draft);
   await h.click("Save observation");
-  const args = observationCommand(h, "create");
-  assertFlag(args, "--project", "orchard");
-  assertFlag(args, "--text", draft);
+  assert.deepEqual(observationParams(h, "create"), { project: "orchard", text: draft });
   let output = text(h.view.render());
   const retry = clickable(h.view.render(), "Retry");
   if (retry) {
@@ -1058,8 +1126,8 @@ test("Observation capture remains available when the selected project's list fai
     await h.settle();
     output = text(h.view.render());
   }
-  const lists = h.invocations.filter(call => call.args.includes("list"));
-  for (const call of lists) assertSummary(call.args, "list");
+  const lists = operationCalls(h, "observation.list");
+  for (const call of lists) assert.deepEqual(call.params, { project: "orchard" });
   assert.ok(lists.length >= 2 || /\b(saved|created|captured)\b/i.test(output),
     "after a successful capture, retry the list or confirm the save");
   assert.doesNotMatch(output, /\bno observations\b|\bno notes\b/i,
@@ -1071,36 +1139,52 @@ test("Multiline core observation opens read-only and can be closed without rewri
   const title = "First line\nSecond line";
   const h = await observationDialog({ title });
   await h.click("First line");
-  const get = observationCommand(h, "get");
-  assertFlag(get, "--id", "obs-1");
+  assert.equal(observationParams(h, "get").id, "obs-1");
   assert.match(text(h.view.render()), /First line\s+Second line/,
     "detail must show the whole existing title");
   const save = clickable(h.view.render(), "Save observation");
   assert.ok(!save || save.isDisabled, "unsupported multiline text must not be offered as an editable save");
   await h.click("Close observation");
-  const args = observationCommand(h, "patch");
-  assertFlag(args, "--project", "orchard");
-  assertFlag(args, "--id", "obs-1");
-  assertFlag(args, "--revision", "opaque:before");
-  assertFlag(args, "--status", "closed");
-  assert.ok(!args.includes("--text"), "a status-only transition must preserve the original title");
+  assert.deepEqual(observationParams(h, "patch"), {
+    project: "orchard", id: "obs-1", revision: "opaque:before", status: "closed",
+  }, "a status-only transition must preserve the original title");
   assert.deepEqual(h.calls, []);
 });
 
 async function creationsHost({
-  cli = "waystation", checkouts = [], remote = [], known, resolveCheckout, linkCheckout, window, now, onMachineList, storage,
+  service = linuxService, checkouts = [], remote = [], known, resolveCheckout, rememberCheckout, identifyCheckout,
+  window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [],
 } = {}) {
   const invocations = [];
+  const configured = withService(service);
+  const creationProps = find(configured, "spaces").content.props;
+  if (legacy) Object.assign(creationProps, { creationCli: "waystation", creationStore: "/tmp/store" });
+  const adapter = serviceExec(service, invocations, ({ operation, params }) => {
+    if (operation === "observation.overview") return serviceResult({ observations: [], total: 0 });
+    if (operation === "projects.list") return serviceResult({ projects: service.project ? [service.project] : ["orchard", "mill"] });
+    if (operation === "observation.list") return serviceResult({ observations: [] });
+    if (operation === "creation.list") {
+      assert.deepEqual(params, {});
+      return serviceResult({ checkouts: known?.() ?? checkouts });
+    }
+    if (operation === "creation.resolve" && resolveCheckout) return resolveCheckout(params);
+    if (operation === "creation.remember") {
+      return (params.folder !== "/scratch" ? rememberCheckout?.(params) : undefined) ??
+        serviceError("unregistered", "This directory is not a Waystation repository.");
+    }
+    if (operation === "creation.identify" && identifyCheckout) return identifyCheckout(params);
+    assert.fail(`Unexpected operation: ${operation}`);
+  });
   const state = {
     liveCreations: true,
-    creationProps: cli ? { creationCli: cli } : {},
+    layout: configured, creationProps,
     agents: [], terminals: [], panes: [],
-    spaces: [nativeSpace("Ordinary shell", "/scratch")],
+    spaces: [nativeSpace("Ordinary shell", "/scratch"), ...initialSpaces],
     machines: [{ name: null, layout: "ready" }, ...remote.map(({ name }) => ({ name, layout: "ready" }))],
     remote, window, now, storage,
     hc: args => {
       switch ([...args].filter(arg => arg !== "--json").join(" ")) {
-        case "server status": return json({ core: { id: "linux-core", name: "workstation" } });
+        case "server status": return json({ core: { id: localId, name: "workstation" } });
         case "machine ls": {
           onMachineList?.();
           return json({ machines: state.remote });
@@ -1110,15 +1194,7 @@ async function creationsHost({
     },
     exec: (file, args, options) => {
       if (file === "git") return { code: 128, stdout: "", stderr: "fatal: not a git repository" };
-      invocations.push({ file, args: [...args], on: options?.on ?? null });
-      if (file === cli && args[0] === "observation" && args.includes("overview")) {
-        return json({ observations: [], total: 0 });
-      }
-      if (file !== cli || args[0] !== "creation") throw new Error(`Unexpected exec: ${file} ${args.join(" ")}`);
-      if (args[1] === "list") return json({ checkouts: known?.() ?? checkouts });
-      if (args[1] === "resolve" && resolveCheckout) return resolveCheckout(args[2], args[3]);
-      if (args[1] === "link" && linkCheckout) return linkCheckout([...args]);
-      throw new Error(`Unexpected creation command: ${args.join(" ")}`);
+      return adapter(file, args, options);
     },
   };
   const hostResult = await host(state, "waystation-creations");
@@ -1142,8 +1218,8 @@ async function creationsHost({
   };
 }
 
-test("Creations without creationCli still shows native Spaces and does not call the CLI", async () => {
-  const { view, invocations } = await creationsHost({ cli: null });
+test("Creations with only obsolete local configuration still shows native Spaces without invoking Waystation", async () => {
+  const { view, invocations } = await creationsHost({ service: null, legacy: true });
   const tree = view.render();
   assert.match(text(tree), /Ordinary shell/);
   assert.ok(clickable(tree, "New creation"));
@@ -1178,14 +1254,12 @@ const unmappedWick = {
   },
 };
 
-async function wickHost({ configured = true, includeUnmappedProject = false } = {}) {
-  const configuredLayout = structuredClone(layout);
+async function wickHost({ configured = true, includeUnmappedProject = false, legacy = false } = {}) {
+  const configuredLayout = withService(configured ? linuxService : null);
   const spaces = find(configuredLayout, "spaces");
-  const cli = "/opt/Waystation Tools/waystation";
-  const store = "/tmp/store with spaces";
-  const socket = "/tmp/waystation fixture.sock";
-  spaces.content.props = { ...spaces.content.props, creationCli: cli, creationStore: store };
-  if (configured) spaces.content.props.wickSocket = socket;
+  if (legacy) Object.assign(spaces.content.props, {
+    creationCli: "/opt/waystation", creationStore: "/tmp/store", wickSocket: "/tmp/waystation.sock",
+  });
   const observations = find(configuredLayout, "observations");
   assert.ok(observations, "the sidebar includes Observations");
   const section = find(configuredLayout, "wick");
@@ -1230,42 +1304,27 @@ async function wickHost({ configured = true, includeUnmappedProject = false } = 
       throw new Error(`Unexpected hc command: ${command}`);
     },
     exec(file, args, options) {
-      const argv = [...args];
-      const call = { file, argv, on: options?.on ?? null };
-      invocations.push(call);
-      if (file === cli && call.on === null) {
-        if (argv[0] === "creation") {
-          assert.deepEqual(argv, ["creation", "--store", store, "list"]);
-          call.read = "inventory";
-          return json({ checkouts });
+      const service = spaces.content.props.waystationService;
+      return serviceExec(service, invocations, ({ url, operation, params }) => {
+        const isOriginal = url === linuxService.url;
+        if (operation === "projects.list") {
+          assert.deepEqual(params, {});
+          return serviceResult({ projects: isOriginal ? [...registered].sort() : [repo.project] });
         }
-        if (argv[0] === "observation") {
-          assert.deepEqual(argv, ["observation", "--store", store, "--format", "summary", "projects"]);
-          call.read = "inventory";
-          return json({ projects: [...registered].sort() });
+        const { project } = params;
+        assert.ok(registered.includes(project), "Wick reads use registered project scope");
+        if (operation === "wick.latest") {
+          assert.deepEqual(params, { project });
+          return serviceResult({ project, answer: isOriginal ? answers.get(project) ?? null : null });
         }
-        if (argv[0] === "service" && argv[1] === "wick") {
-          const operation = argv[2];
-          const project = argv[argv.indexOf("--project") + 1];
-          assert.ok(registered.includes(project), "Wick reads use registered project scope");
-          assertFlag(argv, "--service-socket", socket);
-          if (operation === "latest") {
-            assert.equal(argv.length, 7, "latest takes only project and socket options");
-            call.read = "latest";
-            const answer = answers.get(project) ?? null;
-            return json({ project, answer, status: answer ? "ready" : "pending" });
-          }
-          if (operation === "issue") {
-            assert.equal(argv.length, 9, "issue takes only project, socket and ID options");
-            const issue = issueDetails.get(project);
-            assert.ok(issue, "details are only available for approved issues in scope");
-            assertFlag(argv, "--id", issue.id);
-            call.read = "issue";
-            return json(issue);
-          }
+        if (operation === "wick.issue") {
+          const issue = issueDetails.get(project);
+          assert.ok(issue, "details are only available for approved issues in scope");
+          assert.deepEqual(params, { project, id: issue.id });
+          return serviceResult(issue);
         }
-      }
-      throw new Error(`Unexpected exec: ${file} ${argv.join(" ")}`);
+        assert.fail(`Unexpected operation: ${operation}`);
+      })(file, args, options);
     },
   };
   const sidebar = await host(state, section.content.mod);
@@ -1300,7 +1359,7 @@ async function openWickAnswer({ sidebar, state }, preview) {
 }
 
 function assertWickReadsOnly(h, { resizes = [], details = [] } = {}) {
-  assert.deepEqual(h.invocations.filter(call => !call.read), [],
+  assert.deepEqual(h.invocations.filter(call => !["projects.list", "wick.latest", "wick.issue"].includes(call.operation)), [],
     "viewing recommendations may only read inventory, persisted answers and approved issue details");
   const resizeCalls = h.sidebar.calls.filter(call => call.command === "layout.resize");
   assert.deepEqual(resizeCalls.map(({ args }) => ({ ...args })),
@@ -1344,7 +1403,7 @@ test("What's next? below Observations collapses and restores its project preview
   assert.ok(text(reopened).includes(fresh), "reopening reads the newly saved answer before the next poll");
   assert.ok(!text(reopened).includes(wickOpening), "the old cached preview does not survive reopening");
   assertPreviews(reopened, fresh);
-  assert.ok(invocations.some(call => call.read === "inventory"), "previews use the local project inventory");
+  assert.ok(invocations.some(call => call.operation === "projects.list"), "previews use the registered project inventory");
   assertWickReadsOnly(h, { resizes: [section.min, expandedHeight] });
 });
 
@@ -1552,8 +1611,8 @@ test("What's next? opens and folds inside a tight custom height range when a pre
   assert.equal(clickable(h.view.render(), wickOpening), null, "folding hides the preview again");
 });
 
-test("What's next? uses only the header footprint by default without a configured socket", async () => {
-  const h = await wickHost({ configured: false });
+test("What's next? stays at header height when only obsolete local configuration is present", async () => {
+  const h = await wickHost({ configured: false, legacy: true });
   assert.ok(h.heading(h.sidebar.view.render()), "the unconfigured layout retains the section heading");
   assert.equal(h.section.size.px, h.section.min, "the unconfigured layout reserves only the collapsed header height");
   assert.deepEqual(h.invocations, [], "an unconfigured section does not read local authority");
@@ -1570,12 +1629,12 @@ test("What's next? opens a scrollable full answer, including plain prose without
   assert.ok(link, "the resolved issue reference is actionable");
   assert.ok(text(answer).includes(wickUnresolved), "unresolved issue references remain visible");
   assert.equal(actionableRows(answer, wickUnresolved).length, 0, "unresolved references are not links");
-  assert.ok(!h.invocations.some(call => call.read === "issue"), "showing the answer does not fetch issue detail");
+  assert.deepEqual(operationCalls(h, "wick.issue"), [], "showing the answer does not fetch issue detail");
   await clickRow(linked.detail, link);
   const issueTree = linked.detail.view.render();
   assert.ok(text(issueTree).includes(wickIssueDetail.description), "the link opens real scoped issue details");
   assert.match(text(issueTree), /\bclosed\b/i, "a closed issue stays closed in detail");
-  assert.equal(h.invocations.filter(call => call.read === "issue").length, 1);
+  assert.equal(operationCalls(h, "wick.issue").length, 1);
   const back = actionableRows(issueTree, "Back to recommendation")[0];
   assert.ok(back, "issue detail can return to the recommendation");
   await clickRow(linked.detail, back);
@@ -1648,32 +1707,33 @@ test("What's next? presents a registered project without a Creations checkout ma
   const h = await wickHost({ includeUnmappedProject: true });
   assert.ok(actionableRows(h.sidebar.view.render(), unmappedWick.opening).length,
     "registered projects with saved answers have a preview even without a Creations checkout mapping");
-  assert.ok(h.invocations.some(call => call.read === "inventory" && call.argv[0] === "observation"),
+  assert.ok(operationCalls(h, "projects.list").length,
     "the unmapped project comes from the registered-project list");
-  assert.ok(h.invocations.some(({ read, argv }) => read === "latest" &&
-    argv[argv.indexOf("--project") + 1] === unmappedWick.project),
+  assert.ok(operationCalls(h, "wick.latest").some(({ params }) => params.project === unmappedWick.project),
     "the unmapped project uses the same scoped latest read");
   const { detail, tree } = await openWickAnswer(h, unmappedWick.opening);
   const link = actionableRows(tree, unmappedWick.issue.id)[0];
   assert.ok(link, "the unmapped project's approved issue is actionable in the full answer");
-  assert.ok(!h.invocations.some(call => call.read === "issue"), "issue detail is not fetched before opening the link");
+  assert.deepEqual(operationCalls(h, "wick.issue"), [], "issue detail is not fetched before opening the link");
   await clickRow(detail, link);
   assert.ok(text(detail.view.render()).includes(unmappedWick.issue.description),
     "the link reads detail in the unmapped project's own scope");
-  const issueReads = h.invocations.filter(call => call.read === "issue");
+  const issueReads = operationCalls(h, "wick.issue");
   assert.equal(issueReads.length, 1);
-  assertFlag(issueReads[0].argv, "--project", unmappedWick.project);
+  assert.equal(issueReads[0].params.project, unmappedWick.project);
   assertWickReadsOnly(h, { details: [detail] });
 });
 
-test("What's next? drops cached local previews when a distinct remote authority is configured", async () => {
+test("What's next? drops cached previews when the service authority changes", async () => {
   const h = await wickHost();
-  assert.ok(text(h.sidebar.view.render()).includes(wickOpening), "the local authority supplies the opening preview");
+  assert.ok(text(h.sidebar.view.render()).includes(wickOpening), "the initial authority supplies the opening preview");
   const before = h.invocations.length;
-  find(h.state.layout, "spaces").content.props.observationService = windowsObservationService;
+  const url = "https://other.example.test";
+  find(h.state.layout, "spaces").content.props.waystationService = { ...linuxService, url };
   assert.ok(!text(h.sidebar.view.render()).includes(wickOpening), "old authority data is hidden immediately");
-  assert.ok(!text(await visit(h.sidebar)).includes(wickProse), "no local previews return after polling");
-  assert.equal(h.invocations.length, before, "an explicit remote authority does not fall back to local Wick reads");
+  assert.ok(!text(await visit(h.sidebar)).includes(wickProse), "old previews do not return after polling");
+  assert.ok(h.invocations.length > before, "the sidebar attempts to read from the new authority");
+  assert.ok(h.invocations.slice(before).every(call => call.url === url), "the sidebar never falls back to the old authority");
   assertWickReadsOnly(h);
 });
 
@@ -1716,7 +1776,7 @@ test("Creations section headings independently collapse and restore rows in one 
   await open.click({}, h.cx);
   [, closed] = assertSections(false, true);
   await closed.click({}, h.cx);
-  const rail = structuredClone(layout);
+  const rail = structuredClone(h.state.layout);
   find(rail, "sidebar").size.px = 44;
   h.state.layout = rail;
   const list = sharedList();
@@ -1726,20 +1786,13 @@ test("Creations section headings independently collapse and restore rows in one 
   assert.ok(clickable(list, repo.project), "the rail keeps the closed creation clickable");
 });
 
-async function observationWithFocusedCheckout({ checkouts, inspection }) {
-  const unavailable = { code: 1, stdout: "", stderr: "Checkout inspection failed" };
-  const replacement = { ...repo, project: "mill" };
+async function observationWithFocusedCheckout({ checkouts, inspection, service = linuxService }) {
   const h = await creationsHost({
-    checkouts,
-    // Creation CLI link inspects root and origin against the registry; resolve
-    // additionally checks that they still agree with the saved mapping.
-    linkCheckout: () => inspection === "unavailable" ? unavailable
-      : json(inspection === "replacement" ? replacement : repo),
-    resolveCheckout: () => inspection === "verified" ? json({ ...repo, machine: null })
-      : { code: 1, stdout: "", stderr: "Checkout root or origin changed; relink the checkout" },
-    // Native Space git decoration is independent of the authority-local CLI's
-    // inspection. Keep it unavailable here: the description host has no
-    // filesystem watcher, and a successful decoration probe would start one.
+    checkouts, service,
+    identifyCheckout: () => {
+      if (inspection === "unavailable") return serviceError("unavailable", "Checkout inspection failed");
+      return serviceResult({ project: inspection === "replacement" ? "mill" : repo.project });
+    },
   });
   const pane = { tab: "tab-focus", pane: "pane-focus", terminal: "t1", cwd: repo.folder, focused: true };
   h.state.spaces.push(nativeSpace("focused-shell", repo.folder, null, {
@@ -1747,18 +1800,25 @@ async function observationWithFocusedCheckout({ checkouts, inspection }) {
   }));
   h.state.panes = [pane];
   h.state.focused = { ...pane, space: "focused-shell" };
-  const configuredLayout = structuredClone(layout);
-  find(configuredLayout, "spaces").content.props = { ...h.state.creationProps, part: "spaces" };
-  const sidebar = await host({ ...h.state, layout: configuredLayout,
+  const sidebar = await host({ ...h.state,
     creationProps: { part: "observation-sidebar" } }, "waystation-creations");
   await visit(sidebar, 6);
+  const rememberCount = operationCalls(h, "creation.remember").length;
   const add = clickable(sidebar.view.render(), "+ Observation");
   assert.ok(add, "the Observation sidebar offers capture");
   await add.click({}, sidebar.cx);
   await sidebar.settle();
   const overlay = sidebar.calls.find(call => call.command === "overlay");
   assert.equal(overlay?.args?.kind, "dialog");
-  return { h: sidebar, defaultProject: overlay.args.props?.defaultProject };
+  if (service.project) {
+    assert.deepEqual(operationCalls(h, "creation.identify"), [], "pinned capture does not inspect the focused checkout");
+  } else {
+    assert.deepEqual(operationCalls(h, "creation.identify").at(-1)?.params,
+      { folder: repo.folder, machine: null, systemId: repo.systemId },
+      "defaulting must check current checkout identity on the focused machine");
+  }
+  assert.equal(operationCalls(h, "creation.remember").length, rememberCount, "opening capture must not persist a checkout");
+  return { h: sidebar, state: h.state, overlay, defaultProject: overlay.args.props?.defaultProject };
 }
 
 test("Observation never defaults a saved root without current checkout identity proof", async t => {
@@ -1784,50 +1844,91 @@ test("Observation does not default a stale project after the checkout origin cha
   assert.ok(!h.calls.some(call => call.command !== "overlay"));
 });
 
-test("Creations remembers a stable focused checkout automatically via the authority-local CLI", async () => {
-  const cli = "/opt/Waystation Tools/waystation";
+test("Observation uses the pinned project instead of discovering the focused checkout", async () => {
+  const service = { ...linuxService, project: "orchard" };
+  const { state, overlay } = await observationWithFocusedCheckout({ checkouts: [repo], inspection: "replacement", service });
+  const dialog = await host({ ...state, creationProps: overlay.args.props }, overlay.args.mod);
+  await dialog.settle();
+  const tree = dialog.view.render();
+  assert.ok(findInput(tree, "Observation text"), "the pinned project is selected for capture");
+  assert.equal(clickable(tree, "mill"), null, "the focused checkout's project cannot replace the pin");
+});
+
+test("Creations automatically remembers preexisting unfocused Spaces on all machines", async () => {
   const alias = "windows-renamed";
-  let checkouts = [];
-  let callsAtResolve;
+  const nested = { ...windowsRepo, folder: `${windowsRepo.folder}\\docs` };
+  const saved = new Map();
   const h = await creationsHost({
-    cli, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
-    known: () => checkouts,
-    linkCheckout: () => { checkouts = [windowsRepo]; return json(windowsRepo); },
-    resolveCheckout: async () => {
-      await Promise.resolve();
-      callsAtResolve = h.calls.length;
-      return json({ ...windowsRepo, machine: alias });
+    remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
+    initialSpaces: [nativeSpace("Local orchard", repo.folder), nativeSpace("Windows docs", nested.folder, alias)],
+    known: () => [...saved.values()],
+    rememberCheckout: ({ folder, systemId }) => {
+      const row = [repo, nested].find(row => row.folder === folder && row.systemId === systemId);
+      if (!row) return undefined;
+      saved.set(folder, row);
+      return serviceResult(row);
     },
   });
-  const cwd = `${windowsRepo.folder}\\docs`;
-  h.state.spaces.push(nativeSpace("Windows Shell", "C:\\Unrelated", alias, {
-    name: windowsRepo.project, active: true, tabs: [{ id: "tab-remote" }],
-  }));
-  h.state.panes = [
-    { tab: "tab-remote", pane: "first", terminal: `${alias}/t1`, cwd: "C:\\Wrong", focused: false },
-    { tab: "tab-remote", pane: "focused", terminal: `${alias}/t2`, cwd, focused: true },
-  ];
-  assert.match(text(await visit(h)), /Ordinary shell/);
-  assert.ok(!h.invocations.some(call => call.args[1] === "link"), "do not infer a cwd from the Space or another pane");
-
-  h.state.focused = { space: "Windows Shell", tab: "tab-remote", pane: "focused", terminal: `${alias}/t2`, cwd };
   const tree = await visit(h);
-  assert.deepEqual(h.invocations.filter(call => call.args[1] === "link"), [{
-    file: cli,
-    args: ["creation", "link", "--folder", cwd, "--machine", alias, "--system-id", windowsRepo.systemId],
-    on: null,
-  }]);
+  assert.deepEqual([...remembers(h, repo.folder), ...remembers(h, nested.folder)], [
+    { folder: repo.folder, machine: null, systemId: repo.systemId },
+    { folder: nested.folder, machine: alias, systemId: nested.systemId },
+  ], "existing inactive Spaces are discovered once without a focused pane or manual action");
   assert.doesNotMatch(text(tree), /Link current Space|Linked projects/);
-  assert.equal(actionableRows(tree, repo.project).length, 1, "the visited Space must not be duplicated");
-  assert.deepEqual(h.calls, [], "remembering a checkout should not open or select any Space");
-  await h.click(repo.project);
-  assert.deepEqual(h.invocations.at(-1), {
-    file: cli,
-    args: ["creation", "resolve", windowsRepo.project, windowsRepo.systemId],
-    on: null,
+  assert.deepEqual(h.calls, [], "discovery does not open or select Spaces");
+  h.state.spaces = [];
+  const closed = await visit(h);
+  assert.equal(actionableRows(closed, repo.project).length, 2, "closing the Spaces exposes both remembered entries");
+});
+
+test("Creations shares exact directory history across clients and hides only the exact open entry", async () => {
+  const alias = "lab";
+  const secondary = { ...repo, folder: `${repo.folder}/experiments` };
+  const remoteCheckout = { ...repo, systemId: "lab-core" };
+  const remote = [{ id: remoteCheckout.systemId, name: alias, state: "connected", temporary: false }];
+  const targets = [repo, secondary, remoteCheckout];
+  const saved = new Map();
+  const key = ({ project, systemId, folder }) => JSON.stringify([project, systemId, folder]);
+  const known = () => [...saved.values()];
+  const resolveCheckout = record => {
+    const savedRow = saved.get(key(record));
+    assert.ok(savedRow, "the request resolves a specific persisted history entry");
+    return serviceResult({ ...savedRow, machine: savedRow.systemId === repo.systemId ? null : alias });
+  };
+  const writer = await creationsHost({
+    known, remote,
+    initialSpaces: targets.map(({ folder, systemId }, index) =>
+      nativeSpace(`Writer space ${index}`, folder, systemId === repo.systemId ? null : alias)),
+    rememberCheckout: ({ folder, systemId }) => {
+      const row = targets.find(target => target.folder === folder && target.systemId === systemId);
+      if (!row) return undefined;
+      saved.set(key(row), row);
+      return serviceResult(row);
+    },
   });
-  assert.equal(callsAtResolve, 0, "selection must wait for the verified remote checkout");
-  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "Windows Shell"]]);
+  await visit(writer);
+  assert.equal(saved.size, 3, "two directories on one machine and the same path on a different machine remain distinct");
+  writer.state.spaces = [];
+  assert.equal(actionableRows(await visit(writer), repo.project).length, 3);
+  assert.deepEqual(writer.calls, [], "recording and closing Spaces require no manual navigation");
+
+  const reader = await creationsHost({
+    known, remote, resolveCheckout, storage: new Map(),
+    identifyCheckout: identifyLocalOrchard(),
+    initialSpaces: [nativeSpace("Reader open space", repo.folder)],
+  });
+  const tree = await visit(reader);
+  const dormant = actionableRows(tree, repo.project).filter(row => row.click && !row.down.right);
+  assert.equal(dormant.length, 2, "the exact live entry is hidden; its sibling directory and remote counterpart are not");
+  for (const row of dormant) await clickRow(reader, row);
+  const bySystem = (a, b) => a.systemId.localeCompare(b.systemId);
+  assert.deepEqual(operationCalls(reader, "creation.resolve").map(call => call.params).sort(bySystem),
+    [secondary, remoteCheckout].sort(bySystem));
+  const launches = reader.calls.map(({ command, args }) => [command, args?.machine, args?.folder]);
+  assert.deepEqual(launches.sort((a, b) => a[1].localeCompare(b[1])), [
+    ["space.new", "", secondary.folder],
+    ["space.new", alias, remoteCheckout.folder],
+  ], "a fresh client can reopen each exact directory on its saved machine without local history");
 });
 
 test("Creations opens a dormant target by permanent ID on its verified machine and exact root", async () => {
@@ -1835,40 +1936,224 @@ test("Creations opens a dormant target by permanent ID on its verified machine a
   const h = await creationsHost({
     checkouts: [windowsRepo],
     remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
-    resolveCheckout: (project, systemId) => json({ ...windowsRepo, project, systemId, machine: alias }),
+    resolveCheckout: ({ project, systemId, folder }) => serviceResult({ project, systemId, folder, machine: alias }),
   });
   h.state.spaces.push(
     nativeSpace("Same folder on wrong machine", windowsRepo.folder),
     nativeSpace("Nested Space", `${windowsRepo.folder}\\docs`, alias),
   );
   await h.click(repo.project);
-  assert.deepEqual(h.invocations.at(-1), {
-    file: "waystation", args: ["creation", "resolve", repo.project, windowsRepo.systemId], on: null,
-  });
+  assert.equal(h.invocations.at(-1)?.operation, "creation.resolve");
+  assert.deepEqual(h.invocations.at(-1)?.params, windowsRepo);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
     [["space.new", alias, windowsRepo.folder]]);
 });
 
+test("Creations on Windows reopens a verified local drive path using the unified adapter", async () => {
+  const service = { ...windowsService, project: windowsRepo.project };
+  const h = await creationsHost({
+    service, window: { platform: "windows", active: true, visible: true }, localId: windowsRepo.systemId,
+    checkouts: [windowsRepo], resolveCheckout: () => serviceResult({ ...windowsRepo, machine: null }),
+  });
+  await h.click(windowsRepo.project);
+  assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params),
+    [windowsRepo]);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
+    [["space.new", "", windowsRepo.folder]]);
+});
+
+test("Creations reopens a verified local checkout despite an unrelated unavailable remote", async t => {
+  const remote = [{ id: windowsRepo.systemId, name: "windows-remote", state: "connected", temporary: false }];
+  for (const remoteLayout of ["loading", "missing"]) {
+    await t.test(remoteLayout, async () => {
+      const h = await creationsHost({
+        checkouts: [repo], remote, resolveCheckout: () => serviceResult({ ...repo, machine: null }),
+      });
+      h.state.machines = [{ name: null, layout: "ready" }];
+      if (remoteLayout === "loading") h.state.machines.push({ name: remote[0].name, layout: remoteLayout });
+      await h.click(repo.project);
+      assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [repo]);
+      assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
+        [["space.new", "", repo.folder]], "an unavailable route is relevant only to its own machine");
+    });
+  }
+});
+
+test("Creations re-identifies a live Windows directory before using its saved project label", async () => {
+  const alias = "windows-remote";
+  const current = { ...windowsRepo, project: "mill" };
+  // History can contain both project identities for this directory. The current
+  // repository, not whichever saved row was returned first, owns the live Space.
+  const checkouts = [windowsRepo];
+  const target = { folder: windowsRepo.folder, machine: alias, systemId: windowsRepo.systemId };
+  const h = await creationsHost({
+    checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
+    initialSpaces: [nativeSpace("windows-current", windowsRepo.folder, alias, { name: "Windows shell" })],
+    identifyCheckout: () => serviceResult({ project: current.project }),
+    rememberCheckout: params => {
+      assert.deepEqual(params, target);
+      if (!checkouts.some(row => row.project === current.project)) checkouts.push(current);
+      return serviceResult(current);
+    },
+  });
+  const tree = await visit(h, 15);
+  assert.deepEqual(operationCalls(h, "creation.identify").find(call => call.params.folder === target.folder)?.params, target);
+  assert.ok(remembers(h, target.folder).some(params => params.systemId === windowsRepo.systemId),
+    "a newly identified project is recorded even at a previously saved directory");
+  assert.equal(actionableRows(tree, current.project).filter(row => row.down.right).length, 1,
+    "the live Space carries the current repository label");
+  assert.equal(actionableRows(tree, windowsRepo.project).filter(row => row.down.right).length, 0,
+    "the previous project cannot label the live Space even if it remains in service history");
+  await h.click(current.project, "right");
+  assert.equal(h.calls.at(-1)?.args?.props?.space, "windows-current");
+});
+
+test("Creations re-identifies an open Space when an authority refresh removes its remembered row", async () => {
+  const checkouts = [];
+  const writes = [];
+  let project = repo.project;
+  const target = { folder: repo.folder, machine: null, systemId: repo.systemId };
+  const h = await creationsHost({
+    checkouts,
+    initialSpaces: [nativeSpace("refreshing-checkout", repo.folder, null, { name: "Continuously open checkout" })],
+    identifyCheckout: params => {
+      assert.deepEqual(params, target);
+      return serviceResult({ project });
+    },
+    rememberCheckout: params => {
+      assert.deepEqual(params, target);
+      writes.push(project);
+      const row = { ...repo, project };
+      if (!checkouts.some(previous => previous.project === project)) checkouts.push(row);
+      return serviceResult(row);
+    },
+  });
+  assert.equal(actionableRows(await visit(h), repo.project).filter(row => row.down.right).length, 1);
+  assert.deepEqual(writes, [repo.project], "the original identity was remembered, not preseeded");
+
+  // A repository refresh on the authority removes the obsolete history row.
+  // The same local Space remains open, but its current Git identity is now mill.
+  const beforeRefresh = h.invocations.length;
+  checkouts.splice(0);
+  project = "mill";
+  const tree = await visit(h, 100);
+  const refresh = h.invocations.slice(beforeRefresh);
+  assert.ok(refresh.some(call => call.operation === "creation.list"), "the mounted sidebar reloads authority history");
+  const firstIdentify = refresh.findIndex(call => call.operation === "creation.identify" && call.params.folder === repo.folder);
+  const nextRemember = refresh.findIndex(call => call.operation === "creation.remember" && call.params.folder === repo.folder);
+  assert.ok(firstIdentify >= 0 && nextRemember > firstIdentify,
+    "the continuously open directory is re-identified before recording its new project");
+  assert.deepEqual(writes, [repo.project, "mill"], "refresh and discovery do not loop on successful writes");
+  assert.deepEqual(checkouts, [{ ...repo, project: "mill" }]);
+  assert.equal(actionableRows(tree, "mill").filter(row => row.down.right).length, 1);
+  assert.deepEqual(actionableRows(tree, repo.project), [], "invalidated history must not reappear as a Closed row");
+  assert.deepEqual(h.calls, [], "refresh does not restart, open, or select a Space");
+});
+
+test("Creations deduplicates Windows drive-letter and separator spellings without folding directory case", async () => {
+  const alias = "windows-remote";
+  const equivalent = "c:/Work Area/orchard";
+  const different = "C:\\Work Area\\Orchard";
+  const checkouts = [];
+  const h = await creationsHost({
+    checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
+    initialSpaces: [
+      nativeSpace("windows-first", windowsRepo.folder, alias),
+      nativeSpace("windows-equivalent", equivalent, alias),
+      nativeSpace("windows-different", different, alias),
+    ],
+    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    rememberCheckout: ({ folder, systemId }) => {
+      // The service persists exact spellings; deduplication belongs to discovery.
+      const row = { project: windowsRepo.project, folder, systemId };
+      if (!checkouts.some(previous => previous.folder === folder && previous.systemId === systemId)) checkouts.push(row);
+      return serviceResult(row);
+    },
+  });
+  const closed = tree => actionableRows(tree, windowsRepo.project).filter(row => row.click && !row.down.right);
+  const tree = await visit(h, 35);
+  const equivalentWrites = [...remembers(h, windowsRepo.folder), ...remembers(h, equivalent)];
+  assert.equal(equivalentWrites.length, 1, "spellings of the same directory produce one remember");
+  assert.equal(equivalentWrites[0].systemId, windowsRepo.systemId);
+  assert.deepEqual(remembers(h, different), [{ folder: different, machine: alias, systemId: windowsRepo.systemId }],
+    "a case-only change in a directory component can identify another directory");
+  assert.equal(closed(tree).length, 0, "every saved directory has an exact active match");
+
+  const saved = equivalentWrites[0].folder;
+  const otherSpellingId = saved === windowsRepo.folder ? "windows-equivalent" : "windows-first";
+  h.state.spaces = h.state.spaces.filter(space => space.id === otherSpellingId);
+  assert.equal(closed(await visit(h)).length, 1,
+    "the remaining alternate spelling hides its saved entry but not the closed case-distinct directory");
+  assert.equal(remembers(h, windowsRepo.folder).length + remembers(h, equivalent).length, 1,
+    "changing which spelling remains open does not create another entry");
+});
+
+test("Creations accepts the authority's first Windows spelling for a live directory with repeated separators", async () => {
+  const alias = "windows-remote";
+  const folder = "c://Work Area///orchard//";
+  const variant = "C:\\Work Area\\\\orchard\\";
+  const checkouts = [];
+  const h = await creationsHost({
+    checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
+    initialSpaces: [nativeSpace("windows-primary", folder, alias, { name: "Windows checkout" })],
+    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    rememberCheckout: params => {
+      assert.ok([folder, variant].includes(params.folder));
+      assert.equal(params.machine, alias);
+      assert.equal(params.systemId, windowsRepo.systemId);
+      // Another client recorded the equivalent directory after our initial list.
+      // Remember returns that first stored spelling instead of echoing our path.
+      if (!checkouts.length) checkouts.push(windowsRepo);
+      return serviceResult(checkouts[0]);
+    },
+    resolveCheckout: params => {
+      assert.deepEqual(params, windowsRepo);
+      return serviceResult({ ...windowsRepo, machine: alias });
+    },
+  });
+  const closed = tree => actionableRows(tree, windowsRepo.project).filter(row => row.click && !row.down.right);
+  const first = await visit(h);
+  assert.equal(actionableRows(first, windowsRepo.project).filter(row => row.down.right).length, 1,
+    "the remember response labels the live Space before the next inventory refresh");
+  assert.equal(closed(first).length, 0);
+
+  h.state.spaces.push(nativeSpace("windows-variant", variant, alias));
+  assert.equal(closed(await visit(h, 35)).length, 0, "the first authority spelling stays hidden while either variant is open");
+  h.state.spaces = h.state.spaces.filter(space => space.id === "windows-variant");
+  assert.equal(closed(await visit(h)).length, 0, "the remaining variant alone matches the saved path");
+  assert.deepEqual(operationCalls(h, "creation.remember").map(call => call.params).filter(params => params.machine === alias),
+    [{ folder, machine: alias, systemId: windowsRepo.systemId }], "equivalent live spellings do not cause a second remember");
+
+  h.state.spaces = [];
+  assert.equal(closed(await visit(h)).length, 1, "one history entry becomes visible only after both variants close");
+  await h.click(windowsRepo.project);
+  assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [windowsRepo]);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
+    [["space.new", alias, windowsRepo.folder]], "reopen uses the authority's first stored spelling");
+});
+
 test("Creations does not open a dormant checkout if verification fails or the core changed", async () => {
-  let resolution = json({ ...repo, machine: null });
+  let resolution = serviceError("unavailable", "Checkout no longer exists.");
   const h = await creationsHost({
     checkouts: [repo],
     resolveCheckout: () => resolution,
   });
-  resolution = { code: 1, stdout: "", stderr: "Checkout no longer exists." };
   await h.click(repo.project);
   assert.deepEqual(h.calls, [], "resolve must succeed before reopening a dormant row");
 
-  resolution = json({ ...repo, systemId: "replacement-core", machine: null });
+  resolution = serviceResult({ ...repo, systemId: "replacement-core", machine: null });
   await h.click(repo.project);
   assert.deepEqual(h.calls, [], "the current core must match the linked permanent ID");
-  assert.deepEqual(h.invocations.filter(call => call.args[1] === "resolve").map(call => call.args),
-    Array.from({ length: 2 }, () => ["creation", "resolve", repo.project, repo.systemId]));
+  resolution = serviceResult({ ...repo, folder: `${repo.folder}/other`, machine: null });
+  await h.click(repo.project);
+  assert.deepEqual(h.calls, [], "resolution cannot substitute a different directory on the same machine");
+  assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [repo, repo, repo]);
 });
 
 test("Creations uses one native row while live and one reopen row when all Spaces close", async () => {
   const h = await creationsHost({
-    checkouts: [repo], resolveCheckout: () => json({ ...repo, machine: null }),
+    checkouts: [repo], resolveCheckout: () => serviceResult({ ...repo, machine: null }),
+    identifyCheckout: identifyLocalOrchard(),
   });
   h.state.spaces.push(nativeSpace("shared-space", repo.folder, null, { name: repo.project }));
   const live = await visit(h, 2);
@@ -1878,7 +2163,7 @@ test("Creations uses one native row while live and one reopen row when all Space
   assert.equal(h.calls.pop()?.args?.props?.space, "shared-space");
   await h.click(repo.project);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "shared-space"]]);
-  assert.ok(!h.invocations.some(call => call.args[1] === "resolve"), "native selection does not need a checkout lookup");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "native selection does not need a checkout lookup");
 
   h.state.spaces = [];
   assert.equal(actionableRows(h.view.render(), repo.project).length, 1, "the Creation stays after the last Space closes");
@@ -1902,56 +2187,21 @@ test("Creations leaves both same-root native Spaces explicitly reachable without
   await h.click("First orchard terminal");
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]),
     [["space.select", "beta-id"], ["space.select", "alpha-id"]]);
-  assert.ok(!h.invocations.some(call => call.args[1] === "resolve"));
+  assert.deepEqual(operationCalls(h, "creation.resolve"), []);
   assert.doesNotMatch(text(h.view.render()), /Linked projects/);
 });
 
-test("Creations gives a Space only its most recently verified checkout identity", async t => {
-  const later = { ...repo, project: "library", folder: "/checkout/library" };
-  for (const otherSpace of [false, true]) {
-    await t.test(otherSpace ? "the old checkout has another live Space" : "the old checkout becomes dormant", async () => {
-      const h = await creationsHost({
-        checkouts: [repo, later],
-        linkCheckout: () => json(later),
-        resolveCheckout: () => json({ ...repo, machine: null }),
-      });
-      h.state.spaces.push(nativeSpace("switching-id", repo.folder, null, {
-        name: "Switching shell", active: true, tabs: [{ id: "tab-switching" }],
-      }));
-      const pane = { tab: "tab-switching", pane: "shell", terminal: "t1", cwd: repo.folder, focused: true };
-      h.state.panes = [pane];
-      h.state.focused = { ...pane, space: "switching-id" };
-      await visit(h);
-      await h.click(repo.project);
-      assert.deepEqual(h.calls.splice(0).map(({ command, args }) => [command, args?.id]), [["space.select", "switching-id"]]);
-
-      if (otherSpace) h.state.spaces.push(nativeSpace("staying-id", repo.folder, null, { name: "Staying shell" }));
-      pane.cwd = h.state.focused.cwd = `${later.folder}/docs`;
-      const tree = await visit(h);
-      assert.deepEqual(h.invocations.filter(call => call.args[1] === "link").map(call => call.args),
-        [["creation", "link", "--folder", pane.cwd, "--system-id", later.systemId]],
-        "the later checkout was verified from the same terminal, not the Space's starting folder");
-      const roles = project => actionableRows(tree, project).map(row => row.down.right ? "native" : "reopen");
-      assert.deepEqual([roles(repo.project), roles(later.project)], [[otherSpace ? "native" : "reopen"], ["native"]],
-        "the switching Space belongs only to the newly verified project");
-
-      for (const [label, id] of [[later.project, "switching-id"], ["Ordinary shell", "Ordinary shell"]]) {
-        await h.click(label, "right");
-        assert.equal(h.calls.pop()?.args?.props?.space, id);
-        await h.click(label);
-        assert.deepEqual(h.calls.splice(0).map(({ command, args }) => [command, args?.id]), [["space.select", id]]);
-      }
-      await h.click(repo.project);
-      const { command, args } = h.calls.at(-1);
-      if (otherSpace) {
-        assert.deepEqual([command, args?.id], ["space.select", "staying-id"]);
-        assert.ok(!h.invocations.some(call => call.args[1] === "resolve"));
-      } else {
-        assert.deepEqual([command, args?.folder, args?.machine], ["space.new", repo.folder, ""]);
-        assert.deepEqual(h.invocations.at(-1)?.args, ["creation", "resolve", repo.project, repo.systemId]);
-      }
-    });
-  }
+test("Creations records the Space directory, not an unrelated cwd in a focused pane", async () => {
+  const h = await creationsHost({
+    initialSpaces: [nativeSpace("orchard-space", repo.folder, null, { active: true, tabs: [{ id: "tab" }] })],
+    rememberCheckout: ({ folder }) => folder === repo.folder ? serviceResult(repo) : undefined,
+  });
+  const pane = { tab: "tab", pane: "shell", terminal: "t1", cwd: "/checkout/another-project", focused: true };
+  h.state.panes = [pane];
+  h.state.focused = { ...pane, space: "orchard-space" };
+  await visit(h);
+  assert.deepEqual(operationCalls(h, "creation.remember").map(call => call.params).filter(params => params.folder !== "/scratch"),
+    [{ folder: repo.folder, machine: null, systemId: repo.systemId }]);
 });
 
 test("Creations rechecks the saved remote core before a project-labelled native selection", async () => {
@@ -1961,7 +2211,7 @@ test("Creations rechecks the saved remote core before a project-labelled native 
     checkouts: [windowsRepo],
     remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     onMachineList: () => verify?.(),
-    resolveCheckout: () => { verify?.(); return json({ ...windowsRepo, machine: alias }); },
+    resolveCheckout: () => { verify?.(); return serviceResult({ ...windowsRepo, machine: alias }); },
   });
   h.state.spaces.push(nativeSpace("windows-shell", windowsRepo.folder, alias, { name: "Remote shell" }));
   await visit(h, 2);
@@ -1980,7 +2230,7 @@ test("Creations does not select a replacement core using a cached remote Creatio
   const h = await creationsHost({
     checkouts: [windowsRepo],
     remote: [original],
-    resolveCheckout: () => ({ code: 1, stdout: "", stderr: "Saved core unavailable." }),
+    resolveCheckout: () => serviceError("unavailable", "Saved core unavailable."),
   });
   h.state.spaces.push(nativeSpace("original-shell", windowsRepo.folder, alias, { name: "Original shell" }));
   assert.equal(actionableRows(await visit(h, 2), windowsRepo.project).length, 1);
@@ -2007,11 +2257,77 @@ test("Creations does not select a replacement core using a cached remote Creatio
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "replacement-shell"]]);
 });
 
-test("Creations retries a transient discovery route failure during the same focused visit", async () => {
+test("Creations ignores a resolved directory if the remote route is lost while resolving", async () => {
+  const alias = "windows-remote";
+  const route = { id: windowsRepo.systemId, name: alias, state: "connected", temporary: false };
+  let resolve;
+  const result = new Promise(done => { resolve = done; });
+  let started;
+  const dispatched = new Promise(done => { started = done; });
+  const h = await creationsHost({
+    checkouts: [windowsRepo], remote: [route],
+    resolveCheckout: () => { started(); return result; },
+  });
+  const action = clickable(h.view.render(), windowsRepo.project);
+  assert.ok(action, "the remote entry starts actionable");
+  action.click({}, h.cx);
+  const settling = h.settle();
+  await Promise.race([dispatched, settling]);
+  try {
+    assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [windowsRepo]);
+    h.state.machines = [{ name: null, layout: "ready" }];
+    h.state.remote = [];
+    h.view.render();
+    h.state.machines.push({ name: alias, layout: "ready" });
+    h.state.remote = [{ ...route, id: "replacement-core" }];
+  } finally {
+    resolve(serviceResult({ ...windowsRepo, machine: alias }));
+    await settling;
+  }
+  assert.deepEqual(h.calls, [], "a late response cannot open or select a Space on the replacement machine");
+});
+
+test("Creations does not record a Space through a disconnected, temporary, or ambiguous route", async t => {
+  const alias = "windows-remote";
+  const route = { id: windowsRepo.systemId, name: alias, state: "connected", temporary: false };
+  for (const [label, remote] of [
+    ["disconnected", [{ ...route, state: "asleep" }]],
+    ["temporary", [{ ...route, temporary: true }]],
+    ["ambiguous", [route, { ...route, name: "duplicate" }]],
+  ]) {
+    await t.test(label, async () => {
+      const h = await creationsHost({
+        remote, initialSpaces: [nativeSpace("remote-checkout", windowsRepo.folder, alias, { name: "Remote checkout" })],
+      });
+      const tree = await visit(h);
+      const row = actionableRows(tree, "Remote checkout")[0];
+      assert.ok(row, "the native Space is still available");
+      assert.deepEqual(remembers(h, windowsRepo.folder), [], "unsafe routes cannot authorize persistence");
+      assert.deepEqual(h.calls, []);
+      await clickRow(h, row);
+      assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "remote-checkout"]]);
+      assert.deepEqual(operationCalls(h, "creation.resolve"), [], "native selection is not a saved checkout reopen");
+    });
+  }
+});
+
+function rememberLocalRepo() {
+  const checkouts = [];
+  return {
+    checkouts,
+    rememberCheckout: ({ folder, machine, systemId }) => {
+      if (folder !== repo.folder || machine !== null || systemId !== repo.systemId) return undefined;
+      checkouts[0] = repo;
+      return serviceResult(repo);
+    },
+  };
+}
+
+test("Creations retries a transient discovery route failure while the Space stays open", async () => {
   let rejectNext = false;
   let failures = 0;
   const h = await creationsHost({
-    linkCheckout: () => json(repo),
+    ...rememberLocalRepo(),
     onMachineList: () => {
       if (!rejectNext) return;
       rejectNext = false;
@@ -2019,48 +2335,115 @@ test("Creations retries a transient discovery route failure during the same focu
       throw new Error("Transient machine list failure");
     },
   });
-  const pane = { tab: "tab-retry", pane: "shell", terminal: "t1", cwd: repo.folder, focused: true };
-  h.state.spaces.push(nativeSpace("retry-id", "/different/start", null, {
-    name: "Retry shell", active: true, tabs: [{ id: pane.tab }],
-  }));
-  h.state.panes = [pane];
-  h.state.focused = { ...pane, space: "retry-id" };
+  h.state.spaces.push(nativeSpace("retry-id", repo.folder, null, { name: "Retry shell" }));
   rejectNext = true;
   await visit(h);
   assert.equal(failures, 1);
   await h.tick(31_000);
   const tree = await visit(h);
-  assert.equal(h.invocations.filter(call => call.args[1] === "link").length, 1,
-    "a transient failure must not latch the visit or produce repeated links");
+  assert.deepEqual(remembers(h, repo.folder), [{ folder: repo.folder, machine: null, systemId: repo.systemId }],
+    "a transient route failure must not block discovery or produce repeated writes");
   assert.equal(actionableRows(tree, repo.project).length, 1);
   await h.click(repo.project);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "retry-id"]]);
 });
 
-test("Creations can remember a continuously focused checkout after its route loads for 45 seconds", async () => {
+test("Creations retries pre-dispatch verification failures but not an unknown write outcome", async t => {
+  for (const [code, message, expectedAttempts] of [
+    ["verification_failed", "The route could not be verified before dispatch.", 2],
+    ["write_outcome_unknown", "The write was dispatched but not confirmed.", 1],
+  ]) {
+    await t.test(code, async () => {
+      const persisted = rememberLocalRepo();
+      let attempts = 0;
+      const h = await creationsHost({
+        ...persisted,
+        initialSpaces: [nativeSpace("retry-open", repo.folder, null, { name: "Open checkout" })],
+        identifyCheckout: identifyLocalOrchard(),
+        rememberCheckout: params => {
+          if (params.folder !== repo.folder) return undefined;
+          if (++attempts === 1) return serviceError(code, message);
+          return persisted.rememberCheckout(params);
+        },
+      });
+      const tree = await visit(h, 65);
+      assert.deepEqual(remembers(h, repo.folder), Array.from({ length: expectedAttempts }, () => ({
+        folder: repo.folder, machine: null, systemId: repo.systemId,
+      })), "only a known pre-dispatch failure may be retried for an unchanged open directory");
+      if (expectedAttempts === 2) {
+        assert.deepEqual(persisted.checkouts, [repo], "rediscovery succeeds within 65 seconds and persists the row");
+        assert.equal(actionableRows(tree, repo.project).filter(row => row.down.right).length, 1);
+      } else {
+        assert.deepEqual(persisted.checkouts, [], "the mock models an unknown write that did not commit");
+        assert.equal(actionableRows(tree, "Open checkout").filter(row => row.down.right).length, 1,
+          "an unconfirmed write does not replace the native Space");
+      }
+      await visit(h, 65);
+      assert.equal(remembers(h, repo.folder).length, expectedAttempts, "persistent polling does not repeat the write");
+      assert.deepEqual(h.calls, [], "rediscovery does not navigate or open a Space");
+    });
+  }
+});
+
+test("Creations recovers after a 20-second pre-dispatch outage without rapid retries", async t => {
+  for (const [code, message] of [
+    ["verification_failed", "The route could not be verified before dispatch."],
+    ["service_unreachable", "The service could not be reached before sending the request."],
+  ]) {
+    await t.test(code, async () => {
+      const persisted = rememberLocalRepo();
+      const failedAt = [];
+      const savedAt = [];
+      let elapsed = 0;
+      const h = await creationsHost({
+        ...persisted,
+        now: () => elapsed,
+        identifyCheckout: identifyLocalOrchard(),
+        initialSpaces: [nativeSpace("recovering-checkout", repo.folder)],
+        rememberCheckout: params => {
+          if (params.folder !== repo.folder) return undefined;
+          if (elapsed < 20_000) {
+            failedAt.push(elapsed);
+            return serviceError(code, message);
+          }
+          savedAt.push(elapsed);
+          return persisted.rememberCheckout(params);
+        },
+      });
+      while (elapsed < 170_000) {
+        elapsed += 1_000;
+        h.view.render();
+        await h.tick(1_000);
+      }
+      assert.ok(failedAt.length >= 2 && failedAt.length <= 6,
+        `expected backed-off attempts during the outage, got ${failedAt.join(", ")}`);
+      assert.equal(savedAt.length, 1, "bounded backoff must recover within 150 healthy seconds without duplicate writes");
+      assert.deepEqual(persisted.checkouts, [repo]);
+      assert.equal(remembers(h, repo.folder).length, failedAt.length + savedAt.length);
+      assert.deepEqual(h.calls, [], "rediscovery is automatic and never navigates");
+    });
+  }
+});
+
+test("Creations can remember an open Space after its route loads for 45 seconds", async () => {
   let machineReads = 0;
   const h = await creationsHost({
-    linkCheckout: () => json(repo),
+    ...rememberLocalRepo(),
     onMachineList: () => { machineReads++; },
   });
   h.state.machines = [{ name: null, layout: "loading" }];
-  const pane = { tab: "tab-loading", pane: "shell", terminal: "t1", cwd: repo.folder, focused: true };
-  h.state.spaces.push(nativeSpace("loading-id", "/different/start", null, {
-    name: "Loading shell", active: true, tabs: [{ id: pane.tab }],
-  }));
-  h.state.panes = [pane];
-  h.state.focused = { ...pane, space: "loading-id" };
+  h.state.spaces.push(nativeSpace("loading-id", repo.folder, null, { name: "Loading shell" }));
 
   const readsBeforeVisit = machineReads;
   await visit(h, 45);
   assert.ok(machineReads - readsBeforeVisit <= 15, "including the native sidebar refresh, route lookups must back off");
-  assert.ok(!h.invocations.some(call => call.args[1] === "link"), "a loading route must not authorize linking");
+  assert.deepEqual(remembers(h, repo.folder), [], "a loading route must not authorize a write");
 
   h.state.machines = [{ name: null, layout: "ready" }];
   const tree = await visit(h, 35);
-  assert.deepEqual(h.invocations.filter(call => call.args[1] === "link").map(call => call.args),
-    [["creation", "link", "--folder", repo.folder, "--system-id", repo.systemId]],
-    "the same terminal should link once after the route becomes ready");
+  assert.deepEqual(remembers(h, repo.folder),
+    [{ folder: repo.folder, machine: null, systemId: repo.systemId }],
+    "the still-open Space is recorded once after the route becomes ready");
   assert.equal(actionableRows(tree, repo.project).length, 1);
   await h.click(repo.project);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "loading-id"]]);
@@ -2070,7 +2453,8 @@ test("Creations groups Open above Closed by system without duplicating a live ch
   const h = await creationsHost({
     checkouts: [repo, windowsRepo],
     remote: [{ id: windowsRepo.systemId, name: "windows-remote", state: "connected", temporary: false }],
-    resolveCheckout: () => json({ ...windowsRepo, machine: "windows-remote" }),
+    identifyCheckout: identifyLocalOrchard(),
+    resolveCheckout: () => serviceResult({ ...windowsRepo, machine: "windows-remote" }),
   });
   h.state.spaces.push(nativeSpace("local-orchard", repo.folder, null, { name: "Local shell" }));
   const tree = await visit(h, 2);
@@ -2082,7 +2466,7 @@ test("Creations groups Open above Closed by system without duplicating a live ch
   assert.equal(duplicate, undefined);
   await h.click(repo.project);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "local-orchard"]]);
-  assert.ok(!h.invocations.some(call => call.args[1] === "resolve"));
+  assert.deepEqual(operationCalls(h, "creation.resolve"), []);
   await dormant.click({}, h.cx);
   await h.settle();
   const { command, args } = h.calls.at(-1);
@@ -2118,13 +2502,14 @@ test("Creations folds only the chosen Closed system and keeps its toggle after a
 
   const remounted = await creationsHost({ checkouts: [repo, closedRemote], remote: remote("windows-renamed"), storage });
   remounted.state.spaces.push(open("windows-renamed"));
-  const rail = structuredClone(layout);
+  const expandedLayout = remounted.state.layout;
+  const rail = structuredClone(expandedLayout);
   find(rail, "sidebar").size.px = 44;
   remounted.state.layout = rail;
   assert.equal(actionableRows(await visit(remounted, 2), closedRemote.project).length, 0);
   await remounted.click("Expand Closed on windows-renamed");
   assert.equal(actionableRows(remounted.view.render(), closedRemote.project).length, 1);
-  remounted.state.layout = layout;
+  remounted.state.layout = expandedLayout;
   assert.ok(clickable(remounted.view.render(), "Collapse Closed on windows-renamed"));
 });
 
@@ -2148,7 +2533,7 @@ test("Creations keeps a direct new Space action for a ready remote with no live 
         remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
       });
       if (folded) {
-        const rail = structuredClone(layout);
+        const rail = structuredClone(h.state.layout);
         find(rail, "sidebar").size.px = 44;
         h.state.layout = rail;
       }
@@ -2161,14 +2546,14 @@ test("Creations keeps a direct new Space action for a ready remote with no live 
       await h.settle();
       assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder ?? ""]),
         [["space.new", alias, ""]], "add on this remote without selecting an existing Space or reopening a saved checkout");
-      assert.ok(!h.invocations.some(call => call.args[1] === "resolve"));
+      assert.deepEqual(operationCalls(h, "creation.resolve"), []);
     });
   }
 });
 
 test("Creations retains the native letter and color when a checkout closes and the sidebar remounts", async () => {
   const storage = new Map();
-  const h = await creationsHost({ checkouts: [repo], storage });
+  const h = await creationsHost({ checkouts: [repo], storage, identifyCheckout: identifyLocalOrchard() });
   h.state.layoutOptions = { space_marks: "letter" };
   h.state.shared = { "space.colors": { "marked-id": "ansi5" } };
   h.state.spaces.push(nativeSpace("marked-id", repo.folder, null, { name: "Shell identity" }));
@@ -2182,48 +2567,48 @@ test("Creations retains the native letter and color when a checkout closes and t
   const remounted = await creationsHost({ checkouts: [repo], storage });
   remounted.state.layoutOptions = { space_marks: "letter" };
   remounted.state.spaces = [];
-  const rail = structuredClone(layout);
+  const rail = structuredClone(remounted.state.layout);
   find(rail, "sidebar").size.px = 44;
   remounted.state.layout = rail;
   const folded = actionableRows(remounted.view.render(), repo.project)[0];
   assert.equal(glyphFill(folded, "S"), "#7461e0", "the same persisted mark identifies the folded reopen action");
 });
 
-test("Creations leaves an unregistered checkout as an ordinary native Space", async () => {
-  const cwd = "/checkout/unregistered";
-  const h = await creationsHost({
-    linkCheckout: () => ({ code: 1, stdout: "", stderr: "Checkout origin is unregistered." }),
-  });
-  h.state.spaces.push(nativeSpace("unregistered-id", cwd, null, {
-    name: "Unregistered shell", active: true, tabs: [{ id: "tab-local" }],
-  }));
-  h.state.panes = [{ tab: "tab-local", pane: "shell", terminal: "t1", cwd, focused: true }];
-  h.state.focused = { space: "unregistered-id", tab: "tab-local", pane: "shell", terminal: "t1", cwd };
-  assert.equal(actionableRows(await visit(h), "Unregistered shell").length, 1);
-  await h.tick(31_000);
-  await visit(h, 2);
-  const links = h.invocations.filter(call => call.args[1] === "link");
-  assert.equal(links.length, 1, "do not continually retry a rejected checkout while the same terminal stays focused");
-  assert.ok(!links[0].args.includes("--replace"));
-  await h.click("Unregistered shell");
-  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "unregistered-id"]]);
-  h.state.spaces = [];
-  assert.equal(actionableRows(h.view.render(), "Unregistered shell").length, 0);
+test("Creations leaves a rejected discovery as an ordinary native Space", async t => {
+  for (const [code, message] of [
+    ["unregistered", "Checkout origin is unregistered."],
+    ["writes_disabled", "Checkout writes are disabled."],
+  ]) {
+    await t.test(code, async () => {
+      const folder = "/checkout/unrecorded";
+      const h = await creationsHost({
+        initialSpaces: [nativeSpace("ordinary-id", folder, null, { name: "Ordinary checkout" })],
+        rememberCheckout: () => serviceError(code, message),
+      });
+      assert.equal(actionableRows(await visit(h), "Ordinary checkout").length, 1);
+      assert.deepEqual(remembers(h, folder), [{ folder, machine: null, systemId: repo.systemId }],
+        "no replacement request or repeat attempt on each discovery poll");
+      await h.click("Ordinary checkout");
+      assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "ordinary-id"]]);
+      h.state.spaces = [];
+      assert.equal(actionableRows(h.view.render(), "Ordinary checkout").length, 0);
+    });
+  }
 });
 
 test("Creations loads configured projects when the Linux window arrives after mount", async () => {
   const h = await creationsHost({ window: null, checkouts: [repo] });
   assert.match(text(h.view.render()), /Ordinary shell/);
-  assert.deepEqual(h.invocations, [], "do not start the configured CLI before the platform is known");
+  assert.deepEqual(h.invocations, [], "do not start the configured adapter before the platform is known");
 
   h.state.window = { platform: "linux" };
   h.view.render();
   await h.settle();
-  assert.deepEqual(h.invocations, [], "render must not launch the configured CLI");
+  assert.deepEqual(h.invocations, [], "render must not launch the configured adapter");
   await h.tick();
   assert.ok(clickable(h.view.render(), repo.project));
   await h.tick();
-  assert.deepEqual(h.invocations.map(call => call.args), [["creation", "list"]]);
+  assert.ok(operationCalls(h, "creation.list").length, "inventory loads once the platform is available");
 });
 
 test("Creations must verify the checkout after the async machine read, before opening", async () => {
@@ -2232,21 +2617,24 @@ test("Creations must verify the checkout after the async machine read, before op
   const h = await creationsHost({
     checkouts: [repo],
     onMachineList: () => { if (armed) present = false; },
-    resolveCheckout: () => present ? json({ ...repo, machine: null })
-      : { code: 1, stdout: "", stderr: "Checkout no longer exists." },
+    resolveCheckout: () => present ? serviceResult({ ...repo, machine: null })
+      : serviceError("unavailable", "Checkout no longer exists."),
   });
   armed = true;
   await h.click(repo.project);
   assert.equal(present, false, "fixture removes the checkout during the machine read");
-  assert.ok(h.invocations.some(call => call.args[1] === "resolve"), "the action must ask the CLI to verify the checkout");
+  assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [repo],
+    "the action must ask the adapter to verify the exact checkout");
   assert.deepEqual(h.calls, [], "a successful resolve from before the machine read cannot authorize opening");
 });
 
 test("Creations selects a checkout Space whose starting folder has a trailing separator", async () => {
+  const openFolder = `${repo.folder}/`;
   const h = await creationsHost({
-    checkouts: [repo], resolveCheckout: () => json({ ...repo, machine: null }),
+    checkouts: [repo], resolveCheckout: () => serviceResult({ ...repo, machine: null }),
+    identifyCheckout: identifyLocalOrchard(openFolder),
   });
-  h.state.spaces.push(nativeSpace("Checkout Space", `${repo.folder}/`, null, { name: repo.project }));
+  h.state.spaces.push(nativeSpace("Checkout Space", openFolder, null, { name: repo.project }));
   assert.equal(actionableRows(await visit(h, 2), repo.project).length, 1);
   await h.click(repo.project);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "Checkout Space"]]);
@@ -2254,7 +2642,7 @@ test("Creations selects a checkout Space whose starting folder has a trailing se
 
 test("Creations can reopen a newly launched Space immediately after it appears and closes", async () => {
   const h = await creationsHost({
-    checkouts: [repo], resolveCheckout: () => json({ ...repo, machine: null }), now: () => 10_000,
+    checkouts: [repo], resolveCheckout: () => serviceResult({ ...repo, machine: null }), now: () => 10_000,
   });
   await h.click(repo.project);
   await h.click(repo.project);

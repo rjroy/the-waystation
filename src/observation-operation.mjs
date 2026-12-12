@@ -1,4 +1,4 @@
-import { IssueNotFoundError, runIssueOperationLocked } from "./issue-store.mjs";
+import { IssueNotFoundError, readObservationOverviewLocked, runIssueOperationLocked } from "./issue-store.mjs";
 import { projectRecords } from "./work-query.mjs";
 
 const maxListBytes = 1024 * 1024 - 1;
@@ -43,20 +43,23 @@ function listPage(observations, after) {
 
 // The caller holds the store lock for scope validation and the entire operation.
 export function observationOperationLocked(store, operation, request) {
-  if (!projectRecords(store).some(({ slug }) => slug === request.project)) {
+  const { project } = request;
+  const projects = projectRecords(store).map(({ slug }) => slug);
+  if (project === undefined && operation !== "projects" && operation !== "overview") {
+    return { status: 400, body: { error: "invalid_request" } };
+  }
+  if (project !== undefined && !projects.includes(project)) {
     return { status: 404, body: { error: "project_unregistered" } };
   }
-  const project = request.project;
-  if (operation === "list" || operation === "overview") {
+  if (operation === "projects") {
+    return { status: 200, body: { projects: project === undefined ? projects.sort() : [project] } };
+  }
+  if (operation === "overview") {
+    return { status: 200, body: readObservationOverviewLocked(store, project) };
+  }
+  if (operation === "list") {
     const { issues } = runIssueOperationLocked(store, "find", { project });
-    const observations = issues.filter((issue) => issue.status === "observation");
-    if (operation === "list") return listPage(observations, request.after);
-    const rows = observations.slice().sort((a, b) => a.id.localeCompare(b.id)).slice(0, 8).map((issue) => {
-      const { id, name, status, revision } = issue;
-      const characters = Array.from(name);
-      return { id, project, name: characters.length > 256 ? `${characters.slice(0, 255).join("")}…` : name, status, revision };
-    });
-    return { status: 200, body: { observations: rows, total: observations.length } };
+    return listPage(issues.filter((issue) => issue.status === "observation"), request.after);
   }
   if (operation === "create") {
     return { status: 200, body: runIssueOperationLocked(store, "create", {

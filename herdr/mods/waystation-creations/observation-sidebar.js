@@ -1,10 +1,10 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { layout, openOverlay, shared, window } from "herdr";
-import { creationCli } from "./creation-cli.js";
+import { creationClient, layoutService, sameService, supportedPlatform } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
-import { layoutObservationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
+import { observationClient } from "./observation-cli.js";
 import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
 import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 
@@ -15,7 +15,7 @@ const LIST_BOTTOM = 4;
 const REFRESH_INTERVAL = 30_000;
 
 const visible = root => !findNode(root, "sidebar")?.hidden && !findNode(root, BLOCK)?.hidden;
-const active = win => ["linux", "windows"].includes(win?.platform) && win.active !== false && win.visible !== false;
+const active = win => supportedPlatform(win?.platform) && win.active !== false && win.visible !== false;
 
 function button(t, id, label, handler) {
   return Button.new(id).flex().h(25).flex_none().min_w(0).items_center().rounded(6).border(1)
@@ -41,11 +41,15 @@ export class ObservationSidebar {
     const root = layout();
     if (!visible(root)) { this.wasActive = false; return; }
     this.height.sync(findNode(root, BLOCK));
-    const authority = layoutObservationAuthority();
-    if (!sameObservationAuthority(authority, this.authority)) {
+    const authority = layoutService(root);
+    if (!sameService(authority, this.authority)) {
       this.authority = authority;
-      const cli = authority && observationCli(authority, () => sameObservationAuthority(authority, layoutObservationAuthority()));
-      this.scope = cli ? { authority, cli } : null;
+      this.scope = null;
+      if (authority) {
+        const scope = { authority };
+        scope.cli = observationClient(authority, () => this.isCurrent(scope));
+        this.scope = scope;
+      }
       this.capture?.deadline.cancel();
       this.capture = null;
       cx.notify();
@@ -59,7 +63,7 @@ export class ObservationSidebar {
 
   isCurrent(scope, root = layout()) {
     return !this.closed && this.scope === scope && visible(root) &&
-      sameObservationAuthority(scope.authority, layoutObservationAuthority());
+      sameService(scope.authority, layoutService(root));
   }
 
   refresh(scope, cx) {
@@ -91,12 +95,12 @@ export class ObservationSidebar {
     if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
     // Keep Herdr from closing on backdrop presses before the dialog can check its draft.
     openOverlay({ mod: "waystation-creations", kind: "dialog", modal: true, width: 560, height: 440,
-      props: { observationDialog: true, observationBound: true, ...scope.authority, ...target } });
+      props: { observationDialog: true, waystationService: scope.authority, ...target } });
   }
 
   add(scope, cx) {
     if (!this.isCurrent(scope) || !active(window()) || this.capture) return;
-    if (scope.authority.observationService) { this.open(scope); return; }
+    if (scope.authority.project) { this.open(scope); return; }
     const choice = focusedCheckout();
     if (!choice) { this.open(scope); return; }
     const request = {};
@@ -110,11 +114,12 @@ export class ObservationSidebar {
     };
     request.deadline = cx.timer.after(3_500, cx => finish(null, cx));
     cx.notify();
+    const pending = () => this.capture === request && this.isCurrent(scope);
     cx.spawn(async cx => {
       let project;
       try {
-        const cli = creationCli(scope.authority.creationCli, scope.authority.creationStore);
-        project = await verifyObservationCheckout(cli, choice, () => this.capture === request && this.isCurrent(scope));
+        const cli = creationClient(scope.authority, pending);
+        project = await verifyObservationCheckout(cli, choice, pending);
       } catch {} // Without current checkout proof, the dialog needs a project choice.
       finish(project, cx);
     });
@@ -155,7 +160,7 @@ export class ObservationSidebar {
 
   render(t, root, narrow) {
     // Drop cached rows even if the timer has not visited the changed layout.
-    if (this.scope && !sameObservationAuthority(this.scope.authority, layoutObservationAuthority())) {
+    if (this.scope && !sameService(this.scope.authority, layoutService(root))) {
       this.scope = null;
       this.authority = null;
     }

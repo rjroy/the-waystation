@@ -156,11 +156,14 @@ export async function smokeStagedRelease(staged, workDir) {
   }
   const admin = join(app, "bin/waystation.mjs");
   run("Initialize staged CLI store", node, [admin, "init"], options);
+  // This origin is used only to plan client configuration. The daemon probe
+  // below uses the separate private socket and does not contact this origin.
+  const waystationService = { url: "https://waystation.release-smoke.invalid", project };
   writeFileSync(config, JSON.stringify({ appDir: null, openCodeConfig, herdrHome,
-    activation: { cli, herdr: true }, service }), { mode: 0o600, flag: "wx" });
+    activation: { cli, herdr: true }, service, waystationService }), { mode: 0o600, flag: "wx" });
   const plan = JSON.parse(run("Plan fresh release", node, [installer, "plan", "--config", config, "--artifact", staged], options));
   if (plan.activation?.mode !== "fresh" || plan.activation.current !== null ||
-      plan.activation.next?.appDir !== app || !plan.activation.components?.includes("herdr") ||
+      plan.activation.next?.appDir !== app || !["opencode", "herdr"].every((client) => plan.activation.components?.includes(client)) ||
       plan.ingress?.next !== "local") {
     throw new Error("Installer did not produce a fresh local plan for the staged app and Herdr payload");
   }

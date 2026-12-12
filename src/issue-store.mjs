@@ -215,11 +215,12 @@ function findIssues(state, { project, query = "" }) {
 }
 
 // The caller holds the canonical store lock. Read and validate the image once.
-export function readObservationOverviewLocked(store) {
+export function readObservationOverviewLocked(store, project) {
   const state = readState(store);
-  const byProject = new Map(state.projects.map(({ slug }) => [slug, []]));
+  const byProject = new Map(state.projects.filter(({ slug }) => project === undefined || slug === project)
+    .map(({ slug }) => [slug, []]));
   for (const issue of state.records.values()) {
-    if (issue.status === "observation") byProject.get(issue.project).push(issue);
+    if (issue.status === "observation") byProject.get(issue.project)?.push(issue);
   }
   const groups = [...byProject.keys()].sort().map((project) =>
     byProject.get(project).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
