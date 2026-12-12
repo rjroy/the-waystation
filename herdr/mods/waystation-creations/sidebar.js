@@ -1,3 +1,4 @@
+import { div, svg } from "gpui-kit";
 import { layout, layoutOptions, run, setShared, shared, window } from "herdr";
 
 export const SIDEBAR = { id: "sidebar" };
@@ -33,6 +34,101 @@ export function findNode(node, id) {
     if (found) return found;
   }
   return null;
+}
+
+export const sectionIcon = (name, color, size = 16) =>
+  svg(`mods/waystation-creations/icons/${name}.svg`).size(size).flex_none().text_color(color);
+
+export const sectionTitle = (t, title) => div().flex_1().min_w(0).truncate()
+  .text_size(14).font_bold().text_color(t.foreground).child(title);
+
+export const PANEL_HEADER = 32;
+
+export class SidebarPanelHeight {
+  constructor(id, defaultHeight, minBodyHeight) {
+    this.id = id;
+    this.defaultHeight = defaultHeight;
+    this.minBodyHeight = minBodyHeight;
+    this.pending = new Map();
+  }
+
+  bounds(node) {
+    const folded = node?.min ?? PANEL_HEADER;
+    return { folded, expanded: PANEL_HEADER + this.minBodyHeight, max: node?.max ?? 340 };
+  }
+
+  height(node) {
+    const { folded, expanded, max } = this.bounds(node);
+    const px = Math.min(node?.size?.px ?? this.defaultHeight, max);
+    return px > folded && px >= expanded ? px : folded;
+  }
+
+  collapsed(node) {
+    return this.height(node) === this.bounds(node).folded;
+  }
+
+  canExpand(node) {
+    const { folded, expanded, max } = this.bounds(node);
+    return max > folded && max >= expanded;
+  }
+
+  key() {
+    return JSON.stringify(["sidebar.expanded-height", shared("layout") ?? "waystation", this.id]);
+  }
+
+  observe(node) {
+    const px = this.height(node);
+    if (!node || node.hidden) return px;
+    // A settled snapshot ends deduplication, even when only render sees it.
+    if (typeof node.size?.px !== "number" || node.size.px === px) this.correction = null;
+    // Record committed layout snapshots in memory, even between timer polls.
+    // Rendering must not write storage or issue a layout command.
+    if (px > this.bounds(node).folded) this.pending.set(this.key(), px);
+    return px;
+  }
+
+  persist() {
+    for (const [key, px] of this.pending) {
+      if (localStorage.getItem(key) !== String(px)) localStorage.setItem(key, String(px));
+    }
+    this.pending.clear();
+  }
+
+  resize(px) {
+    run("layout.resize", { id: this.id, px });
+  }
+
+  sync(node) {
+    if (!node || node.hidden) return;
+    const px = this.observe(node);
+    this.persist();
+    // The divider commits its raw drag distance, not its clamped preview.
+    // Snap slivers closed rather than remembering a height that can't fit a row.
+    if (typeof node.size?.px === "number" && node.size.px !== px) {
+      const correction = JSON.stringify([this.key(), node.size.px, px]);
+      if (this.correction === correction) return;
+      this.correction = correction;
+      this.resize(px);
+    }
+  }
+
+  toggle(node) {
+    if (!node || node.hidden) return false;
+    const { folded, expanded, max } = this.bounds(node);
+    const px = this.observe(node);
+    this.persist();
+    if (px > folded) {
+      this.resize(folded);
+      return false;
+    }
+    if (!this.canExpand(node)) return false;
+    const saved = Number(localStorage.getItem(this.key()));
+    // Keep the preferred opening height when possible. The native folded
+    // height need not match the actual header height.
+    const fallback = Math.min(max, Math.max(expanded, folded + this.minBodyHeight, this.defaultHeight));
+    this.resize(saved > folded && saved >= expanded && saved <= max ? saved : fallback);
+    return true;
+  }
 }
 
 export function toggleSidebar() {

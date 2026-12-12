@@ -10,7 +10,7 @@ import { layoutObservationAuthority, observationAuthority, observationCli, sameO
 import { ObservationSidebar } from "./observation-sidebar.js";
 import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
-import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sectionIcon, sectionTitle, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 import { WickDetail, WickSidebar } from "./wick-sidebar.js";
 
 export default class SheetSide extends View {
@@ -184,10 +184,15 @@ export default class SheetSide extends View {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
-      .child(this.heading(t, narrow ? "" : "Creations").mt(1).mx(narrow ? 0 : 8)
-        .when(narrow, el => el.justify_center().px(0))
-        .child(this.button(t, "sheet-new-space", "plus", "New creation", () => run("space.new"))
-          .accessibility_label("New creation")))
+      .child(h_flex().h(32).flex_none().items_center().gap(narrow ? 2 : 7).px(narrow ? 0 : 16)
+        .when(narrow, el => el.justify_center())
+        .child(sectionIcon("cube", t.ansi3, narrow ? 13 : 16))
+        .when(!narrow, el => el.child(sectionTitle(t, "Creations")))
+        .child(Button.new("sheet-new-space").flex().flex_none().size(narrow ? 23 : 26)
+          .p(0).items_center().justify_center().rounded(6).border(1).border_color("#00000000")
+          .text_color(t.muted).cursor_pointer().tab_stop(true).tooltip("New creation").accessibility_label("New creation")
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.border_color(t.accent))
+          .on_click(() => run("space.new")).child(icon("plus", 15))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {

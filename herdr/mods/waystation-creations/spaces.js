@@ -594,7 +594,7 @@ export class SpaceList {
           .when(!tree && letters, el => el.child(letterMark(glyphFor(w.name), fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(name))
+           .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_semibold().text_color(t.foreground).child(name))
           .child(g ? this.gitTail(g, tree, project ?? w.name, t) : div().flex_1()),
       );
   }

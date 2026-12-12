@@ -1,16 +1,17 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
-import { layout, openOverlay, run, shared, window } from "herdr";
+import { layout, openOverlay, shared, window } from "herdr";
 import { creationCli } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
 import { layoutObservationAuthority, observationCli, sameObservationAuthority } from "./observation-cli.js";
 import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
-import { findNode } from "./sidebar.js";
+import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 
 const BLOCK = "observations";
-const COLLAPSED_HEIGHT = 32;
 const DEFAULT_HEIGHT = 168;
+const ROW_HEIGHT = 32;
+const LIST_BOTTOM = 4;
 const REFRESH_INTERVAL = 30_000;
 
 const visible = root => !findNode(root, "sidebar")?.hidden && !findNode(root, BLOCK)?.hidden;
@@ -26,6 +27,7 @@ function button(t, id, label, handler) {
 
 export class ObservationSidebar {
   constructor(cx) {
+    this.height = new SidebarPanelHeight(BLOCK, DEFAULT_HEIGHT, ROW_HEIGHT + LIST_BOTTOM);
     this.authority = null;
     this.visit(cx);
     // The shared marker handles writes from the dialog. A low-rate refresh
@@ -38,6 +40,7 @@ export class ObservationSidebar {
     if (!active(window())) { this.wasActive = false; return; }
     const root = layout();
     if (!visible(root)) { this.wasActive = false; return; }
+    this.height.sync(findNode(root, BLOCK));
     const authority = layoutObservationAuthority();
     if (!sameObservationAuthority(authority, this.authority)) {
       this.authority = authority;
@@ -120,17 +123,14 @@ export class ObservationSidebar {
   cancel() {
     this.closed = true;
     this.timer.cancel();
+    this.height.persist();
     this.capture?.deadline.cancel();
     this.capture = null;
   }
 
   toggleHeight() {
-    const node = findNode(layout(), BLOCK);
-    if (!node || node.hidden) return;
-    const height = node.size?.px ?? DEFAULT_HEIGHT;
-    if (height > COLLAPSED_HEIGHT) this.expandedHeight = height;
-    run("layout.resize", { id: BLOCK, px: height <= COLLAPSED_HEIGHT ?
-      this.expandedHeight ?? DEFAULT_HEIGHT : COLLAPSED_HEIGHT });
+    const root = layout();
+    if (visible(root)) this.height.toggle(findNode(root, BLOCK));
   }
 
   row(t, scope, row, narrow) {
@@ -147,9 +147,9 @@ export class ObservationSidebar {
     if (narrow) return item.w(36).h(28).justify_center().gap(4)
       .child(icon("file-text", 13))
       .child(div().text_size(10.5).child(row.project[0].toUpperCase()));
-    return item.h(34).w_full().px(7).justify_start()
+    return item.h(ROW_HEIGHT).w_full().px(7).justify_start()
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13).line_height("16px").font_medium().text_color(t.foreground).child(title))
+        .child(div().truncate().text_size(13).line_height("16px").text_color(t.foreground).child(title))
         .child(div().truncate().text_size(11.5).line_height("14px").text_color(t.muted).child(row.project)));
   }
 
@@ -160,19 +160,25 @@ export class ObservationSidebar {
       this.authority = null;
     }
     const block = findNode(root, BLOCK);
-    const collapsed = (block?.size?.px ?? DEFAULT_HEIGHT) <= COLLAPSED_HEIGHT;
+    this.height.observe(block);
+    const collapsed = this.height.collapsed(block);
     const scope = this.scope && this.isCurrent(this.scope, root) ? this.scope : null;
     const foldLabel = collapsed ? "Expand observations" : "Collapse observations";
-    const fold = button(t, "observations-fold", foldLabel, () => this.toggleHeight())
-      .w(narrow ? 17 : 23).justify_center().child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 10 : 12));
-    const header = h_flex().h(COLLAPSED_HEIGHT).flex_none().gap(1).items_center().px(narrow ? 2 : 8);
-    if (!narrow) header.child(div().flex_1().min_w(0).truncate().px(6).text_size(12).font_semibold()
-      .text_color(t.foreground).child("Observations"));
-    else header.justify_center();
-    header.child(fold);
+    const fold = button(t, "observations-fold", foldLabel,
+      !collapsed || this.height.canExpand(block) ? () => this.toggleHeight() : null)
+      .justify_center().p(0).gap(narrow ? 1 : 7)
+      .child(sectionIcon("binoculars", t.ansi14, narrow ? 12 : 16))
+      .when(narrow, el => el.w(scope ? 23 : 36))
+      .when(!narrow, el => el.flex_1().px(7)
+        .child(sectionTitle(t, "Observations"))
+        .when(scope?.result !== undefined, el => el.child(div().flex_none().text_size(12)
+          .text_color(t.muted).child(String(scope.result.total)))))
+      .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 8 : 11));
+    const header = h_flex().h(PANEL_HEADER).flex_none().gap(narrow ? 0 : 1)
+      .items_center().justify_center().px(narrow ? 0 : 8).child(fold);
     if (scope) {
       const add = button(t, "observations-add", "+ Observation", this.capture ? null : cx => this.add(scope, cx))
-        .w(narrow ? 20 : 27).justify_center().child(icon("plus", narrow ? 13 : 15));
+        .w(narrow ? 20 : 27).p(0).justify_center().child(icon("plus", narrow ? 13 : 15));
       if (this.capture) add.tooltip("Checking current checkout…");
       header.child(add);
     }
@@ -180,7 +186,7 @@ export class ObservationSidebar {
     const panel = v_flex().size_full().min_h(0).bg(t.chrome).child(header);
     if (collapsed) return panel;
     const list = v_flex().id("observations-overview").flex_1().min_h(0)
-      .px(narrow ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover");
+      .px(narrow ? 0 : 8).pb(LIST_BOTTOM).overflow_y_scrollbar().mode("hover");
     const message = (text, color = t.muted) => div().px(6).py(3)
       .text_size(11.5).line_height("16px").text_color(color).child(text);
     if (narrow) list.items_center();
@@ -194,15 +200,19 @@ export class ObservationSidebar {
       } else if (!scope.result) {
         if (!narrow) list.child(message("Loading observations…"));
       } else if (scope.result.total === 0 && !narrow) list.child(message("No unresolved observations."));
-      if (scope.result) list.children(scope.result.rows.map(row => this.row(t, scope, row, narrow)));
+      if (scope.result) {
+        for (const [index, row] of scope.result.rows.entries()) {
+          if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
+          list.child(this.row(t, scope, row, narrow));
+        }
+      }
     }
-    panel.child(list);
     if (scope?.result && scope.result.total > scope.result.rows.length) {
       const all = button(t, "observations-browse", "Browse all observations", () => this.open(scope))
         .h(24).justify_center().px(4).text_size(11.5)
         .child(narrow ? icon("file-text", 13) : `Browse all ${scope.result.total}`);
-      panel.child(h_flex().flex_none().justify_center().child(all));
+      list.child(h_flex().flex_none().justify_center().child(all));
     }
-    return panel;
+    return panel.child(list);
   }
 }

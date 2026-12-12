@@ -398,7 +398,7 @@ export class LinkedProjects {
           .tooltip(`${project} · ${system}`).h(narrow ? 26 : 30)
           .when(narrow, el => el.w(32).px(0).justify_center())
           .child(closedSpaceMark(t, mark))
-          .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().child(project))));
+          .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().font_semibold().child(project))));
       });
       return [cell(head), ...entries];
     });

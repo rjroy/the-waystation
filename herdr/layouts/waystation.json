@@ -290,44 +290,59 @@
           },
           "children": [
             {
-              "id": "spaces",
-              "type": "block",
+              "id": "sidebar-upper",
+              "type": "column",
               "size": {
                 "weight": 1
               },
-              "min": 90,
-              "content": {
-                "mod": "waystation-creations",
-                "props": {
-                  "part": "spaces"
-                }
-              }
-            },
-            {
-              "id": "agents",
-              "type": "block",
-              "size": {
-                "weight": 1
+              "divider": {
+                "width": 1,
+                "color": "border",
+                "hover": "accent",
+                "active": "accent"
               },
-              "min": 90,
-              "content": {
-                "mod": "waystation-activity"
-              }
-            },
-            {
-              "id": "observations",
-              "type": "block",
-              "size": {
-                "px": 168
-              },
-              "min": 32,
-              "max": 340,
-              "content": {
-                "mod": "waystation-creations",
-                "props": {
-                  "part": "observation-sidebar"
+              "children": [
+                {
+                  "id": "spaces",
+                  "type": "block",
+                  "size": {
+                    "weight": 1
+                  },
+                  "min": 90,
+                  "content": {
+                    "mod": "waystation-creations",
+                    "props": {
+                      "part": "spaces"
+                    }
+                  }
+                },
+                {
+                  "id": "agents",
+                  "type": "block",
+                  "size": {
+                    "weight": 1
+                  },
+                  "min": 90,
+                  "content": {
+                    "mod": "waystation-activity"
+                  }
+                },
+                {
+                  "id": "observations",
+                  "type": "block",
+                  "size": {
+                    "px": 168
+                  },
+                  "min": 32,
+                  "max": 340,
+                  "content": {
+                    "mod": "waystation-creations",
+                    "props": {
+                      "part": "observation-sidebar"
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "id": "wick",

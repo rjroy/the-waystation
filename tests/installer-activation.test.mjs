@@ -47,7 +47,7 @@ process.exit(99);
 function writeHerdrPayload(dir) {
   writeJson(join(dir, "layouts/waystation.json"), { id: "root", type: "row", children: [] });
   const assets = {
-    "waystation-activity": ["activity.js"],
+    "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
     "waystation-chrome": [
       "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
       "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
@@ -56,7 +56,7 @@ function writeHerdrPayload(dir) {
     "waystation-creations": [
       "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
       "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-      "wick-cli.js", "wick-sidebar.js",
+      "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
     ],
   };
   for (const [name, files] of Object.entries(assets)) {
@@ -619,14 +619,22 @@ function configureHerdrActivation(f) {
     ...JSON.parse(readFileSync(f.config, "utf8")),
     activation: { cli: f.cli, herdr: true },
   });
-  const block = (id, part) => ({
-    id, type: "block", content: { mod: "waystation-creations", props: { part } },
+  const block = (id, part, size) => ({
+    id, type: "block", size, content: { mod: "waystation-creations", props: { part } },
   });
-  const wick = block("wick", "wick-sidebar");
+  const wick = block("wick", "wick-sidebar", { px: 32 });
+  const upper = {
+    id: "sidebar-upper", type: "column", size: { weight: 1 },
+    children: [
+      block("spaces", "spaces", { weight: 1 }),
+      { id: "agents", type: "block", size: { weight: 1 }, content: { mod: "waystation-activity" } },
+      block("observations", "observation-sidebar", { px: 168 }),
+    ],
+  };
   const packaged = {
     id: "root", type: "row", children: [{
       id: "sidebar-lists", type: "column",
-      children: [block("spaces", "spaces"), block("observations", "observation-sidebar"), wick],
+      children: [upper, wick],
     }],
   };
   const payload = join(f.artifact, "herdr");
@@ -634,8 +642,9 @@ function configureHerdrActivation(f) {
   writeJson(join(payload, layoutPath), packaged);
   const installed = structuredClone(packaged);
   installed.title = "Local layout";
-  const entries = installed.children[0].children;
-  entries.pop();
+  const list = installed.children[0];
+  const entries = list.children[0].children;
+  list.children = entries;
   Object.assign(entries[0].content.props, {
     localLabel: "Local spaces",
     creationCli: f.cli,
@@ -647,7 +656,8 @@ function configureHerdrActivation(f) {
   const layout = join(f.herdrHome, layoutPath);
   write(layout, oldLayout);
   const expectedLayout = structuredClone(installed);
-  expectedLayout.children[0].children.splice(2, 0, wick);
+  const expectedChildren = expectedLayout.children[0].children;
+  expectedChildren.splice(0, 3, { ...upper, children: expectedChildren.slice(0, 3) }, wick);
 
   const modPath = "mods/waystation-chrome/fonts/IMFellEnglishSC-Regular.ttf";
   const mod = join(f.herdrHome, modPath);

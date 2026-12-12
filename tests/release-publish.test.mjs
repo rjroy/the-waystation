@@ -36,13 +36,13 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");
 process.exit(99);\n`, 0o700);
   }
   const mods = {
-    "waystation-activity": ["activity.js"],
+    "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
     "waystation-chrome": ["approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
       "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
       "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf"],
     "waystation-creations": ["LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js",
       "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
-      "wick-cli.js", "wick-sidebar.js"],
+      "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg"],
   };
   for (const [mod, assets] of Object.entries(mods)) {
     const root = join(source, "herdr/mods", mod);
@@ -50,7 +50,18 @@ process.exit(99);\n`, 0o700);
     for (const file of ["main.js", ...assets]) write(join(root, file), `fixture: ${file}\n`);
   }
   if (validShape) {
-    write(join(source, "herdr/layouts/waystation.json"), '{"id":"root","type":"row","children":[]}\n');
+    const block = (id, part, size) => ({ id, type: "block", size,
+      content: { mod: "waystation-creations", props: { part } } });
+    write(join(source, "herdr/layouts/waystation.json"), JSON.stringify({
+      id: "root", type: "row", children: [{ id: "sidebar-lists", type: "column", children: [
+        { id: "sidebar-upper", type: "column", size: { weight: 1 }, children: [
+          block("spaces", "spaces", { weight: 1 }),
+          { id: "agents", type: "block", size: { weight: 1 }, content: { mod: "waystation-activity" } },
+          block("observations", "observation-sidebar", { px: 168 }),
+        ] },
+        block("wick", "wick-sidebar", { px: 32 }),
+      ] }],
+    }));
   }
   mkdirSync(directory);
   const archive = join(directory, archiveName);
