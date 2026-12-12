@@ -5,9 +5,10 @@ import { createServer } from "node:http";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { issueIdPattern, withStoreLockTimeout } from "./store-init.mjs";
-import { orderWork, projectRecords, readIssues, storePath } from "./work-query.mjs";
+import { orderWork, projectRecords, readIssueListLocked, readIssues, storePath } from "./work-query.mjs";
 import { workIssue, workRow } from "./work-view.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
+import { issueListPriorities, issueListStatuses } from "./issue-list.mjs";
 import { observationOperationLocked } from "./observation-operation.mjs";
 import { IssueScopeError, sessionOperationLocked } from "./refresh.mjs";
 import { IssueClaimConflictError, IssueInputError, IssueNotFoundError, IssueRevisionConflictError,
@@ -136,6 +137,47 @@ function wickRead(store, scope, id, request) {
     }
     const body = wickReadLocked(store, project, projects, { id, enabled: request.enabled });
     return body ? { status: 200, body } : { status: 404, body: { error: "issue_unavailable" } };
+  }, 3);
+}
+
+function issueListRequest(body) {
+  if (!plainObject(body)) return null;
+  const scope = Object.hasOwn(body, "project")
+    ? slug(body.project) && { project: body.project }
+    : isCanonicalGitHubRepository(body.repository) && { repository: body.repository };
+  if (!scope || Object.keys(body).some((key) => !Object.hasOwn(scope, key) &&
+      !["status", "priority", "all", "after"].includes(key))) return null;
+  const { status, priority, all, after } = body;
+  if ((status !== undefined && !issueListStatuses.includes(status)) ||
+      (priority !== undefined && !issueListPriorities.includes(priority)) ||
+      (all !== undefined && typeof all !== "boolean") ||
+      (after !== undefined && !referenceId(after))) return null;
+  return { scope, filters: { status, priority, all }, after };
+}
+
+function issueListRead(store, { scope, filters, after }) {
+  return withStoreLockTimeout(store, () => {
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, scope);
+    if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    const { issues } = readIssueListLocked(store, projects, project, filters);
+    const rows = [];
+    let bytes = Buffer.byteLength(JSON.stringify({ project, issues: [] }));
+    for (let i = 0; i < issues.length; i++) {
+      const row = issues[i];
+      if (after !== undefined && row.id <= after) continue;
+      const rowBytes = Buffer.byteLength(JSON.stringify(row)) + (rows.length ? 1 : 0);
+      // Reserve the JSON member (and comma) for a cursor when more rows follow.
+      const cursorBytes = i + 1 < issues.length ? Buffer.byteLength(JSON.stringify({ next: row.id })) - 1 : 0;
+      if (bytes + rowBytes + cursorBytes > 1024 * 1024) {
+        if (!rows.length) return { status: 413, body: { error: "issue_row_too_large" } };
+        return { status: 200, body: { project, issues: rows, next: rows.at(-1).id } };
+      }
+      rows.push(row);
+      bytes += rowBytes;
+    }
+    return { status: 200, body: { project, issues: rows } };
   }, 3);
 }
 
@@ -558,7 +600,8 @@ export async function startService({
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
-      const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" : null;
+      const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" :
+        req.url === "/v1/issue/list" ? "issue-list" : null;
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
       const observation = /^\/v1\/observation\/(overview|list|get|create|patch)$/.exec(req.url)?.[1];
       if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !applicationIssueRoute && !readRoute &&
@@ -636,7 +679,8 @@ export async function startService({
                 validKnowledgeScope(body.scope) && validKnowledgePath(body.path)) {
               request = { scope: body.scope, path: body.path };
             }
-          } else request = refreshRequest(body);
+          } else if (readRoute === "issue-list") request = issueListRequest(body);
+          else request = refreshRequest(body);
           if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
           const task = pool.run(readRoute, undefined, undefined, request);
           const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
@@ -810,6 +854,7 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
             : /^wick-(scan|begin|finish)$/.test(operation)
               ? withStoreLockTimeout(store, () => reconcileWickLocked(store, operation.slice(5), request), 3)
             : operation === "knowledge-get" ? knowledgeRead(store, request)
+            : operation === "issue-list" ? issueListRead(store, request)
             : /^knowledge-host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.test(operation)
               ? hostKnowledgeOperation(store, operation.slice(15), request)
             : operation === "refresh" ? refreshRead(store, request)

@@ -71,6 +71,31 @@ Do not add `/tui` as a second plugin. Keep private data and credentials out of c
 
 ## Issue workflows
 
+From a registered Git checkout or any of its subdirectories, list issues in
+the configured local store:
+
+```sh
+waystation issue list
+waystation issue list --priority P2 --json
+waystation issue list --project alpha --all
+waystation issue list --project alpha --status closed
+```
+
+Each row shows the issue ID, priority, status, and title. The default includes
+open and in-progress issues, even when blocked. `--all` also includes closed
+issues. `--status` selects exactly one status, and `--priority` filters by
+`P1`, `P2`, `P3`, or `P4`. JSON output uses the same filters and returns
+`{ project, issues }` with the title in each issue's `name` field.
+Use `--project <slug>` to override detection or when the checkout cannot be
+matched to one registered project. For observations, use `waystation observation list`.
+
+With `WAYSTATION_SOCKET` or `WAYSTATION_URL` configured, issue listing reads
+from the Waystation service and never falls back to a local store. Use
+`--project <slug>` or set `WAYSTATION_PROJECT` to select a project explicitly.
+When both are set, they must match. Otherwise, the service matches the
+checkout's GitHub `origin` to its registrations. If it cannot find one unique
+match, use `--project <slug>`. Listing does not require a session or write access.
+
 The server primer points to `waystation_help()` and `waystation_work()`. Find searches issue IDs and names in the active project, including blocked and closed issues; use an explicit project only for a deliberate cross-project read. Use `waystation_help({topic:"issues"})` to see the issue-tool names and inputs:
 
 ```js

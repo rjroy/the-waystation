@@ -4,6 +4,7 @@ import { parseDocument } from "yaml";
 import { gitCommonDirectory, validateControlRecords, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
+import { matchesIssueList } from "./issue-list.mjs";
 
 function regularFile(path) {
   const stat = lstatSync(path);
@@ -22,7 +23,7 @@ export function storePath(value) {
   return join(realpathSync(dirname(requested)), basename(requested));
 }
 
-export function projectRecords(store) {
+export function projectRecords(store, { allowDuplicateCommonDirectories = false } = {}) {
   validateControlRecords(store);
   const projects = join(store, "projects");
   directory(projects);
@@ -34,7 +35,8 @@ export function projectRecords(store) {
     let slug, common, github;
     try { if (match) [slug, common, github] = [JSON.parse(match[1]), JSON.parse(match[2]), match[3] === undefined ? undefined : JSON.parse(match[3])]; } catch { /* rejected below */ }
     if (typeof slug !== "string" || !/^[a-z0-9]+$/.test(slug) || slug === "global" ||
-        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) || roots.has(common) ||
+        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) ||
+        (!allowDuplicateCommonDirectories && roots.has(common)) ||
         (github !== undefined && !isCanonicalGitHubRepository(github))) {
       throw new Error(`Invalid or conflicting project record: ${name}`);
     }
@@ -78,6 +80,18 @@ export function readIssues(store, projects) {
     }
   }
   return result;
+}
+
+// The caller holds the store lock, including while selecting the project.
+export function readIssueListLocked(store, projects, project, filters) {
+  const issues = [];
+  for (const issue of readIssues(store, projects).values()) {
+    if (issue.project !== project || !matchesIssueList(issue, filters)) continue;
+    const { id, name } = issue;
+    issues.push({ id, priority: issue.priority, status: issue.status, name });
+  }
+  issues.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { project, issues };
 }
 
 export function orderWork(records, project) {

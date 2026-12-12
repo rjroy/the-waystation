@@ -3,6 +3,7 @@ import { run } from "../src/store-init.mjs";
 import { serviceLookupSelection, serviceMode, serviceWick } from "../src/service-client.mjs";
 import { runCreation } from "../src/creation-checkouts.mjs";
 import { runObservation } from "../src/observation-cli.mjs";
+import { issueListUsage, runIssueCommand } from "../src/issue-cli.mjs";
 
 const wickUsage = "Usage: waystation service wick latest|issue [--service-socket <path>] " +
   "(--project <slug> | --repository <identity>) [--id <id>] [--expected-project <slug>]";
@@ -40,6 +41,7 @@ try {
   if (args.length === 1 && ["help", "--help", "-h"].includes(args[0])) {
     console.log("Usage: waystation init | waystation register <slug> <repository> | waystation refresh-repository <slug> | waystation setup | waystation selection --core <native-id> --terminal <native-id>");
     console.log(wickUsage);
+    console.log(issueListUsage);
   } else if (args[0] === "selection") {
     if (!serviceMode()) throw new Error("Selection requires service mode");
     if (args.length !== 5) throw new Error("Usage: waystation selection --core <native-id> --terminal <native-id>");
@@ -60,6 +62,8 @@ try {
     console.log(JSON.stringify({ selection }));
   } else if (args[0] === "observation") {
     console.log(JSON.stringify(await runObservation(args.slice(1))));
+  } else if (args[0] === "issue") {
+    console.log(await runIssueCommand(args.slice(1)));
   } else if (args[0] === "service" && args[1] === "wick") {
     console.log(JSON.stringify(await runWick(args.slice(2))));
   } else {
