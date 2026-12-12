@@ -618,6 +618,32 @@ test("Observation sidebar shows overview rows with Creation and opens a row dire
     "row selection must not change focus, write a terminal, or launch an agent");
 });
 
+test("Observation row menu copies its reference without opening detail", async () => {
+  const h = await observationHost();
+  const row = clickable(h.view.render(), "A loose hinge");
+  assert.ok(row?.down.right, "an observation row must have a right-click menu");
+  const before = h.invocations.length;
+
+  await row.down.right({}, h.cx);
+  await h.settle();
+  const [popup] = h.calls;
+  assert.equal(popup?.command, "overlay");
+  assert.equal(popup.args?.kind, "popup");
+  assert.deepEqual(h.clipboard, [], "opening the menu must not copy anything");
+
+  const menu = await host({ ...h.state, creationProps: popup.args.props }, popup.args.mod);
+  await menu.settle();
+  const copy = clickable(menu.view.render(), "Copy reference");
+  assert.ok(copy, "the row menu must offer Copy reference");
+  await copy.click({}, menu.cx);
+  await menu.settle();
+  await h.settle();
+
+  assert.deepEqual([...h.clipboard, ...menu.clipboard], ["Read Waystation observation obs-2"]);
+  assert.equal(h.invocations.length, before, "copying from the list must not fetch detail or write the store");
+  assert.deepEqual([...h.calls, ...menu.calls], [popup], "only the menu overlay may open");
+});
+
 test("The Creations section no longer contains an Observation action", async () => {
   const h = await observationHost();
   const spaces = await host({ ...h.state, creationProps: { part: "spaces",

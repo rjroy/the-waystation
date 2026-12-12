@@ -8,6 +8,10 @@ const PROMOTE = "Promote to issue";
 const CLOSE = "Close observation";
 export const OBSERVATIONS_CHANGED = "waystation.observations.changed";
 
+export function copyObservationReference(id, cx) {
+  cx.write_to_clipboard(`Read Waystation observation ${id}`);
+}
+
 function signalObservationChange() {
   // This is just an invalidation marker. No note or store information leaves
   // the view or gets persisted as Herdr shared state.
@@ -190,7 +194,7 @@ export class Observations {
 
   copyReference(scope, detail, cx) {
     if (!this.current(scope, detail) || detail?.loading || !detail?.record) return;
-    cx.write_to_clipboard(`Read Waystation observation ${detail.record.id}`);
+    copyObservationReference(detail.record.id, cx);
     this.copiedReference = detail;
     cx.notify();
   }
