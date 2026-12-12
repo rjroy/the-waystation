@@ -14,6 +14,8 @@ The command shims `waystation`, `waystation-backup` and `waystation-migrate` shi
 
 For an operator-managed Linux user service, CLI, OpenCode plugin, and Herdr profile from a versioned artifact, see the [standalone installer](docs/waystation-installer.md).
 
+For the focused CI suite, local artifact build and smoke test, and GitHub publication, see the [release runbook](docs/waystation-release.md).
+
 ## Development
 
 Develop against the suite. It loads the working tree itself, drives a real OpenCode host and a real terminal, and keeps its own store. Nothing is released, nothing deployed, nothing shared:
