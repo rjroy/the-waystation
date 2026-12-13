@@ -67,7 +67,7 @@ async function dispatch(operation, params, env) {
       ? { ...inventory, configuredProject } : inventory;
   }
   const [resource, action] = operation.split(".");
-  if (resource === "creation") return creationRequest(action, params, env);
+  if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
   return serviceWick(action, params, env);
 }

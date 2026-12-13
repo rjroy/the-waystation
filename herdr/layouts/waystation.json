@@ -174,7 +174,7 @@
       "kind": "choice",
       "label": "Space marks",
       "description": "How spaces are marked in the sidebar.",
-      "default": "letter",
+      "default": "icon",
       "choices": [
         {
           "value": "color",
@@ -183,6 +183,10 @@
         {
           "value": "letter",
           "label": "Letter"
+        },
+        {
+          "value": "icon",
+          "label": "Icon"
         }
       ]
     },

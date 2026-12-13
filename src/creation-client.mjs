@@ -87,7 +87,7 @@ function verifyRoute({ machine, systemId, local }) {
 }
 
 // The source is fixed; the observed folder is passed as argv, never as code.
-// Inspect on the target so only the canonical identity leaves that machine.
+// Inspect on the target to get the canonical Git identity and worktree root.
 const probe = `
 const { spawnSync } = require("node:child_process");
 const { accessSync, constants, statSync } = require("node:fs");
@@ -166,7 +166,7 @@ function inspect(folder, { machine, systemId }) {
   if (pathKind(value.root) !== pathKind(folder) || !isCanonicalGitHubRepository(value.origin)) {
     throw new Error("Checkout root or GitHub origin is invalid");
   }
-  return value.origin;
+  return { repository: value.origin, root: value.root };
 }
 
 const parameters = new Map([
@@ -196,15 +196,15 @@ function validate(operation, params) {
 function verifyTarget(folder, machine, systemId) {
   try {
     const route = selectRoute({ machine, systemId });
-    const repository = inspect(folder, route);
+    const checkout = inspect(folder, route);
     verifyRoute(route);
-    return { route, repository };
+    return { route, ...checkout };
   } catch (cause) {
     throw Object.assign(new Error(cause.message, { cause }), { code: "verification_failed" });
   }
 }
 
-export async function creationRequest(operation, params, env = process.env) {
+export async function creationRequest(operation, params, env = process.env, { includeRoot = false } = {}) {
   requireServiceConfig(env);
   const scope = env.WAYSTATION_PROJECT;
   validate(operation, params);
@@ -216,13 +216,13 @@ export async function creationRequest(operation, params, env = process.env) {
     const catalog = routes();
     const machine = routeFor(catalog, systemId);
     const route = { machine, systemId, local: catalog.local };
-    if (inspect(folder, route) !== repository) throw new Error("Checkout GitHub origin changed");
+    if (inspect(folder, route).repository !== repository) throw new Error("Checkout GitHub origin changed");
     verifyRoute(route);
     return { project, systemId, folder, machine, ...(projectName === undefined ? {} : { projectName }) };
   }
 
   const { folder, machine = null, systemId } = params;
-  const { route, repository } = verifyTarget(folder, machine, systemId);
+  const { route, repository, root } = verifyTarget(folder, machine, systemId);
   const reply = await serviceCreation(operation, operation === "remember"
     ? { ...scoped, repository, systemId: route.systemId, folder }
     : { ...scoped, repository }, env);
@@ -233,7 +233,7 @@ export async function creationRequest(operation, params, env = process.env) {
       code: "write_outcome_unknown",
     });
   }
-  return reply;
+  return includeRoot && operation === "identify" ? { ...reply, root } : reply;
 }
 
 export const creationUsage = "Usage: waystation creation list | " +

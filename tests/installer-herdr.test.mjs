@@ -18,7 +18,7 @@ const modFiles = {
   ],
   "waystation-creations": [
     "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
-    "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
+    "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
 };
@@ -259,6 +259,34 @@ test("leaves a matching configured profile byte-for-byte unchanged", (t) => {
   // Use different JSON formatting to distinguish correctness from byte equality for layouts.
   write(f.target(layoutPath), JSON.stringify(live));
   assert.deepEqual(f.plan({ waystationService: f.waystationService }), []);
+});
+
+test("upgrades the Space marks schema without rewriting saved preferences or layout customizations", (t) => {
+  const f = fixture(t);
+  const legacyMarks = {
+    kind: "choice", label: "Space marks", default: "letter",
+    choices: [{ value: "color", label: "Color" }, { value: "letter", label: "Letter" }],
+  };
+  const packagedMarks = { ...legacyMarks, default: "icon",
+    choices: [...legacyMarks.choices, { value: "icon", label: "Icon" }] };
+  write(f.source(layoutPath), json({ ...f.packaged, options: { space_marks: packagedMarks } }));
+  const live = structuredClone(f.packaged);
+  live.options = { space_marks: legacyMarks, local_toggle: { kind: "toggle", label: "Mine", default: true } };
+  live.title = "Custom profile";
+  findNode(live, "wick").size.px = 94;
+  f.installed(live);
+  const settings = {
+    layouts: { waystation: { space_marks: "color" }, main: { space_marks: "letter" } },
+  };
+  write(f.target("settings.json"), json(settings));
+
+  const changes = f.plan();
+  assert.deepEqual(changes.map(({ path }) => path), [f.target(layoutPath)]);
+  const expected = { ...live, options: { ...live.options, space_marks: packagedMarks } };
+  assert.deepEqual(JSON.parse(bytes(changes[0].after)), expected);
+  assert.deepEqual(JSON.parse(readFileSync(f.target("settings.json"))), settings);
+  write(f.target(layoutPath), json(expected));
+  assert.deepEqual(f.plan(), [], "an already upgraded schema does not need a second rewrite");
 });
 
 test("repoints a previously configured client to the approved release without retaining stale authority", (t) => {

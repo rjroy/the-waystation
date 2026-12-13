@@ -234,6 +234,11 @@ export function creationClient(service, current) {
       projectName: displayProjectName(data.projectName),
     };
   };
+  const identifyCheckout = async (folder, route, timeout = 2_000) => {
+    const { project, root } = await ask("creation.identify", target(folder, route), { timeout });
+    if (!await allowsProject(project)) throw new Error("Invalid checkout identity.");
+    return { project, root: folderOn(root, route.machine) && drivePath.test(root) === drivePath.test(folder) ? root : null };
+  };
   return {
     list: async () => (await listWithNames()).rows,
     listWithNames,
@@ -241,11 +246,8 @@ export function creationClient(service, current) {
     rememberWithName,
     resolve: async linked => (await resolveWithName(linked)).row,
     resolveWithName,
-    async identify(folder, route, timeout = 2_000) {
-      const { project } = await ask("creation.identify", target(folder, route), { timeout });
-      if (!await allowsProject(project)) throw new Error("Invalid checkout identity.");
-      return project;
-    },
+    identify: async (folder, route, timeout) => (await identifyCheckout(folder, route, timeout)).project,
+    identifyCheckout,
   };
 }
 

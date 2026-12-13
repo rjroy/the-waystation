@@ -2,12 +2,14 @@
 // This is a description-level mod host, not a replacement for a native render.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const profile = "/fixture/herdr-profile";
 const layout = JSON.parse(await readFile(resolve(root, "layouts/waystation.json"), "utf8"));
 function find(node, id) {
   return node.id === id ? node : node.children?.map(n => find(n, id)).find(Boolean);
@@ -42,6 +44,14 @@ test("the Waystation layout binds its own header and activity mods", () => {
   assert.equal(find(layout, "sidebar-footer")?.content?.mod, "sheet-side");
 });
 
+test("Space marks defaults to Icon and keeps Color and Letter choices", () => {
+  const marks = layout.options.space_marks;
+  assert.equal(marks.kind, "choice");
+  assert.equal(marks.default, "icon");
+  assert.deepEqual(Object.fromEntries(marks.choices.map(({ value, label }) => [value, label])),
+    { color: "Color", letter: "Letter", icon: "Icon" });
+});
+
 test("the dividers above Observations and What's next? resize their fixed panels", () => {
   for (const id of ["observations", "wick"]) {
     const parent = findParent(layout, id);
@@ -62,7 +72,8 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 });
 
 function makeElement() {
-  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null,
+  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
+    boxSize: null,
     tabStop: false, focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
@@ -80,6 +91,7 @@ function makeElement() {
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
+        if (key === "size") target.boxSize = args[0];
         if (key === "selectable") target.isSelectable = args[0] ?? true;
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
@@ -197,13 +209,16 @@ async function host(state, target = mod) {
     closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
+    appHome: () => profile,
+    readTextFile: async (path, options) => state.readTextFile?.(path, options) ?? null,
+    writeTextFile: async (path, value, expected) => state.writeTextFile(path, value, expected),
     hc: args => state.hc?.(args) ?? null,
     keys: () => [],
     updates: () => ({ app: {}, mode: "" }),
     watchFolder: () => null,
   };
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
-    v_flex: makeElement, image: makeElement,
+    v_flex: makeElement, image: path => { const element = makeElement(); element.imagePath = path; return element; },
     svg: path => { const element = makeElement(); element.svgPath = path; return element; },
     Button: { new: makeElement },
     TextView: {
@@ -233,7 +248,7 @@ async function host(state, target = mod) {
     }
     return sources.get(path);
   }
-  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui }).map(([name, exports]) =>
+  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui, crypto: { createHash } }).map(([name, exports]) =>
     [name, new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context, identifier: name })]));
@@ -892,7 +907,7 @@ function remembers(h, folder) {
 function identifyLocalOrchard(openFolder = repo.folder) {
   return ({ folder, machine, systemId }) =>
     folder === openFolder && machine === null && systemId === repo.systemId
-      ? serviceResult({ project: repo.project })
+      ? serviceResult({ project: repo.project, root: repo.folder })
       : serviceError("unregistered", "The live directory is not this registered repository.");
 }
 
@@ -1218,6 +1233,7 @@ test("Multiline core observation opens read-only and can be closed without rewri
 async function creationsHost({
   service = linuxService, checkouts = [], remote = [], known, resolveCheckout, rememberCheckout, identifyCheckout,
   window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [], projectNames,
+  layoutOptions = { space_marks: "letter" }, readTextFile, writeTextFile,
 } = {}) {
   const invocations = [];
   const configured = withService(service);
@@ -1245,7 +1261,7 @@ async function creationsHost({
     agents: [], terminals: [], panes: [],
     spaces: [nativeSpace("Ordinary shell", "/scratch"), ...initialSpaces],
     machines: [{ name: null, layout: "ready" }, ...remote.map(({ name }) => ({ name, layout: "ready" }))],
-    remote, window, now, storage,
+    remote, window, now, storage, layoutOptions, readTextFile, writeTextFile,
     hc: args => {
       switch ([...args].filter(arg => arg !== "--json").join(" ")) {
         case "server status": return json({ core: { id: localId, name: "workstation" } });
@@ -1907,7 +1923,7 @@ async function observationWithFocusedCheckout({ checkouts, inspection, service =
     checkouts, service,
     identifyCheckout: () => {
       if (inspection === "unavailable") return serviceError("unavailable", "Checkout inspection failed");
-      return serviceResult({ project: inspection === "replacement" ? "mill" : repo.project });
+       return serviceResult({ project: inspection === "replacement" ? "mill" : repo.project, root: repo.folder });
     },
   });
   const pane = { tab: "tab-focus", pane: "pane-focus", terminal: "t1", cwd: repo.folder, focused: true };
@@ -2114,7 +2130,7 @@ test("Creations re-identifies a live Windows directory before using its saved pr
   const h = await creationsHost({
     checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     initialSpaces: [nativeSpace("windows-current", windowsRepo.folder, alias, { name: "Windows shell" })],
-    identifyCheckout: () => serviceResult({ project: current.project }),
+    identifyCheckout: () => serviceResult({ project: current.project, root: current.folder }),
     rememberCheckout: params => {
       assert.deepEqual(params, target);
       if (!checkouts.some(row => row.project === current.project)) checkouts.push(current);
@@ -2143,7 +2159,7 @@ test("Creations re-identifies an open Space when an authority refresh removes it
     initialSpaces: [nativeSpace("refreshing-checkout", repo.folder, null, { name: "Continuously open checkout" })],
     identifyCheckout: params => {
       assert.deepEqual(params, target);
-      return serviceResult({ project });
+      return serviceResult({ project, root: repo.folder });
     },
     rememberCheckout: params => {
       assert.deepEqual(params, target);
@@ -2187,7 +2203,7 @@ test("Creations deduplicates Windows drive-letter and separator spellings withou
       nativeSpace("windows-equivalent", equivalent, alias),
       nativeSpace("windows-different", different, alias),
     ],
-    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    identifyCheckout: ({ folder }) => serviceResult({ project: windowsRepo.project, root: folder }),
     rememberCheckout: ({ folder, systemId }) => {
       // The service persists exact spellings; deduplication belongs to discovery.
       const row = { project: windowsRepo.project, folder, systemId };
@@ -2221,7 +2237,7 @@ test("Creations accepts the authority's first Windows spelling for a live direct
   const h = await creationsHost({
     checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     initialSpaces: [nativeSpace("windows-primary", folder, alias, { name: "Windows checkout" })],
-    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    identifyCheckout: ({ folder }) => serviceResult({ project: windowsRepo.project, root: folder }),
     rememberCheckout: params => {
       assert.ok([folder, variant].includes(params.folder));
       assert.equal(params.machine, alias);
@@ -2736,6 +2752,256 @@ test("Creations retains the native letter and color when a checkout closes and t
   remounted.state.layout = rail;
   const folded = actionableRows(remounted.view.render(), repo.project)[0];
   assert.equal(glyphFill(folded, "S"), "#7461e0", "the same persisted mark identifies the folded reopen action");
+});
+
+const orchardIconPath = `${repo.folder}/.waystation/icon.svg`;
+const orchardIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12" viewBox="0 0 24 12">
+  <rect x="1" y="1" width="10" height="10" fill="#d16c31"/>
+  <circle cx="18" cy="6" r="5" fill="#227e96" opacity=".6"/>
+</svg>`;
+
+async function projectMarkHost(readIcon, spaceMarks, {
+  failStage = false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
+} = {}) {
+  const reads = [];
+  const writes = [];
+  const files = new Map();
+  const h = await creationsHost({
+    checkouts: [checkout],
+    identifyCheckout: ({ folder, machine, systemId }) =>
+      folder === checkout.folder && machine === null && systemId === checkout.systemId
+        ? serviceResult({ project: currentProject(), root: repo.folder })
+        : serviceError("unregistered", "The live directory is not this registered repository."),
+    initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, null, { name: "Shell identity" })] : [],
+    resolveCheckout: () => serviceResult({ ...checkout, machine: null }),
+    layoutOptions: spaceMarks === undefined ? {} : { space_marks: spaceMarks },
+    readTextFile(path, options) {
+      if (path !== orchardIconPath) return files.get(path) ?? null;
+      reads.push(options?.on ?? null);
+      return readIcon();
+    },
+    writeTextFile(path, value, expected) {
+      writes.push(path);
+      if (failStage || (files.get(path) ?? null) !== expected) throw new Error("Could not stage the icon");
+      files.set(path, value);
+      return null;
+    },
+  });
+  h.state.shared = { "space.colors": { "marked-id": "ansi5" } };
+  return { ...h, reads, writes, files };
+}
+
+function orchardRow(tree) {
+  const rows = actionableRows(tree, repo.project);
+  assert.equal(rows.length, 1, "expected exactly one actionable orchard row");
+  return rows[0];
+}
+
+const markImages = row => elements(row, node => typeof node.imagePath === "string");
+
+function stagedMark(h, row) {
+  const images = markImages(row);
+  assert.equal(images.length, 1, "use a full-color image, not a theme-tinted SVG mask");
+  const [{ imagePath: path, boxSize }] = images;
+  assert.equal(boxSize, 18, "the icon fits the existing mark dimensions");
+  assert.ok(!path.startsWith("/") && !path.includes(":") && !path.split("/").includes(".."),
+    "the native image source is a profile-relative asset");
+  const content = h.files.get(`${profile}/${path}`);
+  assert.ok(content, "the rendered asset contains the bytes staged in the profile");
+  return { path, content };
+}
+
+function foldProjectMarks(h) {
+  const rail = structuredClone(h.state.layout);
+  const sidebar = find(rail, "sidebar");
+  sidebar.size.px = sidebar.min;
+  h.state.layout = rail;
+}
+
+test("Space marks uses the repository SVG by default in open, closed, and folded rows", async () => {
+  const h = await projectMarkHost(() => orchardIcon);
+  const live = orchardRow(await visit(h, 2));
+  assert.ok(h.reads.length > 0 && h.reads.every(on => on === null), "read the icon from the checkout's machine");
+  assert.match(text(live), /orchard/);
+  const { path, content } = stagedMark(h, live);
+  const viewport = /^<svg\b[^>]*>/.exec(content)?.[0];
+  assert.match(viewport ?? "", /\bwidth="(\d+(?:\.\d+)?)"[^>]*\bheight="\1"/, "the native image viewport is square");
+  assert.match(viewport, /\bviewBox="0 0 24 12"/);
+  assert.match(viewport, /\bpreserveAspectRatio="xMidYMid meet"/, "the wide artwork is contained, not stretched");
+  assert.ok(content.includes(orchardIcon), "retain both source colors, opacity, and the transparent margins");
+  assert.equal(glyphFill(live, "S"), null);
+
+  foldProjectMarks(h);
+  const liveRail = orchardRow(h.view.render());
+  assert.equal(stagedMark(h, liveRail).path, path);
+  assert.doesNotMatch(text(liveRail), /orchard/, "the folded row keeps its label accessible without displaying it");
+  await h.click(repo.project);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+
+  h.state.spaces = [];
+  const closedRail = orchardRow(await visit(h, 2));
+  assert.equal(stagedMark(h, closedRail).path, path);
+  assert.doesNotMatch(text(closedRail), /orchard/);
+  await h.click(repo.project);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.folder ?? args?.id]),
+    [["space.select", "marked-id"], ["space.new", repo.folder]], "the folded icon still opens the exact checkout");
+});
+
+test("Space marks respects explicit Color and Letter even when a repository icon exists", async t => {
+  for (const mode of ["color", "letter"]) {
+    await t.test(mode, async () => {
+      const h = await projectMarkHost(() => orchardIcon, mode);
+      const expanded = orchardRow(await visit(h, 2));
+      foldProjectMarks(h);
+      const folded = orchardRow(h.view.render());
+      for (const [row, dotSize] of [[expanded, 9], [folded, 12]]) {
+        assert.equal(markImages(row).length, 0);
+        assert.equal(glyphFill(row, "S"), mode === "letter" ? "#7461e0" : null);
+        if (mode === "color") {
+          assert.equal(elements(row, node => node.boxSize === dotSize && node.fill === "ansi5").length, 1,
+            "explicit Color keeps the existing theme-colored dot");
+        }
+      }
+    });
+  }
+});
+
+test("Space marks uses the verified worktree root for Open and Closed without changing the reopen folder", async t => {
+  const checkout = { ...repo, folder: `${repo.folder}/src` };
+  for (const startsOpen of [true, false]) {
+    await t.test(startsOpen ? "Open Space" : "Closed checkout", async () => {
+      const h = await projectMarkHost(() => orchardIcon, "icon", { checkout, startsOpen });
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(operationCalls(h, "creation.identify").some(({ params }) =>
+        params.folder === checkout.folder && params.systemId === checkout.systemId));
+      assert.ok(stagedMark(h, row).content.includes(orchardIcon));
+      await h.click(repo.project);
+      assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.folder ?? args?.id]),
+        [startsOpen ? ["space.select", "marked-id"] : ["space.new", checkout.folder]]);
+    });
+  }
+});
+
+test("Space marks clears a Closed icon when the saved folder belongs to a different project", async () => {
+  let project = repo.project;
+  const h = await projectMarkHost(() => project === repo.project ? orchardIcon
+    : orchardIcon.replace("#d16c31", "#121212"), "icon", { startsOpen: false, currentProject: () => project });
+  stagedMark(h, orchardRow(await visit(h, 2)));
+
+  project = "mill";
+  await h.tick(60_000);
+  const row = orchardRow(await visit(h, 2));
+  assert.equal(markImages(row).length, 0, "history cannot lend its project label to the new repository's artwork");
+  assert.equal(h.writes.length, 1, "the now-unmatched repository artwork was not staged");
+  assert.ok(glyphFill(row, "O"), "the historical row retains a Letter fallback");
+});
+
+const svgWith = content => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">${content}</svg>`;
+
+test("Space marks falls back to Letter for missing, unreadable, or unsafe repository SVG", async t => {
+  for (const [name, readIcon] of [
+    ["absent", () => null],
+    ["read failure", () => { throw new Error("Icon file is unreadable"); }],
+    ["malformed XML", () => orchardIcon.replace("</svg>", "</wrong>")],
+    ["not SVG", () => "not an SVG image"],
+    ["invalid path geometry", () => svgWith('<path d="invalid"/>')],
+    ["invalid rectangle geometry", () => svgWith('<rect width="oops" height="10"/>')],
+    ["invalid polygon geometry", () => svgWith('<polygon points="oops"/>')],
+    ["invalid polyline geometry", () => svgWith('<polyline points="invalid"/>')],
+    ["invalid line geometry", () => svgWith('<line x2="oops" stroke="black"/>')],
+    ["shape illegally nested in a gradient", () => svgWith('<linearGradient><rect width="12" height="12"/></linearGradient>')],
+    ["script", () => svgWith("<script>void 0</script>")],
+    ["external resource", () => svgWith('<image href="https://image.example.invalid/icon.png" width="24" height="12"/>')],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(readIcon, "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(h.reads.length > 0, "exercise the icon lookup rather than a path that skips it");
+      assert.equal(h.writes.length, 0, "do not stage untrusted or missing content");
+      assert.equal(markImages(row).length, 0);
+      assert.equal(glyphFill(row, "S"), "#7461e0");
+    });
+  }
+});
+
+test("Space marks accepts a gradient in defs referenced by a visible shape", async () => {
+  const gradient = '<defs><linearGradient id="mark"><stop offset="0" stop-color="#d16c31"/>' +
+    '<stop offset="1" stop-color="#227e96"/></linearGradient></defs>';
+  const shape = '<rect width="24" height="12" fill="url(#mark)"/>';
+  const h = await projectMarkHost(() => svgWith(gradient + shape), "icon");
+  const row = orchardRow(await visit(h, 2));
+  assert.ok(stagedMark(h, row).content.includes(gradient + shape), "the local gradient and its consumer survive staging");
+  assert.equal(glyphFill(row, "S"), null);
+});
+
+test("Space marks accepts valid polygon, polyline, and line artwork", async t => {
+  for (const [name, shape] of [
+    ["polygon", '<polygon points="1,10 12,1 23,10" fill="#d16c31"/>'],
+    ["polyline", '<polyline points="1 10 12 1 23 10" fill="none" stroke="#227e96"/>'],
+    ["line", '<line x2="23" y2="10" stroke="black"/>'],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(() => svgWith(shape), "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(stagedMark(h, row).content.includes(shape), "valid geometry survives staging");
+      assert.equal(glyphFill(row, "S"), null);
+    });
+  }
+});
+
+test("Space marks looks up every eligible checkout even when earlier entries are due for refresh", async () => {
+  const checkouts = Array.from({ length: 181 }, (_, n) => ({ ...repo, folder: `${repo.folder}-${n}` }));
+  const folders = new Set(checkouts.map(row => row.folder));
+  const reads = new Map();
+  const h = await creationsHost({
+    checkouts,
+    layoutOptions: { space_marks: "icon" },
+    identifyCheckout: ({ folder }) => folders.has(folder)
+      ? serviceResult({ project: repo.project, root: folder })
+      : serviceError("unregistered", "The live directory is not this registered repository."),
+    readTextFile(path) {
+      const folder = path.slice(0, -"/.waystation/icon.svg".length);
+      if (folders.has(folder)) reads.set(folder, (reads.get(folder) ?? 0) + 1);
+      return null;
+    },
+  });
+  for (let turn = 0; turn < 75; turn++) await h.tick(1_000);
+  assert.ok(reads.get(checkouts[0].folder) > 1, "the clock reached a refresh of previously checked entries");
+  assert.deepEqual(checkouts.filter(({ folder }) => !reads.has(folder)), [],
+    "the expiration of early entries must not starve a first lookup for the tail");
+});
+
+test("Space marks falls back to Letter when a valid icon cannot be staged", async () => {
+  const h = await projectMarkHost(() => orchardIcon, "icon", { failStage: true });
+  const row = orchardRow(await visit(h, 2));
+  assert.ok(h.writes.length > 0, "exercise staging rather than a path that skips it");
+  assert.equal(h.files.size, 0);
+  assert.equal(markImages(row).length, 0);
+  assert.equal(glyphFill(row, "S"), "#7461e0");
+});
+
+test("Space marks refreshes an unchanged, replaced, and removed repository icon", async () => {
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => file, "icon");
+  const original = stagedMark(h, orchardRow(await visit(h, 2)));
+  const previousReads = h.reads.length;
+  await h.tick(60_000);
+  assert.equal(stagedMark(h, orchardRow(await visit(h, 2))).path, original.path);
+  assert.ok(h.reads.length > previousReads, "the still-mounted sidebar rechecks the repository file");
+  assert.equal(h.writes.length, 1, "unchanged content does not rewrite the staged image");
+
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const replacement = stagedMark(h, orchardRow(await visit(h, 2)));
+  assert.notEqual(replacement.path, original.path, "changed content gets a new native image cache key");
+  assert.ok(replacement.content.includes(file), "the new key points to the replacement artwork");
+  assert.equal(h.writes.length, 2);
+
+  file = null;
+  await h.tick(60_000);
+  const row = orchardRow(await visit(h, 2));
+  assert.equal(markImages(row).length, 0);
+  assert.equal(glyphFill(row, "S"), "#7461e0");
 });
 
 test("Creations leaves a rejected discovery as an ordinary native Space", async t => {

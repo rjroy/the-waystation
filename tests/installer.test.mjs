@@ -337,7 +337,7 @@ function stageFixture(t) {
   for (const name of [
     "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js",
     "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js",
-    "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
+    "project-icon.js", "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
   ]) write(join(creations, name), `Fixture file: ${name}\n`);
   for (const name of ["cube", "binoculars", "compass-star"]) {
     write(join(creations, "icons", `${name}.svg`), `<svg id="${name}"/>\n`);

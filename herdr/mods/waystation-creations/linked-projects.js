@@ -4,13 +4,16 @@ import { focused, machines, panes, run, spaces, window } from "herdr";
 import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, projectName, ready, routeFor, routeForAlias,
   ServiceRejection } from "./creation-cli.js";
 import { icon } from "./menus.js";
-import { closedSpaceMark, spaceAppearance, validMarkColor } from "./spaces.js";
+import { loadProjectIcon } from "./project-icon.js";
+import { closedSpaceMark, projectIconsOn, spaceAppearance, validMarkColor } from "./spaces.js";
 
 const OFFLINE = "Can’t verify this machine. Reconnect it and try again.";
 const REFRESH = "Refresh Creations";
 const RETRY_DELAYS = [2_000, 4_000, 8_000, 16_000];
 const DISCOVERY_BATCH = 4;
 const IDENTIFY_INTERVAL = 60_000;
+const ICON_REFRESH = 30_000;
+const ICON_BATCH = 6;
 const MARKS = "creations.marks";
 const CLOSED_FOLDS = "creations.closedFolded";
 
@@ -93,17 +96,79 @@ export class LinkedProjects {
     this.routeRead = 0;
     this.routeEpoch = 0;
     this.routeLoss = new Map();
+    this.icons = new Map();
     this.loadQuietly(cx);
     this.discoveryTimer = cx.timer.every(650, cx => this.discover(cx));
     this.refreshTimer = cx.timer.every(30_000, cx => {
       if (!this.current() || this.busy || this.probing) return;
       this.loadQuietly(cx);
     });
+    this.iconTimer = cx.timer.every(1_000, cx => this.refreshIcons(cx));
   }
 
   cancel() {
     this.discoveryTimer.cancel();
     this.refreshTimer.cancel();
+    this.iconTimer.cancel();
+  }
+
+  async refreshIcons(cx) {
+    if (this.refreshingIcons || !this.current() || !projectIconsOn() || !this.checkouts) return;
+    this.invalidateUnavailableRoutes();
+    for (const key of this.icons.keys()) if (!this.checkouts.has(key)) this.icons.delete(key);
+    const now = Date.now();
+    const due = [];
+    for (const [key, row] of this.checkouts) {
+      const route = routeFor(this.routes, row.systemId);
+      if (!ready(route) || !folderOn(row.folder, route.machine)) continue;
+      const loss = this.routeLoss.get(route.machine);
+      const previous = this.icons.get(key);
+      const retryAt = previous?.row === row && previous.machine === route.machine && previous.loss === loss
+        ? previous.retryAt : 0;
+      if (retryAt <= now) due.push({ key, row, route, loss, previous, retryAt });
+    }
+    if (!due.length) return;
+    // A large inventory may take longer than the refresh period to visit.
+    // First visits and the oldest due entries must outrank refreshed ones.
+    const batch = due.sort((a, b) => a.retryAt - b.retryAt).slice(0, ICON_BATCH);
+    this.refreshingIcons = true;
+    const identities = new Map();
+    try {
+      await Promise.all(batch.map(async ({ key, row, route, loss, previous }) => {
+        const current = () => this.routeCurrent(route, loss) && this.checkouts?.get(key) === row;
+        // History may contain several projects for a reused directory. Only
+        // the project identified on this machine now may display its artwork.
+        const directory = directoryKey(row.folder, route.machine);
+        if (!identities.has(directory)) {
+          identities.set(directory, this.cli.identifyCheckout(row.folder, route, 45_000).catch(() => null));
+        }
+        const identity = await identities.get(directory);
+        if (!current() || !projectIconsOn()) return;
+        let result = { path: null };
+        if (identity?.project === row.project && identity.root) {
+          try { result = await loadProjectIcon(identity.root, route.machine); }
+          catch { result = { path: null, problem: "icon read failed" }; }
+        }
+        if (!current()) return;
+        this.icons.set(key, { row, machine: route.machine, loss, retryAt: Date.now() + ICON_REFRESH, ...result });
+        if (result.problem && previous?.problem !== result.problem) {
+          console.warn(`Waystation project icon (${row.project}): ${result.problem}`);
+        }
+        const shown = previous?.row === row && previous.machine === route.machine && previous.loss === loss
+          ? previous.path : null;
+        if (result.path !== shown) cx.notify();
+      }));
+    } finally {
+      this.refreshingIcons = false;
+    }
+  }
+
+  iconPath(row, key) {
+    if (!projectIconsOn()) return null;
+    const entry = this.icons.get(key);
+    const route = routeFor(this.routes, row.systemId);
+    return entry?.row === row && ready(route) && entry.machine === route.machine &&
+      this.routeLoss.get(route.machine) === entry.loss ? entry.path : null;
   }
 
   loadQuietly(cx) {
@@ -514,7 +579,7 @@ export class LinkedProjects {
           (_e, cx) => this.open(row, cx))
           .tooltip(`${title} · ${system} · ${folder}`).h(narrow ? 26 : 30)
           .when(narrow, el => el.w(32).px(0).justify_center())
-          .child(closedSpaceMark(t, mark))
+          .child(closedSpaceMark(t, mark, this.iconPath(row, key)))
           .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().font_semibold().child(title))));
       });
       return [cell(head), ...entries];
@@ -560,6 +625,7 @@ export class LinkedProjects {
         groups.get(row.systemId).push(row);
         continue;
       }
+      const iconPath = this.iconPath(row, checkoutKey(row));
       const observed = verified.length === 1 ? verified[0] : verified.find(({ space }) => space.active);
       if (observed) {
         const { space } = observed;
@@ -576,7 +642,7 @@ export class LinkedProjects {
         const name = verified.length === 1 ? this.projectNames.get(row.project) : undefined;
         const title = verified.length === 1 ? name ?? row.project : null;
         const select = title && space.machine ? cx => this.selectRemote(row, space.id, cx) : null;
-        live.set(space.id, { title, name, select });
+        live.set(space.id, { title, name, select, iconPath });
       }
     }
     if (marksChanged) {

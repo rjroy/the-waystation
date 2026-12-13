@@ -58,7 +58,7 @@ function writeHerdrPayload(dir) {
     ],
     "waystation-creations": [
       "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
-      "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
+      "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
       "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
     ],
   };

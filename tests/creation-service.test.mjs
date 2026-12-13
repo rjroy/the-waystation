@@ -447,7 +447,11 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
   const identify = { folder: f.childFolder, machine: null, systemId: "linux-core" };
   const identifyArgs = ["identify", "--folder", identify.folder, "--system-id", identify.systemId];
   assert.deepEqual(await json(f.command(identifyArgs)), { project: "alpha" });
-  ok(await f.invoke("creation.identify", identify), { project: "alpha" });
+  const beforeIdentify = f.requests.length;
+  ok(await f.invoke("creation.identify", identify), { project: "alpha", root: f.alphaRow.folder });
+  assert.deepEqual(f.requests.slice(beforeIdentify).map(({ method, path, body }) => ({ method, path, body })), [
+    { method: "POST", path: "/v1/creation/identify", body: { repository: alphaOrigin } },
+  ], "the Git root is local adapter output, not part of the authority request");
   denied(await f.invoke("creation.identify", identify, "beta"));
   await clientError(f.command(identifyArgs, "beta"));
 
@@ -822,7 +826,7 @@ test("remember preserves observed directories across clients and resolves using 
   const localRow = { ...f.alphaRow, folder: local.folder };
   const remoteRow = { ...f.remoteRow, folder: remote.folder };
   ok(await f.other("creation.list", {}), { checkouts: [] });
-  ok(await f.invoke("creation.identify", local), { project: "alpha" });
+  ok(await f.invoke("creation.identify", local), { project: "alpha", root: f.alphaRow.folder });
   ok(await f.other("creation.list", {}), { checkouts: [] });
 
   denied(await f.invoke("creation.remember", local, "beta"));
@@ -940,7 +944,7 @@ test("the service merges Windows drive and separator variants across clients wit
 test("remote verification passes the observed folder as data, not as the probe working directory", { timeout: 30000 }, async (t) => {
   const f = await fixture(t);
   ok(await f.invoke("creation.identify", { folder: windowsChild, machine: "workstation", systemId: "windows-core" }),
-    { project: "alpha" });
+    { project: "alpha", root: windowsRoot });
   ok(await f.other("creation.resolve", { project: "alpha", systemId: "windows-core", folder: windowsRoot }),
     { ...f.remoteRow, machine: "windows-at-desk" });
   const probes = f.remoteProbes();
@@ -965,7 +969,8 @@ test("remember requires application writes while creation reads remain available
   assert.deepEqual(response, { status: 403, body: { error: "write_disabled" } });
   const rejected = await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha");
   denied(rejected);
-  ok(await f.invoke("creation.identify", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"), { project: "alpha" });
+  ok(await f.invoke("creation.identify", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"),
+    { project: "alpha", root: f.alphaRow.folder });
   ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }), { ...f.alphaRow, machine: null });
   f.noSideEffects();
   denied(rejected, "writes_disabled");
@@ -1077,7 +1082,7 @@ test("the adapter does not retry a committed remember when confirmation is repla
 test("the adapter reports a refused connection as unreachable, not as an uncertain remember write", { timeout: 30000 }, async (t) => {
   const f = await fixture(t, { seedMappings: false });
   const params = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
-  ok(await f.invoke("creation.identify", params, "alpha"), { project: "alpha" });
+  ok(await f.invoke("creation.identify", params, "alpha"), { project: "alpha", root: windowsRoot });
   const probeCount = f.remoteProbes().length;
   const requests = [...f.requests];
   const { hostname, port } = new URL(f.tls.url);
@@ -1109,7 +1114,7 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
     { folder: `${windowsRoot}\\src`, machine: "workstation", systemId: "windows-core" }, "alpha");
   ok(await resolveLocal(), { ...f.alphaRow, machine: null });
   ok(await resolveRemote(), { ...f.remoteRow, machine: "workstation" });
-  ok(await identifyRemote(), { project: "alpha" });
+  ok(await identifyRemote(), { project: "alpha", root: windowsRoot });
   denied(await identifyLocal("other-core"));
 
   const betaRecord = join(f.store, "projects", "beta.md");
@@ -1123,7 +1128,7 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
   denied(await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"));
   denied(await resolveLocal());
   writeFileSync(betaRecord, original);
-  ok(await identifyLocal(), { project: "alpha" });
+  ok(await identifyLocal(), { project: "alpha", root: f.alphaRow.folder });
 
   const alphaRecord = join(f.store, "projects", "alpha.md");
   const registered = readFileSync(alphaRecord, "utf8");
