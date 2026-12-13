@@ -43,6 +43,17 @@ export function serviceMode(env = process.env) {
   return mode === "service" || hasUrl;
 }
 
+export function requireLocalCommandConfig(command, env = process.env) {
+  if (!serviceMode(env)) return;
+  if (env.WAYSTATION_MODE === "service") {
+    throw new Error(`${command} require local authority and are unavailable with WAYSTATION_MODE=service`);
+  }
+  // An HTTPS URL can coexist with an explicit store, but must not imply one.
+  if (!env.WAYSTATION_STORE?.trim()) {
+    throw new Error(`${command} require an explicit WAYSTATION_STORE when WAYSTATION_URL is set`);
+  }
+}
+
 function serviceConfig(env) {
   serviceMode(env);
   if (env.WAYSTATION_MODE === "local") {

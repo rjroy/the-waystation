@@ -82,8 +82,9 @@ function snapshot(path) {
   });
 }
 
-test("stage rehearses a real import with deterministic IDs, links, notes and reservations", (t) => {
+test("migration previews and stages a real import with both the local store and HTTPS configured", (t) => {
   const f = fixture(t);
+  const both = { ...f, env: { ...f.env, WAYSTATION_URL: "https://127.0.0.1:1" } };
   const lines = exportLines(f, [
     { _type: "issue", id: "old-parent", title: "Parent", status: "open", priority: 1, issue_type: "epic", notes: "Parent notes\né" },
     { _type: "issue", id: "old-block", title: "Blocker", status: "closed", priority: 4, issue_type: "task" },
@@ -94,9 +95,14 @@ test("stage rehearses a real import with deterministic IDs, links, notes and res
     { _type: "mystery", id: "unknown", payload: "retain me" },
   ]);
   const before = [snapshot(f.live), snapshot(f.repo), snapshot(f.sourceDir)];
-  const preview = success(command(f, process.execPath, [migrate, "--project", "alpha", f.file]));
+  const preview = success(command(both, process.execPath, [migrate, "--project", "alpha", f.file]));
   assert.equal(existsSync(f.stage), false, "default invocation must remain read-only");
-  const report = success(stage(f));
+  const nested = join(f.live, "candidate");
+  const overlapping = stage(both, nested);
+  assert.notEqual(overlapping.status, 0);
+  assert.match(overlapping.stderr, /protected store/i);
+  assert.equal(existsSync(nested), false);
+  const report = success(stage(both));
   assert.ok(Array.isArray(report.records));
   assert.ok(Array.isArray(report.unmapped));
   const mapped = new Map(report.records.map((record) => [record.original_id, record]));
