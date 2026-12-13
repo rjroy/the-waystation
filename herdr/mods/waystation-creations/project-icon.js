@@ -22,6 +22,19 @@ const pathArgs = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
 
 const descriptive = name => name === "title" || name === "desc";
 
+function safeLabel(value) {
+  // XML predefined entities and valid numeric references remain plain text.
+  for (const [token, code] of value.matchAll(/&(?:amp|lt|gt|quot|apos|#(x[0-9a-fA-F]+|[0-9]+));|[<&\uD800-\uDFFF]/gu)) {
+    if (token.length === 1) return false;
+    if (code) {
+      const n = code.startsWith("x") ? Number.parseInt(code.slice(1), 16) : Number(code);
+      if (!(n === 9 || n === 10 || n === 13 || (n >= 0x20 && n <= 0xd7ff) ||
+          (n >= 0xe000 && n <= 0xfffd) || (n >= 0x10000 && n <= 0x10ffff))) return false;
+    }
+  }
+  return true;
+}
+
 function allowsChild(parent, child) {
   if (!parent) return child === "svg";
   if (child === "svg" || descriptive(parent) || parent === "stop") return false;
@@ -122,6 +135,7 @@ function squareSvg(source) {
   const attr = /[ \t\r\n]+([a-zA-Z][\w-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')/y;
   const end = /[ \t\r\n]*(\/?)>/y;
   const stack = [];
+  const unresolvedReferences = new Set();
   let viewport;
   let drawable = false;
   for (let at = 0; at < xml.length;) {
@@ -163,6 +177,14 @@ function squareSvg(source) {
       if (attrs.has(key)) return false;
       if (key === "xmlns") {
         if (parent || value !== "http://www.w3.org/2000/svg") return false;
+      } else if (!parent && key === "role") {
+        if (value !== "img") return false;
+      } else if (!parent && key === "aria-label") {
+        if (!safeLabel(value)) return false;
+      } else if (!parent && (key === "aria-labelledby" || key === "aria-describedby")) {
+        const refs = value.split(/[ \t\r\n]+/).filter(Boolean);
+        if (!refs.length || !refs.every(id => /^[a-zA-Z0-9_.-]+$/.test(id))) return false;
+        for (const id of refs) unresolvedReferences.add(id);
       } else if (!attributes.has(key) || !/^[a-zA-Z0-9#%.,()+ \t\r\n_-]*$/.test(value) ||
           (/url/i.test(value) && !(paint.has(key) && /^url\(#[\w-]+\)$/.test(value)))) {
         return false;
@@ -173,6 +195,7 @@ function squareSvg(source) {
     end.lastIndex = at;
     const match = end.exec(xml);
     if (!match) return false;
+    if (attrs.has("id")) unresolvedReferences.delete(attrs.get("id"));
     if (!parent) {
       const intrinsic = attrs.has("viewBox") ? viewBoxDimensions(attrs.get("viewBox")) : [];
       if (!attrs.has("xmlns") || intrinsic === null) return false;
@@ -192,7 +215,7 @@ function squareSvg(source) {
     }
     at = end.lastIndex;
   }
-  if (!viewport || stack.length || !drawable) return false;
+  if (!viewport || stack.length || !drawable || unresolvedReferences.size) return false;
   // The native image loader uses the source's aspect ratio for its raster.
   // A square outer viewport contains the unmodified art without forcing
   // its own viewBox (or nondefault preserveAspectRatio) to stretch.

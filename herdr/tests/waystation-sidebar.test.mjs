@@ -2911,6 +2911,8 @@ test("Space marks falls back to Letter for missing, unreadable, or unsafe reposi
     ["invalid line geometry", () => svgWith('<line x2="oops" stroke="black"/>')],
     ["shape illegally nested in a gradient", () => svgWith('<linearGradient><rect width="12" height="12"/></linearGradient>')],
     ["script", () => svgWith("<script>void 0</script>")],
+    ["event handler on an accessible root", () => svgWith('<title id="a5-title">Orchard</title><rect width="24" height="12"/>')
+      .replace("<svg ", '<svg role="img" aria-labelledby="a5-title" onclick="void 0" ')],
     ["external resource", () => svgWith('<image href="https://image.example.invalid/icon.png" width="24" height="12"/>')],
   ]) {
     await t.test(name, async () => {
@@ -2920,6 +2922,23 @@ test("Space marks falls back to Letter for missing, unreadable, or unsafe reposi
       assert.equal(h.writes.length, 0, "do not stage untrusted or missing content");
       assert.equal(markImages(row).length, 0);
       assert.equal(glyphFill(row, "S"), "#7461e0");
+    });
+  }
+});
+
+test("Space marks accepts an accessible SVG root with a title and description", async t => {
+  const metadata = '<title id="a5-title">Orchard</title><desc id="a5-description">A two-color orchard mark.</desc>';
+  for (const [name, aria] of [
+    ["title and description references", 'aria-labelledby="a5-title a5-description"'],
+    ["plain label and description reference", 'aria-label="Orchard &amp; grafting tools" aria-describedby="a5-description"'],
+  ]) {
+    await t.test(name, async () => {
+      const source = svgWith(metadata + '<rect width="24" height="12" fill="#d16c31"/>')
+        .replace("<svg ", `<svg role="img" ${aria} `);
+      const h = await projectMarkHost(() => source, "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(stagedMark(h, row).content.includes(source), "retain the safe accessibility metadata and artwork");
+      assert.equal(glyphFill(row, "S"), null);
     });
   }
 });
