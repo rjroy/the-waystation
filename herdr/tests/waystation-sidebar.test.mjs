@@ -2761,19 +2761,26 @@ const orchardIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="
 </svg>`;
 
 async function projectMarkHost(readIcon, spaceMarks, {
-  failStage = false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
+  failStage = () => false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
+  identifyError = () => null, remote, known, rememberCheckout, onMachineList,
 } = {}) {
   const reads = [];
   const writes = [];
   const files = new Map();
+  const machine = remote?.name ?? null;
   const h = await creationsHost({
-    checkouts: [checkout],
-    identifyCheckout: ({ folder, machine, systemId }) =>
-      folder === checkout.folder && machine === null && systemId === checkout.systemId
-        ? serviceResult({ project: currentProject(), root: repo.folder })
-        : serviceError("unregistered", "The live directory is not this registered repository."),
-    initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, null, { name: "Shell identity" })] : [],
-    resolveCheckout: () => serviceResult({ ...checkout, machine: null }),
+    checkouts: [checkout], known, rememberCheckout, onMachineList,
+    remote: remote ? [remote] : [],
+    identifyCheckout: ({ folder, machine: on, systemId }) => {
+      if (folder !== checkout.folder || on !== machine || systemId !== checkout.systemId) {
+        return serviceError("unregistered", "The live directory is not this registered repository.");
+      }
+      const code = identifyError();
+      return code ? serviceError(code, "Could not identify the checkout.")
+        : serviceResult({ project: currentProject(), root: repo.folder });
+    },
+    initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, machine, { name: "Shell identity" })] : [],
+    resolveCheckout: () => serviceResult({ ...checkout, machine }),
     layoutOptions: spaceMarks === undefined ? {} : { space_marks: spaceMarks },
     readTextFile(path, options) {
       if (path !== orchardIconPath) return files.get(path) ?? null;
@@ -2782,7 +2789,7 @@ async function projectMarkHost(readIcon, spaceMarks, {
     },
     writeTextFile(path, value, expected) {
       writes.push(path);
-      if (failStage || (files.get(path) ?? null) !== expected) throw new Error("Could not stage the icon");
+      if (failStage() || (files.get(path) ?? null) !== expected) throw new Error("Could not stage the icon");
       files.set(path, value);
       return null;
     },
@@ -2794,6 +2801,19 @@ async function projectMarkHost(readIcon, spaceMarks, {
 function orchardRow(tree) {
   const rows = actionableRows(tree, repo.project);
   assert.equal(rows.length, 1, "expected exactly one actionable orchard row");
+  return rows[0];
+}
+
+function closedProjectRow(tree, checkout) {
+  const rows = elements(tree, row => row.click && row.label?.startsWith(`Open ${checkout.project} on `) &&
+    row.label.endsWith(` in ${checkout.folder}`));
+  assert.equal(rows.length, 1, "expected exactly one Closed action for the saved checkout");
+  return rows[0];
+}
+
+function markedOpenRow(tree) {
+  const rows = actionableRows(tree, "Shell identity").filter(row => row.down.right);
+  assert.equal(rows.length, 1, "expected exactly one Open row for the native Space");
   return rows[0];
 }
 
@@ -2991,12 +3011,303 @@ test("Space marks looks up every eligible checkout even when earlier entries are
 });
 
 test("Space marks falls back to Letter when a valid icon cannot be staged", async () => {
-  const h = await projectMarkHost(() => orchardIcon, "icon", { failStage: true });
+  const h = await projectMarkHost(() => orchardIcon, "icon", { failStage: () => true });
   const row = orchardRow(await visit(h, 2));
   assert.ok(h.writes.length > 0, "exercise staging rather than a path that skips it");
   assert.equal(h.files.size, 0);
   assert.equal(markImages(row).length, 0);
   assert.equal(glyphFill(row, "S"), "#7461e0");
+});
+
+test("Space marks retains a verified icon across transient refresh failures and recovers", async t => {
+  for (const [step, rejection] of [
+    ["identify", "service_unreachable"],
+    ["identify", "service_error"],
+    ["identify", "verification_failed"],
+    ["read", null],
+    ["stage", null],
+  ]) {
+    await t.test(rejection ?? step, async () => {
+      let failing = false;
+      let file = orchardIcon;
+      const h = await projectMarkHost(() => {
+        if (failing && step === "read") throw new Error("Temporary read failure");
+        return file;
+      }, "icon", {
+        startsOpen: false,
+        identifyError: () => failing ? rejection : null,
+        failStage: () => failing && step === "stage",
+      });
+      const readRow = async () => orchardRow(await visit(h, 2));
+      const attempts = () => {
+        if (step === "identify") return operationCalls(h, "creation.identify")
+          .filter(({ params }) => params.folder === repo.folder).length;
+        return step === "read" ? h.reads.length : h.writes.length;
+      };
+      const original = stagedMark(h, await readRow());
+
+      const before = attempts();
+      file = orchardIcon.replace("#d16c31", "#30834f");
+      failing = true;
+      await h.tick(60_000);
+      const failedRefresh = await readRow();
+      assert.ok(attempts() > before, `exercise the ${step} failure before checking the retained mark`);
+      assert.deepEqual(markImages(failedRefresh).map(image => image.imagePath), [original.path],
+        "keep displaying the last verified artwork, not a Letter or unverified replacement");
+      assert.equal(h.files.size, 1);
+
+      failing = false;
+      await h.tick(60_000);
+      const replacement = stagedMark(h, await readRow());
+      assert.notEqual(replacement.path, original.path);
+      assert.ok(replacement.content.includes(file));
+    });
+  }
+});
+
+test("Space marks clears a verified cached icon on a definitive refresh result", async t => {
+  for (const [cause, rejection] of [
+    ["unregistered checkout", "unregistered"],
+    ["confirmed checkout change", "checkout_changed"],
+    ["unsafe replacement", null],
+  ]) {
+    await t.test(cause, async () => {
+      let changed = false;
+      const h = await projectMarkHost(() => changed && cause === "unsafe replacement"
+        ? svgWith('<script>void 0</script><rect width="24" height="12"/>') : orchardIcon, "icon", {
+        startsOpen: false,
+        identifyError: () => changed ? rejection : null,
+      });
+      stagedMark(h, orchardRow(await visit(h, 2)));
+
+      changed = true;
+      await h.tick(60_000);
+      const row = orchardRow(await visit(h, 2));
+      assert.equal(markImages(row).length, 0, "revoked identity or invalid artwork must not keep a cached mark");
+      assert.equal(h.writes.length, 1, "nothing new was staged");
+      assert.ok(glyphFill(row, "O"));
+    });
+  }
+});
+
+test("Space marks retains the Open icon through uncertain discovery without granting linked action proof", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let uncertain = false;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    checkout, remote,
+    identifyError: () => uncertain ? "service_error" : null,
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const identifies = () => operationCalls(h, "creation.identify").filter(({ params }) => params.folder === repo.folder).length;
+  const before = identifies();
+
+  uncertain = true;
+  await h.tick(60_000);
+  const row = markedOpenRow(await visit(h, 2));
+  assert.ok(identifies() > before, "the failed discovery is exercised before the Open row is checked");
+  assert.deepEqual(markImages(row).map(image => image.imagePath), [original.path],
+    "the mark stays with the actual Open Space, not merely its historical Closed row");
+  await h.click("Shell identity");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the cached artwork does not give the native row a linked action");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+});
+
+test("Space marks retains an Open icon during a machine catalog failure until a mismatch is confirmed", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let catalogUnavailable = false;
+  let failures = 0;
+  let file = orchardIcon;
+  let project = checkout.project;
+  const h = await projectMarkHost(() => file, "icon", {
+    checkout, remote, currentProject: () => project,
+    rememberCheckout: () => serviceError("writes_disabled", "This fixture does not remember new checkouts."),
+    onMachineList() {
+      if (!catalogUnavailable) return;
+      failures++;
+      throw new Error("Temporary machine catalog failure");
+    },
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+
+  catalogUnavailable = true;
+  await h.tick(60_000);
+  const duringFailure = markedOpenRow(await visit(h, 2));
+  assert.ok(failures > 0, "exercise the host's machine catalog failure");
+  assert.deepEqual(markImages(duringFailure).map(image => image.imagePath), [original.path],
+    "the last verified icon remains with the same native Open Space");
+  await h.click("Shell identity");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the visual cache does not authorize a linked action");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+
+  catalogUnavailable = false;
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const recovered = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  assert.notEqual(recovered.path, original.path);
+  assert.ok(recovered.content.includes(file), "a recovered catalog allows artwork to be verified and refreshed");
+
+  project = "mill";
+  await h.tick(60_000);
+  const mismatched = await visit(h, 2);
+  assert.equal(markImages(markedOpenRow(mismatched)).length, 0, "the Open Space cannot display a different project's icon");
+  assert.equal(markImages(closedProjectRow(mismatched, checkout)).length, 0, "the historical Closed row loses the icon too");
+});
+
+test("Space marks retains the icon on a surviving Space that joined a verified directory", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let uncertain = false;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    checkout, remote,
+    identifyError: () => uncertain ? "service_error" : null,
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const secondOpen = tree => {
+    const rows = actionableRows(tree, "Second shell").filter(row => row.down.right);
+    assert.equal(rows.length, 1, "expected one native row for the second Space");
+    return rows[0];
+  };
+
+  h.state.spaces.push(nativeSpace("second-id", checkout.folder, remote.name, { name: "Second shell" }));
+  assert.equal(stagedMark(h, secondOpen(await visit(h, 2))).path, original.path,
+    "the second Space already displayed the directory's verified mark");
+
+  h.state.spaces = h.state.spaces.filter(space => space.id !== "marked-id");
+  const identifies = () => operationCalls(h, "creation.identify").filter(({ params }) => params.folder === repo.folder).length;
+  const before = identifies();
+  uncertain = true;
+  await h.tick(60_000);
+  const survivor = secondOpen(await visit(h, 2));
+  assert.ok(identifies() > before, "exercise the transient re-identification after the original Space closes");
+  assert.deepEqual(markImages(survivor).map(image => image.imagePath), [original.path]);
+
+  await h.click("Second shell");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the surviving Space retains no linked action proof");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "second-id"]]);
+});
+
+test("Space marks discards cached and in-flight artwork when discovery verifies a different project", async () => {
+  const replacement = { ...repo, project: "mill" };
+  const known = [repo];
+  let project = repo.project;
+  let blockRead = false;
+  const oldRead = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const h = await projectMarkHost(() => {
+    if (!blockRead) return project === repo.project ? orchardIcon : null;
+    blockRead = false;
+    entered.resolve();
+    return oldRead.promise;
+  }, "icon", {
+    known: () => known,
+    currentProject: () => project,
+    rememberCheckout: () => {
+      if (!known.includes(replacement)) known.push(replacement);
+      return serviceResult(replacement);
+    },
+  });
+  stagedMark(h, markedOpenRow(await visit(h, 2)));
+
+  // Separate the inventory poll from the icon refresh that will be held open.
+  await h.tick(28_000);
+  blockRead = true;
+  const inFlight = h.tick(1_000);
+  try {
+    await Promise.race([entered.promise, inFlight]);
+    assert.equal(blockRead, false, "the old project's icon read is in flight");
+    project = replacement.project;
+    await h.tick(31_000);
+    const tree = await visit(h, 2);
+    assert.match(markedOpenRow(tree).label ?? "", /mill/, "discovery confirmed the replacement project");
+    assert.equal(markImages(closedProjectRow(tree, repo)).length, 0, "the old Closed row immediately loses its cached mark");
+    assert.equal(markImages(markedOpenRow(tree)).length, 0, "the new Open project must not inherit the old mark");
+  } finally {
+    oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
+    await inFlight;
+  }
+  const tree = h.view.render();
+  assert.equal(markImages(closedProjectRow(tree, repo)).length, 0, "the old result cannot restore the revoked Closed mark");
+  assert.equal(markImages(markedOpenRow(tree)).length, 0, "the old result cannot become artwork for the new project");
+});
+
+test("Space marks retains a Closed icon during a known core outage but not after alias reassignment", async () => {
+  const remote = { id: "orchard-core", name: "orchard-remote", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => file, "icon", { checkout, remote, startsOpen: false });
+  const closedCheckout = tree => closedProjectRow(tree, checkout);
+  const original = stagedMark(h, closedCheckout(await visit(h, 2)));
+  assert.ok(h.reads.every(on => on === remote.name), "read from the verified remote, not the local homonymous path");
+  const readsBeforeOutage = h.reads.length;
+
+  h.state.remote = [{ ...remote, state: "asleep" }];
+  h.state.machines = h.state.machines.filter(slot => slot.name !== remote.name);
+  await h.tick(60_000);
+  const offline = closedCheckout(await visit(h, 2));
+  assert.match(offline.label, /Unavailable/, "artwork does not make the route usable");
+  assert.deepEqual(markImages(offline).map(image => image.imagePath), [original.path]);
+  assert.equal(h.reads.length, readsBeforeOutage, "no icon file reads through an unavailable route");
+
+  h.state.remote = [remote];
+  h.state.machines.push({ name: remote.name, layout: "ready" });
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const recovered = stagedMark(h, closedCheckout(await visit(h, 2)));
+  assert.notEqual(recovered.path, original.path);
+  assert.ok(recovered.content.includes(file));
+
+  h.state.remote = [{ ...remote, id: "replacement-core" }];
+  const readsBeforeReassignment = h.reads.length;
+  await h.tick(60_000);
+  const reassigned = closedCheckout(await visit(h, 2));
+  assert.equal(markImages(reassigned).length, 0, "a reused alias cannot carry the old core's mark");
+  assert.equal(h.reads.length, readsBeforeReassignment, "never load through the same alias on a different core");
+});
+
+test("Space marks ignores an in-flight icon read from before a route outage", async () => {
+  const remote = { id: "orchard-core", name: "orchard-remote", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  const oldRead = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let blockRead = false;
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => {
+    if (!blockRead) return file;
+    blockRead = false;
+    entered.resolve();
+    return oldRead.promise;
+  }, "icon", { checkout, remote, startsOpen: false });
+  const row = tree => closedProjectRow(tree, checkout);
+  const original = stagedMark(h, row(await visit(h, 2)));
+
+  // Let the inventory poll finish at 30s from mount. The icon was first
+  // loaded one tick later, so only its read should be in flight at the outage.
+  await h.tick(28_000);
+  blockRead = true;
+  const inFlight = h.tick(1_000);
+  try {
+    await Promise.race([entered.promise, inFlight]);
+    assert.equal(blockRead, false, "the remote icon read has begun");
+    h.state.remote = [{ ...remote, state: "asleep" }];
+    h.state.machines = h.state.machines.filter(slot => slot.name !== remote.name);
+    assert.match(row(h.view.render()).label, /Unavailable/);
+
+    h.state.remote = [remote];
+    h.state.machines.push({ name: remote.name, layout: "ready" });
+    await h.tick(60_000);
+    assert.doesNotMatch(row(h.view.render()).label, /Unavailable/, "the same core is back before the old read finishes");
+  } finally {
+    oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
+    await inFlight;
+  }
+  assert.equal(stagedMark(h, row(h.view.render())).path, original.path,
+    "a response started on the old route cannot replace the verified cached icon");
+
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  assert.ok(stagedMark(h, row(await visit(h, 2))).content.includes(file));
 });
 
 test("Space marks refreshes an unchanged, replaced, and removed repository icon", async () => {

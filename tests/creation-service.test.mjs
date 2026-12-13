@@ -97,8 +97,9 @@ if (args[0] === "server" && args[1] === "status") {
   fs.appendFileSync(process.env.FIXTURE_HERDR_PROBES, JSON.stringify({ alias, cwd, folder: folderArgs[0] }) + "\\n");
   const proof = { root, systemId: state.reachedId ?? state.remoteId, origin: state.remoteOrigin };
   if (state.swapAfterProbe) fs.writeFileSync(stateFile, JSON.stringify({ ...state, remoteId: "replacement-core" }));
-  console.log(JSON.stringify({ stdout: Buffer.from(JSON.stringify(proof) + "\\n").toString("base64"),
-    stderr: "", code: 0, timed_out: false, truncated: false }));
+  console.log(JSON.stringify({
+    stdout: state.probeTimedOut ? "" : Buffer.from(JSON.stringify(proof) + "\\n").toString("base64"),
+    stderr: "", code: state.probeTimedOut ? 124 : 0, timed_out: state.probeTimedOut === true, truncated: false }));
 } else process.exitCode = 2;
 `, { mode: 0o755 });
 }
@@ -1123,8 +1124,8 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
   assert.notEqual(duplicate, original, "fixture must produce a second pinned registration for the same Git identity");
   writeFileSync(betaRecord, duplicate);
   const collision = await post(f.tls, "identify", { project: "alpha", repository: alphaOrigin });
-  assert.ok(collision.status >= 400 && collision.status < 500, JSON.stringify(collision));
-  denied(await identifyLocal());
+  assert.deepEqual(collision, { status: 409, body: { error: "repository_ambiguous" } });
+  denied(await identifyLocal(), "checkout_changed");
   denied(await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"));
   denied(await resolveLocal());
   writeFileSync(betaRecord, original);
@@ -1153,6 +1154,9 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
   denied(await resolveRemote());
   f.state({ reachedId: "different-core" });
   denied(await resolveRemote());
+  const authorityRequestsBeforeWrongCore = f.requests.length;
+  denied(await identifyRemote(), "checkout_changed");
+  assert.equal(f.requests.length, authorityRequestsBeforeWrongCore, "a probe on the wrong core cannot reach the authority");
   f.state({ temporary: true });
   denied(await resolveRemote());
   f.state({ swapAfterProbe: true });
@@ -1166,7 +1170,37 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
     changedInFlight = true;
     f.state({ remoteId: "replacement-core" });
   });
-  denied(await identifyRemote());
+  denied(await identifyRemote(), "checkout_changed");
   assert.equal(changedInFlight, true, "fixture must swap the route while HTTPS identification is in flight");
+  f.noSideEffects();
+});
+
+test("creation identify leaves a registration snapshot race uncertain", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const params = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  let intercepted = false;
+  f.beforeReply((path, status) => {
+    if (path !== "/v1/creation/identify") return;
+    assert.equal(status, 200, "the actual checkout and registered project still match");
+    intercepted = true;
+    return { status: 409, body: { error: "project_changed" } };
+  });
+  denied(await f.invoke("creation.identify", params, "alpha"), "service_error");
+  assert.equal(intercepted, true, "exercise the authority's snapshot-conflict wire response");
+  f.noSideEffects();
+});
+
+test("creation identify distinguishes a readable non-GitHub origin from a timed-out probe", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const local = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const remote = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
+  ok(await f.invoke("creation.identify", local, "alpha"), { project: "alpha", root: f.alphaRow.folder });
+  await f.run("git", ["-C", f.alphaRow.folder, "remote", "set-url", "origin", "https://git.example.invalid/team/alpha.git"]);
+  const before = f.requests.length;
+
+  denied(await f.invoke("creation.identify", local, "alpha"), "checkout_changed");
+  f.state({ probeTimedOut: true });
+  denied(await f.invoke("creation.identify", remote, "alpha"), "verification_failed");
+  assert.equal(f.requests.length, before, "neither probe result sends an unverified origin to the authority");
   f.noSideEffects();
 });

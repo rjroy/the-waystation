@@ -222,12 +222,12 @@ function squareSvg(source) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 ${viewport.join(" ")}" preserveAspectRatio="xMidYMid meet">${xml}</svg>`;
 }
 
-export async function loadProjectIcon(folder, machine) {
+export async function loadProjectIcon(folder, machine, current) {
   const iconFile = /^[A-Za-z]:[\\/]/.test(folder)
     ? `${folder.replace(/[\\/]+$/, "")}\\.waystation\\icon.svg`
     : `${folder.replace(/\/+$/, "")}/.waystation/icon.svg`;
   const source = await readTextFile(iconFile, { on: machine });
-  if (source === null) return { path: null };
+  if (!current() || source === null) return { path: null };
   const artwork = squareSvg(source);
   if (!artwork) return { path: null, problem: "unsupported or invalid SVG" };
   // GPUI loads only profile-relative assets and caches by path. Never hand it
@@ -235,12 +235,14 @@ export async function loadProjectIcon(folder, machine) {
   const digest = createHash("sha256").update(artwork).digest("hex");
   const path = `data/waystation-project-icons/v1-${digest}.svg`;
   const target = `${appHome().replace(/[\\/]+$/, "")}/${path}`;
-  if (await readTextFile(target) === artwork) return { path };
+  const staged = await readTextFile(target);
+  if (!current()) return { path: null };
+  if (staged === artwork) return { path };
   try {
     await writeTextFile(target, artwork, null);
   } catch {
     // Another sidebar copy may have staged these same bytes first.
-    if (await readTextFile(target) !== artwork) return { path: null, problem: "asset staging failed" };
+    if (await readTextFile(target) !== artwork) return { transient: true, problem: "asset staging failed" };
   }
   return { path };
 }

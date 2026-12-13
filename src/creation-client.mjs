@@ -10,6 +10,8 @@ const slug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) &
 const pathKind = (value) => typeof value !== "string" || value.length > 4096 || /[\0\r\n]/.test(value)
   ? null : /^[A-Za-z]:[\\/]/.test(value) ? "windows" : value.startsWith("/") ? "posix" : null;
 
+class CheckoutChanged extends Error {}
+
 // Use only absolute entries from the machine's configured PATH. Resolve the
 // executable explicitly so Windows cannot search the caller's cwd first.
 function probeCommand(program, sourceEnv) {
@@ -72,8 +74,10 @@ function routeFor({ local, remotes }, systemId) {
 function selectRoute({ machine, systemId }) {
   const catalog = routes();
   const selected = machine === null ? catalog.local : catalog.remotes.find((item) => item?.name === machine)?.id;
-  if (!safeId(selected) || (systemId !== undefined && selected !== systemId) ||
-      routeFor(catalog, selected) !== machine) {
+  if (safeId(selected) && systemId !== undefined && selected !== systemId) {
+    throw new CheckoutChanged("Herdr machine identity does not match the selected route");
+  }
+  if (!safeId(selected) || routeFor(catalog, selected) !== machine) {
     throw new Error("Herdr machine identity does not match the selected route");
   }
   return { machine, systemId: selected, local: catalog.local };
@@ -81,8 +85,12 @@ function selectRoute({ machine, systemId }) {
 
 function verifyRoute({ machine, systemId, local }) {
   const catalog = routes();
-  if (catalog.local !== local || routeFor(catalog, systemId) !== machine) {
-    throw new Error("Herdr machine route changed during checkout verification");
+  const reached = machine === null ? catalog.local : catalog.remotes.find((item) => item?.name === machine)?.id;
+  if (catalog.local !== local || (safeId(reached) && reached !== systemId)) {
+    throw new CheckoutChanged("Herdr machine route changed during checkout verification");
+  }
+  if (routeFor(catalog, systemId) !== machine) {
+    throw new CheckoutChanged("Herdr machine route changed during checkout verification");
   }
 }
 
@@ -126,7 +134,7 @@ try {
   const root = line(run("git", ["-C", folder, "rev-parse", "--show-toplevel"]));
   if (pathKind(root) !== platform) throw new Error("invalid checkout root");
   const origin = canonicalGitHubRepository(line(run("git", ["-C", folder, "remote", "get-url", "--all", "origin"])));
-  if (!origin || id() !== systemId) throw new Error("invalid origin or changed identity");
+  if (id() !== systemId) throw new Error("changed identity");
   process.stdout.write(JSON.stringify({ systemId, root, origin }) + "\\n");
 } catch { process.exitCode = 1; }
 `;
@@ -162,8 +170,15 @@ function inspect(folder, { machine, systemId }) {
   }
   let value;
   try { value = JSON.parse(output); } catch { throw new Error("Invalid checkout inspection response"); }
+  if (safeId(value?.systemId) && value.systemId !== systemId) {
+    throw new CheckoutChanged("Reached Herdr core does not match the expected identity");
+  }
   if (value?.systemId !== systemId) throw new Error("Reached Herdr core does not match the expected identity");
-  if (pathKind(value.root) !== pathKind(folder) || !isCanonicalGitHubRepository(value.origin)) {
+  if (pathKind(value.root) !== pathKind(folder)) throw new Error("Checkout root is invalid");
+  // The probe emits null only after a successful origin read and core check.
+  // A failed/timed-out probe never supplies this evidence.
+  if (value.origin === null) throw new CheckoutChanged("Checkout origin is not a supported GitHub repository");
+  if (!isCanonicalGitHubRepository(value.origin)) {
     throw new Error("Checkout root or GitHub origin is invalid");
   }
   return { repository: value.origin, root: value.root };
@@ -193,14 +208,15 @@ function validate(operation, params) {
   }
 }
 
-function verifyTarget(folder, machine, systemId) {
+function verifyTarget(folder, machine, systemId, reportChanged) {
   try {
     const route = selectRoute({ machine, systemId });
     const checkout = inspect(folder, route);
     verifyRoute(route);
     return { route, ...checkout };
   } catch (cause) {
-    throw Object.assign(new Error(cause.message, { cause }), { code: "verification_failed" });
+    const code = reportChanged && cause instanceof CheckoutChanged ? "checkout_changed" : "verification_failed";
+    throw Object.assign(new Error(cause.message, { cause }), { code });
   }
 }
 
@@ -222,18 +238,22 @@ export async function creationRequest(operation, params, env = process.env, { in
   }
 
   const { folder, machine = null, systemId } = params;
-  const { route, repository, root } = verifyTarget(folder, machine, systemId);
+  const identifyWithRoot = includeRoot && operation === "identify";
+  const { route, repository, root } = verifyTarget(folder, machine, systemId, identifyWithRoot);
   const reply = await serviceCreation(operation, operation === "remember"
     ? { ...scoped, repository, systemId: route.systemId, folder }
     : { ...scoped, repository }, env);
   try { verifyRoute(route); }
   catch (error) {
+    if (identifyWithRoot && error instanceof CheckoutChanged) {
+      throw Object.assign(error, { code: "checkout_changed" });
+    }
     if (operation !== "remember") throw error;
     throw Object.assign(new Error("Herdr route changed after the Creation write; re-read the inventory before retrying"), {
       code: "write_outcome_unknown",
     });
   }
-  return includeRoot && operation === "identify" ? { ...reply, root } : reply;
+  return identifyWithRoot ? { ...reply, root } : reply;
 }
 
 export const creationUsage = "Usage: waystation creation list | " +

@@ -33,6 +33,8 @@ export function focusedCheckout() {
 }
 
 const directoryKey = (folder, machineKey) => JSON.stringify([machineKey, folderKey(folder)]);
+const disprovesIconIdentity = error => error instanceof ServiceRejection &&
+  (error.code === "unregistered" || error.code === "checkout_changed");
 
 export async function verifyObservationCheckout(cli, choice, pending) {
   const signature = JSON.stringify(choice);
@@ -96,7 +98,9 @@ export class LinkedProjects {
     this.routeRead = 0;
     this.routeEpoch = 0;
     this.routeLoss = new Map();
+    this.visualCatalog = null;
     this.icons = new Map();
+    this.iconReads = new Map();
     this.loadQuietly(cx);
     this.discoveryTimer = cx.timer.every(650, cx => this.discover(cx));
     this.refreshTimer = cx.timer.every(30_000, cx => {
@@ -125,40 +129,53 @@ export class LinkedProjects {
       const previous = this.icons.get(key);
       const retryAt = previous?.row === row && previous.machine === route.machine && previous.loss === loss
         ? previous.retryAt : 0;
-      if (retryAt <= now) due.push({ key, row, route, loss, previous, retryAt });
+      if (retryAt <= now) due.push({ key, row, route, loss, retryAt });
     }
     if (!due.length) return;
     // A large inventory may take longer than the refresh period to visit.
     // First visits and the oldest due entries must outrank refreshed ones.
     const batch = due.sort((a, b) => a.retryAt - b.retryAt).slice(0, ICON_BATCH);
     this.refreshingIcons = true;
+    for (const attempt of batch) this.iconReads.set(attempt.key, attempt);
     const identities = new Map();
     try {
-      await Promise.all(batch.map(async ({ key, row, route, loss, previous }) => {
-        const current = () => this.routeCurrent(route, loss) && this.checkouts?.get(key) === row;
+      await Promise.all(batch.map(async attempt => {
+        const { key, row, route, loss } = attempt;
+        const current = () => this.iconReads.get(key) === attempt && this.routeCurrent(route, loss) &&
+          this.checkouts?.get(key) === row && projectIconsOn();
         // History may contain several projects for a reused directory. Only
         // the project identified on this machine now may display its artwork.
         const directory = directoryKey(row.folder, route.machine);
         if (!identities.has(directory)) {
-          identities.set(directory, this.cli.identifyCheckout(row.folder, route, 45_000).catch(() => null));
+          identities.set(directory, this.cli.identifyCheckout(row.folder, route, 45_000)
+            .then(identity => ({ identity }), error => ({ uncertain: !disprovesIconIdentity(error) })));
         }
-        const identity = await identities.get(directory);
-        if (!current() || !projectIconsOn()) return;
+        const { identity, uncertain } = await identities.get(directory);
+        if (!current()) return;
         let result = { path: null };
-        if (identity?.project === row.project && identity.root) {
-          try { result = await loadProjectIcon(identity.root, route.machine); }
-          catch { result = { path: null, problem: "icon read failed" }; }
+        const root = identity?.project === row.project ? identity.root : null;
+        if (uncertain || (identity?.project === row.project && !root)) {
+          // An ambiguous failure is not evidence that verified artwork was
+          // removed. This cache is purely visual and grants no action proof.
+          result = { transient: true };
+        } else if (root) {
+          try { result = await loadProjectIcon(root, route.machine, current); }
+          catch { result = { transient: true, problem: "icon read failed" }; }
         }
         if (!current()) return;
-        this.icons.set(key, { row, machine: route.machine, loss, retryAt: Date.now() + ICON_REFRESH, ...result });
+        const entry = this.icons.get(key);
+        const previous = entry?.row === row && entry.machine === route.machine ? entry : null;
+        const shown = previous?.path ?? null;
+        const path = result.transient && (!root || root === previous?.root) ? shown : result.path ?? null;
+        this.icons.set(key, { row, machine: route.machine, loss, retryAt: Date.now() + ICON_REFRESH,
+          root: root ?? (result.transient ? previous?.root : null), path, problem: result.problem });
         if (result.problem && previous?.problem !== result.problem) {
           console.warn(`Waystation project icon (${row.project}): ${result.problem}`);
         }
-        const shown = previous?.row === row && previous.machine === route.machine && previous.loss === loss
-          ? previous.path : null;
-        if (result.path !== shown) cx.notify();
+        if (path !== shown) cx.notify();
       }));
     } finally {
+      this.iconReads.clear();
       this.refreshingIcons = false;
     }
   }
@@ -166,9 +183,25 @@ export class LinkedProjects {
   iconPath(row, key) {
     if (!projectIconsOn()) return null;
     const entry = this.icons.get(key);
-    const route = routeFor(this.routes, row.systemId);
-    return entry?.row === row && ready(route) && entry.machine === route.machine &&
-      this.routeLoss.get(route.machine) === entry.loss ? entry.path : null;
+    if (entry?.row !== row) return null;
+    // A missed catalog read does not contradict the last bound core. Successful
+    // catalog/alias checks prune entries whose bindings no longer match.
+    return !this.routes || routeFor(this.routes, row.systemId)?.machine === entry.machine ? entry.path : null;
+  }
+
+  pruneIconRoutes(matches) {
+    for (const [key, { row, machine }] of this.icons) {
+      if (!matches(row.systemId, machine)) this.icons.delete(key);
+    }
+  }
+
+  discardConflictingIcons(folder, systemId, project) {
+    for (const [key, row] of this.checkouts ?? []) {
+      if (row.systemId === systemId && row.project !== project && folderMatch(folder, row.folder) === "exact") {
+        this.icons.delete(key);
+        this.iconReads.delete(key);
+      }
+    }
   }
 
   loadQuietly(cx) {
@@ -267,12 +300,26 @@ export class LinkedProjects {
     catch { throw new Notice(OFFLINE); }
     finally {
       if (read === this.routeRead) {
-        this.routes = routes ? {
+        const previous = this.routes;
+        const next = routes ? {
           ...routes,
           localConnected: !(this.routeLoss.get(null) > epoch),
           remotes: routes.remotes.map(route => this.routeLoss.get(route.machine) > epoch
             ? { ...route, connected: false } : route),
         } : null;
+        // Save only the last known visual binding across an inconclusive read.
+        // Action proof and in-flight reads still lose their route below.
+        if (next) this.visualCatalog = null;
+        else if (previous) this.visualCatalog = { routes: previous, loss: new Map(this.routeLoss) };
+        const lost = [];
+        if (previous?.localConnected && (!next?.localConnected || previous.localId !== next.localId)) lost.push(null);
+        for (const route of previous?.remotes ?? []) {
+          const latest = routeFor(next, route.systemId);
+          if (route.connected && (!latest?.connected || latest.machine !== route.machine)) lost.push(route.machine);
+        }
+        this.markRouteLoss(lost);
+        this.routes = next;
+        if (next) this.pruneIconRoutes((id, machine) => routeFor(next, id)?.machine === machine);
         this.invalidateUnavailableRoutes();
       }
     }
@@ -281,6 +328,11 @@ export class LinkedProjects {
   }
 
   invalidateUnavailableRoutes(known = null) {
+    if (known) this.pruneIconRoutes((id, machine) => {
+      if (machine === null) return true;
+      const matches = known.filter(item => item.name === machine || item.id === id);
+      return matches.length === 1 && matches[0].name === machine && matches[0].id === id && matches[0].temporary === false;
+    });
     if (!this.routes) return false;
     const available = new Set(machines().filter(slot => slot.layout === "ready").map(slot => slot.name));
     const removed = new Set(this.routes.remotes.filter(route => {
@@ -294,13 +346,17 @@ export class LinkedProjects {
     const localLost = this.routes.localConnected && !available.has(null);
     if (!removed.size && !localLost) return false;
     // A ready slot with the same name later may belong to a different core.
-    const epoch = ++this.routeEpoch;
-    for (const machine of removed) this.routeLoss.set(machine, epoch);
-    if (localLost) this.routeLoss.set(null, epoch);
+    this.markRouteLoss(localLost ? [...removed, null] : [...removed]);
     this.routes = { ...this.routes, localConnected: this.routes.localConnected && !localLost,
       remotes: this.routes.remotes.map(route =>
         removed.has(route.machine) ? { ...route, connected: false } : route) };
     return true;
+  }
+
+  markRouteLoss(machines) {
+    if (!machines.length) return;
+    const epoch = ++this.routeEpoch;
+    for (const machine of machines) this.routeLoss.set(machine, epoch);
   }
 
   routeCurrent(route, loss) {
@@ -329,10 +385,21 @@ export class LinkedProjects {
     return false;
   }
 
-  identity(state, route) {
-    const proof = state?.identity;
-    return proof?.systemId === route.systemId && proof.loss === this.routeLoss.get(route.machine) &&
+  currentProof(state, route, proof, loss = this.routeLoss) {
+    return proof?.systemId === route.systemId && proof.loss === loss.get(route.machine) &&
       proof.repair === state.repairs.get(route.systemId) ? proof : null;
+  }
+
+  identity(state, route) {
+    return this.currentProof(state, route, state?.identity);
+  }
+
+  recordIdentity(state, route, loss, repair, project, definitive) {
+    const proof = { project, loss, repair, systemId: route.systemId, at: Date.now() };
+    state.identity = proof;
+    if (!definitive) return;
+    state.visualIdentity = project ? { ...proof, spaces: new Set(state.spaces) } : null;
+    this.discardConflictingIcons(state.folder, route.systemId, project);
   }
 
   discoveryAction(target, route, state) {
@@ -375,9 +442,21 @@ export class LinkedProjects {
           retryAt: 0, backoff: 0, writes: new Map(), repairs: new Map() });
       }
       const state = this.discovery.get(key);
-      if (state.spaces && ![...target.spaces].some(id => state.spaces.has(id))) state.identity = null;
+      if (state.spaces && ![...target.spaces].some(id => state.spaces.has(id))) {
+        state.identity = null;
+        state.visualIdentity = null;
+      }
       state.spaces = target.spaces;
       const route = this.routes && routeForAlias(this.routes, target.machine);
+      if (ready(route)) {
+        const proof = this.identity(state, route);
+        const visual = this.currentProof(state, route, state.visualIdentity);
+        // Include Spaces seen while the directory is still verified, not
+        // Spaces first seen during an uncertain or expired proof.
+        if (proof?.project && visual?.project === proof.project && now - proof.at < IDENTIFY_INTERVAL) {
+          visual.spaces = target.spaces;
+        }
+      }
       if (now >= state.retryAt && this.discoveryAction(target, route, state)) due.push([key, state]);
     }
     if (!due.length) return;
@@ -413,10 +492,11 @@ export class LinkedProjects {
     const repair = state.repairs.get(route.systemId);
     if (action === "identify") {
       let project = null;
+      let definitive = true;
       try { project = await this.cli.identify(target.folder, route, 45_000); }
-      catch {} // A stored row alone does not prove the current repository.
+      catch (error) { definitive = disprovesIconIdentity(error); }
       if (!this.routeCurrent(route, loss)) return;
-      state.identity = { project, loss, repair, systemId: route.systemId, at: Date.now() };
+      this.recordIdentity(state, route, loss, repair, project, definitive);
       const open = this.openDirectories().get(key);
       if (!open || this.busy || this.discoveryAction(open, route, state) !== "remember") return;
       target = open;
@@ -439,7 +519,7 @@ export class LinkedProjects {
       write.backoff = 0;
       write.retryAt = 0;
       if (this.routeCurrent(route, loss)) {
-        state.identity = { project: row.project, loss, repair, systemId: route.systemId, at: Date.now() };
+        this.recordIdentity(state, route, loss, repair, row.project, true);
       }
     } catch (error) {
       const code = error instanceof ServiceRejection ? error.code : "write_outcome_unknown";
@@ -454,7 +534,7 @@ export class LinkedProjects {
         this.unconfirmedWrites.add(directoryKey(target.folder, route.systemId));
       }
       if (code === "unregistered" && this.routeCurrent(route, loss)) {
-        state.identity = { project: null, loss, repair, systemId: route.systemId, at: Date.now() };
+        this.recordIdentity(state, route, loss, repair, null, true);
       }
       const reason = ["writes_disabled", "write_outcome_unknown", "service_error"].includes(code)
         ? code : "refused";
@@ -609,23 +689,32 @@ export class LinkedProjects {
     if (!this.checkouts?.size) return { notices: output, dormant: [], live };
 
     const groups = new Map();
+    const visuals = new Map();
+    const visualRoutes = this.routes ?? this.visualCatalog?.routes;
+    const visualLoss = this.visualCatalog?.loss ?? this.routeLoss;
     const matches = [...this.checkouts.values()].map(row => {
-      const route = routeFor(this.routes, row.systemId);
-      const verified = ready(route) ? matchingSpaces(allSpaces, row, route).filter(({ space, match }) => {
-        if (match !== "exact") return false;
-        const state = this.discovery.get(directoryKey(space.folder, route.machine));
-        return state?.spaces.has(space.id) && this.identity(state, route)?.project === row.project;
-      }) : [];
-      return { row, verified };
+      const route = routeFor(visualRoutes, row.systemId);
+      const candidates = (this.routes ? ready(route) : route?.connected) ? matchingSpaces(allSpaces, row, route)
+        .filter(({ match }) => match === "exact").map(({ space }) =>
+          ({ space, state: this.discovery.get(directoryKey(space.folder, route.machine)) })) : [];
+      const verified = this.routes ? candidates.filter(({ space, state }) =>
+        state?.spaces.has(space.id) && this.identity(state, route)?.project === row.project) : [];
+      return { row, route, candidates, verified };
     });
     let marksChanged = false;
-    for (const { row, verified } of matches) {
+    for (const { row, route, candidates, verified } of matches) {
+      const iconPath = this.iconPath(row, checkoutKey(row));
+      if (iconPath) {
+        for (const { space, state } of candidates) {
+          const previous = this.currentProof(state, route, state?.visualIdentity, visualLoss);
+          if (previous?.project === row.project && previous.spaces.has(space.id)) visuals.set(space.id, iconPath);
+        }
+      }
       if (!verified.length) {
         if (!groups.has(row.systemId)) groups.set(row.systemId, []);
         groups.get(row.systemId).push(row);
         continue;
       }
-      const iconPath = this.iconPath(row, checkoutKey(row));
       const observed = verified.length === 1 ? verified[0] : verified.find(({ space }) => space.active);
       if (observed) {
         const { space } = observed;
@@ -645,6 +734,9 @@ export class LinkedProjects {
         live.set(space.id, { title, name, select, iconPath });
       }
     }
+    // Uncertain discovery may retain artwork for the same native Space, not
+    // its linked title or selection action.
+    for (const [id, iconPath] of visuals) if (!live.has(id)) live.set(id, { iconPath });
     if (marksChanged) {
       try { localStorage.setItem(MARKS, JSON.stringify(Object.fromEntries(this.marks))); }
       catch {} // An unavailable preference store must not hide native Spaces.

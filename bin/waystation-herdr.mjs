@@ -90,6 +90,10 @@ async function reply(args) {
       ...(project && resolvedProject && resolvedProject !== project ? { requestedProject: project } : {}),
     };
   } catch (error) {
+    if (request.operation === "creation.identify" &&
+        ["checkout_changed", "repository_ambiguous"].includes(error?.code)) {
+      return failure("checkout_changed", "The checkout project or its Herdr machine no longer matches.");
+    }
     switch (error?.code) {
       case "ECONNREFUSED":
         return failure("service_unreachable", "The Waystation service refused the connection.");
