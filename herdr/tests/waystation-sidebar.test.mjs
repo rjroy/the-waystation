@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
@@ -160,7 +161,7 @@ async function host(state, target = mod) {
   }
   const storage = state.storage ?? new Map();
   const context = vm.createContext({
-    console, Math, JSON,
+    console: state.console ?? console, Math, JSON,
     Date: class extends Date { static now() { return state.now?.() ?? epoch + elapsed; } },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
   });
@@ -182,7 +183,7 @@ async function host(state, target = mod) {
   async function settle() {
     while (pending.length) await Promise.all(pending.splice(0));
   }
-  async function tick(ms = 150) {
+  async function tick(ms = 150, { settleTasks = true } = {}) {
     elapsed += ms;
     for (const entry of [...timers]) {
       if (!timers.has(entry) || entry.at > elapsed) continue;
@@ -190,7 +191,7 @@ async function host(state, target = mod) {
       else timers.delete(entry);
       pending.push((async () => entry.task(cx))());
     }
-    await settle();
+    if (settleTasks) await settle();
   }
   const api = {
     agents: () => state.agents,
@@ -466,6 +467,207 @@ async function observationHost({
   return { ...h, state, issue, second, invocations };
 }
 
+const privateNote = "Private fixture observation ABC";
+const privateRevision = "opaque:private-fixture-revision";
+const privateCredential = "fixture-bearer-secret-123";
+const observationService = { ...linuxService, url: "https://private-origin.example.test",
+  args: [...linuxService.args, "/private/fixture/adapter-argument"] };
+const privateObservation = { id: "orchard-1", project: "orchard", name: privateNote,
+  status: "observation", revision: privateRevision };
+const fixtureReadError = () => serviceError("unavailable", `Bearer ${privateCredential}: ${privateNote}`);
+const overview = (...observations) => serviceResult({ observations, total: observations.length });
+
+async function observationFailureHost({ service = observationService, request, folder } = {}) {
+  const logs = [], invocations = [];
+  const logger = Object.fromEntries(["debug", "log", "info", "warn", "error"].map(level => [
+    level, (...args) => logs.push(inspect(args, { depth: null, breakLength: Infinity })),
+  ]));
+  let clock = 1_000_000;
+  const state = {
+    liveCreations: true, layout: withService(service), creationProps: { part: "observation-sidebar" },
+    agents: [], terminals: [], spaces: [], panes: [], machines: [{ name: null, layout: "ready" }],
+    hc: args => [...args].includes("status")
+      ? json({ core: { id: repo.systemId, name: "workstation" } }) : json({ machines: [] }),
+    console: logger, now: () => clock,
+    exec: (file, args, options) => {
+      const configured = find(state.layout, "spaces").content.props.waystationService;
+      return serviceExec(configured, invocations, call => request(call, ms => { clock += ms; }))(file, args, options);
+    },
+  };
+  const focus = (cwd, id) => {
+    const pane = { tab: `tab-${id}`, pane: `pane-${id}`, terminal: `terminal-${id}`, cwd, focused: true };
+    const space = `space-${id}`;
+    state.spaces = [nativeSpace(space, cwd, null, { active: true, tabs: [{ id: pane.tab }] })];
+    state.panes = [pane];
+    state.focused = { ...pane, space };
+  };
+  if (folder) focus(folder, "initial");
+  const h = await host(state, "waystation-creations");
+  return {
+    ...h, state, focus, logs, invocations,
+    advance(ms, options) { clock += ms; return h.tick(ms, options); },
+    async openDialog(index = 0) {
+      const opened = h.calls.filter(call => call.command === "overlay")[index];
+      assert.equal(opened?.args.kind, "dialog");
+      return host({ ...state, creationProps: { ...opened.args.props, overlay: "observation-dialog" } }, opened.args.mod);
+    },
+  };
+}
+
+function clickObservationControl(h, label) {
+  const action = clickable(h.view.render(), label);
+  assert.ok(action, `Expected ${label}: ${text(h.view.render())}`);
+  return action.click({}, h.cx);
+}
+
+function assertObservationDiagnostic(h, { action, operation, category, elapsed, privateValues = [] }) {
+  const log = h.logs.find(entry =>
+    (typeof operation === "string" ? entry.includes(operation) : operation.test(entry)) && action.test(entry));
+  assert.ok(log, `Expected a diagnostic for ${action} / ${operation}; got ${h.logs.join("\n")}`);
+  assert.match(log, category, "the diagnostic identifies the kind of failure");
+  assert.match(log, new RegExp(`\\b${elapsed}\\b`), "the diagnostic reports elapsed milliseconds");
+  for (const value of [privateNote, privateRevision, privateCredential, observationService.url,
+    observationService.args.at(-1), ...privateValues]) {
+    assert.ok(!h.logs.some(entry => entry.includes(value)), `the diagnostic must omit ${value}`);
+  }
+}
+
+async function renamedObservationPin({ failAt, elapsed }) {
+  const pin = "privateoldproject";
+  const service = { ...observationService, project: pin };
+  let lookups = 0;
+  const h = await observationFailureHost({
+    service,
+    request: ({ operation, params }, elapse) => {
+      if (operation === "observation.overview") return overview(privateObservation);
+      if (operation === "projects.list") {
+        if (++lookups === failAt) {
+          elapse(elapsed);
+          return serviceError("service_error", `Bearer ${privateCredential}: ${privateNote}`);
+        }
+        return serviceResult({ projects: [privateObservation.project], configuredProject: pin });
+      }
+      assert.equal(operation, "observation.list");
+      assert.equal(params.project, privateObservation.project, "a verified rename uses the canonical project");
+      return serviceResult({ observations: [privateObservation] });
+    },
+  });
+  await h.settle();
+  return { ...h, pin };
+}
+
+test("Observation refresh attributes a renamed-pin scope lookup failure to projects.list", async () => {
+  const elapsed = 181;
+  const h = await renamedObservationPin({ failAt: 1, elapsed });
+  assert.deepEqual(h.invocations.map(call => call.operation), ["observation.overview", "projects.list"]);
+  assert.equal(clickable(h.view.render(), privateNote), null, "do not show a canonical row without the pin binding");
+  assert.ok(clickable(h.view.render(), "Retry observations"));
+
+  await clickObservationControl(h, "Retry observations");
+  await h.settle();
+  assert.ok(clickable(h.view.render(), privateNote), "a verified pin binding lets the overview recover");
+  assertObservationDiagnostic(h, {
+    action: /refresh/i, operation: "projects.list", category: /service[ _-]?(?:error|reject)/i,
+    elapsed, privateValues: [h.pin],
+  });
+});
+
+test("Observation [+] attributes a renamed-pin list scope lookup failure to projects.list", async () => {
+  const elapsed = 193;
+  // The overview and the dialog's first inventory both resolve the pin. Fail
+  // only the project check made when loading the selected canonical list.
+  const h = await renamedObservationPin({ failAt: 3, elapsed });
+  assert.ok(clickable(h.view.render(), privateNote), "the overview has a valid pin binding");
+  const beforeDialog = h.invocations.length;
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const dialog = await h.openDialog();
+  await dialog.settle();
+  assert.deepEqual(h.invocations.slice(beforeDialog).map(call => call.operation), ["projects.list", "projects.list"],
+    "the bound inventory selects the canonical project, but a failed scope check prevents the list request");
+  assert.ok(clickable(dialog.view.render(), "Retry observations"));
+
+  await clickObservationControl(dialog, "Retry observations");
+  await dialog.settle();
+  assert.ok(clickable(dialog.view.render(), privateNote));
+  assertObservationDiagnostic(h, {
+    action: /\badd\b|capture|dialog/i, operation: "projects.list", category: /service[ _-]?(?:error|reject)/i,
+    elapsed, privateValues: [h.pin],
+  });
+});
+
+test("Observation refresh distinguishes a transient failure with cached rows from a successful empty read", async () => {
+  let response = "known";
+  const h = await observationFailureHost({
+    request: ({ operation }, elapse) => {
+      assert.equal(operation, "observation.overview");
+      if (response === "failure") { elapse(137); return fixtureReadError(); }
+      return response === "empty" ? overview() : overview(privateObservation);
+    },
+  });
+  await h.settle();
+  assert.ok(clickable(h.view.render(), privateNote));
+  response = "failure";
+  await h.advance(30_000);
+  const failed = h.view.render();
+  assert.ok(clickable(failed, privateNote), "the last same-scope row remains usable after a failed read");
+  assert.ok(clickable(failed, "Retry observations"));
+  assert.doesNotMatch(text(failed), /No unresolved observations/);
+
+  response = "empty";
+  await clickObservationControl(h, "Retry observations");
+  await h.settle();
+  const recovered = h.view.render();
+  assert.equal(clickable(recovered, privateNote), null);
+  assert.equal(clickable(recovered, "Retry observations"), null);
+  assert.match(text(recovered), /No unresolved observations/);
+  assertObservationDiagnostic(h, {
+    action: /refresh/i, operation: "observation.overview", category: /unavailable|reject|service.?error/i, elapsed: 137,
+  });
+});
+
+test("Observation refresh neither reuses old project rows nor restores them from a late reply after scope changes", async () => {
+  const oldRead = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const oldService = { ...observationService, project: "orchard" };
+  const nextService = { ...observationService, project: "mill" };
+  const nextRow = { ...privateObservation, id: "mill-1", name: "Only in the new pin", project: "mill" };
+  let oldReads = 0, nextAvailable = false;
+  const h = await observationFailureHost({
+    service: oldService,
+    request: ({ operation, project }) => {
+      assert.equal(operation, "observation.overview");
+      if (project === "mill") return nextAvailable ? overview(nextRow) : fixtureReadError();
+      assert.equal(project, "orchard");
+      if (++oldReads === 1) return overview(privateObservation);
+      entered.resolve();
+      return oldRead.promise;
+    },
+  });
+  await h.settle();
+  const oldAction = clickable(h.view.render(), privateNote);
+  assert.ok(oldAction);
+  await h.advance(30_000, { settleTasks: false });
+  await entered.promise;
+  h.state.layout = withService(nextService);
+  assert.equal(clickable(h.view.render(), privateNote), null, "hide old rows before the new read begins");
+  await oldAction.click({}, h.cx);
+  assert.deepEqual(h.calls, [], "an obsolete row cannot open an overlay");
+  await h.advance(1_000, { settleTasks: false });
+  oldRead.resolve(overview(privateObservation));
+  await h.settle();
+
+  const failed = h.view.render();
+  assert.equal(clickable(failed, privateNote), null);
+  assert.doesNotMatch(text(failed), /No unresolved observations/);
+  nextAvailable = true;
+  await clickObservationControl(h, "Retry observations");
+  await h.settle();
+  const recovered = h.view.render();
+  assert.ok(clickable(recovered, nextRow.name));
+  assert.equal(clickable(recovered, privateNote), null);
+});
+
 test("Observation opens an accessible dialog from its expanded and folded sidebar without terminal actions", async t => {
   for (const folded of [false, true]) {
     await t.test(folded ? "folded" : "expanded", async () => {
@@ -680,6 +882,72 @@ test("A confirmed create is not retried after observation authority changes and 
   assert.deepEqual({ writes: writes.length, staleRowVisible, confirmedShownAsFailure },
     { writes: 1, staleRowVisible: false, confirmedShownAsFailure: false },
     "confirmed A create must not become a retryable failure or leak A rows while B is current");
+});
+
+test("A confirmed observation survives a stale list reply and the incomplete list can be retried after authority is restored", async () => {
+  const serviceA = { ...observationService, project: privateObservation.project };
+  const serviceB = { ...serviceA, url: "https://other.example.test" };
+  const saved = { ...privateObservation, id: "orchard-2", name: "Saved during an authority change",
+    revision: "rev:created" };
+  const oldList = Promise.withResolvers();
+  const listStarted = Promise.withResolvers();
+  const pendingCreate = Promise.withResolvers();
+  const writeConfirmed = Promise.withResolvers();
+  let listReads = 0;
+  const h = await observationFailureHost({
+    service: serviceA,
+    request: ({ operation, params }) => {
+      if (operation === "observation.overview") return overview(privateObservation);
+      if (operation === "projects.list") return serviceResult({ projects: [saved.project] });
+      if (operation === "observation.list") {
+        if (++listReads === 1) {
+          listStarted.resolve();
+          return oldList.promise;
+        }
+        return serviceResult({ observations: [saved, privateObservation] });
+      }
+      assert.equal(operation, "observation.create");
+      assert.deepEqual(params, { project: saved.project, text: saved.name });
+      return pendingCreate.promise;
+    },
+  });
+  h.state.onSharedWrite = key => {
+    if (key === "waystation.observations.changed") writeConfirmed.resolve();
+  };
+  await h.settle();
+  await clickObservationControl(h, "+ Observation");
+  const dialog = await h.openDialog();
+  await listStarted.promise;
+
+  const input = findInput(dialog.view.render(), "Observation text");
+  assert.ok(input, "capture is available while the initial list request is pending");
+  input.type(saved.name);
+  await clickObservationControl(dialog, "Save observation");
+  assert.equal(operationCalls(h, "observation.create").length, 1);
+
+  const spacesProps = find(h.state.layout, "spaces").content.props;
+  spacesProps.waystationService = serviceB;
+  pendingCreate.resolve(serviceResult(saved));
+  await writeConfirmed.promise;
+  assert.equal(clickable(dialog.view.render(), saved.name), null, "the other authority cannot see the saved row");
+  spacesProps.waystationService = serviceA;
+  assert.ok(clickable(dialog.view.render(), saved.name), "the confirmed row is visible before the old read returns");
+
+  oldList.resolve(serviceResult({ observations: [privateObservation] }));
+  await dialog.settle();
+  const incomplete = dialog.view.render();
+  const listError = /load the full observation list|observation list (?:is )?incomplete/i;
+  assert.ok(clickable(incomplete, saved.name), "the pre-save snapshot cannot erase the confirmed row");
+  assert.equal(clickable(incomplete, privateNote), null, "the obsolete snapshot cannot stand in for a complete list");
+  assert.match(text(incomplete), listError, "the dialog identifies the partial list after authority returns");
+  await clickObservationControl(dialog, "Retry observations");
+  await dialog.settle();
+
+  const recovered = dialog.view.render();
+  assert.ok(clickable(recovered, privateNote), "retry loads the older saved row");
+  assert.ok(clickable(recovered, saved.name), "retry also preserves the confirmed row");
+  assert.equal(clickable(recovered, "Retry observations"), null);
+  assert.doesNotMatch(text(recovered), listError, "a successful retry clears the list error");
 });
 
 test("Unknown create outcome remains visible after the observation authority changes", async () => {
@@ -1996,6 +2264,188 @@ test("Observation uses the pinned project instead of discovering the focused che
   const tree = dialog.view.render();
   assert.ok(findInput(tree, "Observation text"), "the pinned project is selected for capture");
   assert.equal(clickable(tree, "mill"), null, "the focused checkout's project cannot replace the pin");
+});
+
+async function assertCheckoutRejectionRecovery({ code, category, message }) {
+  const folder = "/private/fixture/orchard-checkout";
+  let available = false;
+  const h = await observationFailureHost({
+    folder,
+    request: ({ operation, params }, elapse) => {
+      if (operation === "observation.overview") return overview();
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") {
+        assert.equal(params.project, "orchard");
+        return serviceResult({ observations: [privateObservation] });
+      }
+      assert.equal(operation, "creation.identify");
+      assert.equal(params.folder, folder);
+      if (!available) {
+        elapse(71);
+        return serviceError(code, `${message} Private fixture: Bearer ${privateCredential}, ${folder}`);
+      }
+      return serviceResult({ project: "orchard", root: folder });
+    },
+  });
+  await h.settle();
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const fallback = await h.openDialog();
+  await fallback.settle();
+  const choice = fallback.view.render();
+  assert.ok(clickable(choice, "orchard") && clickable(choice, "mill"), "the user must choose the project");
+  assert.equal(findInput(choice, "Observation text"), null);
+  assert.deepEqual(operationCalls(h, "observation.list"), [], "no project was guessed");
+
+  await clickObservationControl(fallback, "Done");
+  available = true;
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const recovered = await h.openDialog(1);
+  await recovered.settle();
+  assert.ok(findInput(recovered.view.render(), "Observation text"));
+  assert.ok(clickable(recovered.view.render(), privateNote));
+  assertObservationDiagnostic(h, {
+    action: /\badd\b|capture/i, operation: "creation.identify", category,
+    elapsed: 71, privateValues: [folder, message],
+  });
+}
+
+test("Observation [+] distinguishes checkout verification failure from service unreachability", async t => {
+  // These are the adapter's reply codes, not the upstream exceptions. Both
+  // open the same safe chooser but they should explain different failures.
+  await t.test("checkout verification failed", () => assertCheckoutRejectionRecovery({
+    code: "verification_failed",
+    category: /verif(?:ication)?[ _-]*(?:failed|failure)|checkout[ _-]*unverified/i,
+    message: "Could not verify the checkout and its Herdr machine.",
+  }));
+  await t.test("service unreachable", () => assertCheckoutRejectionRecovery({
+    code: "service_unreachable",
+    category: /service[ _-]*unreachable|connection[ _-]*refused/i,
+    message: "The Waystation service refused the connection.",
+  }));
+});
+
+test("Observation [+] checkout deadline opens one unscoped chooser and ignores late proof after focus changes", async () => {
+  const stalled = Promise.withResolvers(), entered = Promise.withResolvers();
+  const folder = "/private/fixture/old-checkout", nextFolder = "/private/fixture/new-checkout";
+  const h = await observationFailureHost({
+    folder,
+    request: ({ operation, params }) => {
+      if (operation === "observation.overview") return overview();
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") {
+        assert.equal(params.project, "mill", "only the currently verified project is read");
+        return serviceResult({ observations: [] });
+      }
+      assert.equal(operation, "creation.identify");
+      if (params.folder === folder) { entered.resolve(); return stalled.promise; }
+      assert.equal(params.folder, nextFolder);
+      return serviceResult({ project: "mill", root: nextFolder });
+    },
+  });
+  await h.settle();
+  await clickObservationControl(h, "+ Observation");
+  await entered.promise;
+  await h.advance(3_499, { settleTasks: false });
+  assert.deepEqual(h.calls, [], "no modal opens before the deadline while proof is pending");
+  await h.advance(1, { settleTasks: false });
+  const fallback = await h.openDialog();
+  await fallback.settle();
+  assert.ok(clickable(fallback.view.render(), "mill"), "the deadline leaves a usable, unscoped chooser");
+  assert.equal(findInput(fallback.view.render(), "Observation text"), null);
+  await clickObservationControl(fallback, "Done");
+
+  h.focus(nextFolder, "next");
+  stalled.resolve(serviceResult({ project: "orchard", root: folder }));
+  await h.settle();
+  assert.equal(h.calls.length, 1, "a late reply cannot open or replace the modal");
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const recovered = await h.openDialog(1);
+  await recovered.settle();
+  assert.match(text(recovered.view.render()), /Creation: mill/);
+  assertObservationDiagnostic(h, {
+    action: /\badd\b|capture/i, operation: /creation\.identify|checkout[ ._-]*(?:verif|identif)/i,
+    category: /deadline|timed?.?out|timeout/i, elapsed: 3_500, privateValues: [folder, nextFolder],
+  });
+});
+
+test("Observation [+] discards checkout proof when focus moves before verification finishes", async () => {
+  const oldRead = Promise.withResolvers(), entered = Promise.withResolvers();
+  const nextFolder = "/checkout/mill";
+  const h = await observationFailureHost({
+    folder: repo.folder,
+    request: ({ operation, params }) => {
+      if (operation === "observation.overview") return overview();
+      if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
+      if (operation === "observation.list") return serviceResult({ observations: [] });
+      assert.equal(operation, "creation.identify");
+      if (params.folder === repo.folder) { entered.resolve(); return oldRead.promise; }
+      assert.equal(params.folder, nextFolder);
+      return serviceResult({ project: "mill", root: nextFolder });
+    },
+  });
+  await h.settle();
+  await clickObservationControl(h, "+ Observation");
+  await entered.promise;
+  h.focus(nextFolder, "next");
+  oldRead.resolve(serviceResult({ project: "orchard", root: repo.folder }));
+  await h.settle();
+  const fallback = await h.openDialog();
+  await fallback.settle();
+  assert.ok(clickable(fallback.view.render(), "mill"), "a changed focus requires explicit project selection");
+  assert.equal(findInput(fallback.view.render(), "Observation text"), null);
+  assert.deepEqual(operationCalls(h, "observation.list"), []);
+  await clickObservationControl(fallback, "Done");
+
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const recovered = await h.openDialog(1);
+  await recovered.settle();
+  assert.deepEqual(operationCalls(h, "observation.list").map(call => call.params.project), ["mill"]);
+});
+
+test("Observation [+] retries transient inventory and list failures without losing a current service pin", async () => {
+  const service = { ...observationService, project: "orchard" };
+  let inventoryReads = 0, listReads = 0;
+  const h = await observationFailureHost({
+    service,
+    request: ({ operation, project, params }, elapse) => {
+      assert.equal(project, service.project, "each request stays on the current service pin");
+      if (operation === "observation.overview") return overview(privateObservation);
+      if (operation === "projects.list") {
+        if (++inventoryReads === 1) { elapse(83); return fixtureReadError(); }
+        return serviceResult({ projects: ["orchard", "mill"] });
+      }
+      assert.equal(operation, "observation.list");
+      assert.equal(params.project, "orchard");
+      if (++listReads === 1) { elapse(97); return fixtureReadError(); }
+      return serviceResult({ observations: [privateObservation] });
+    },
+  });
+  await h.settle();
+  await clickObservationControl(h, "+ Observation");
+  await h.settle();
+  const dialog = await h.openDialog();
+  await dialog.settle();
+  assert.doesNotMatch(text(dialog.view.render()), /No Creations are registered/);
+  await clickObservationControl(dialog, "Retry Creations");
+  await dialog.settle();
+  const failedList = dialog.view.render();
+  assert.ok(findInput(failedList, "Observation text"), "an unchanged pin remains selected after inventory retry");
+  assert.equal(clickable(failedList, "mill"), null);
+  assert.doesNotMatch(text(failedList), /No saved observations/);
+
+  await clickObservationControl(dialog, "Retry observations");
+  await dialog.settle();
+  assert.ok(clickable(dialog.view.render(), privateNote), "retry recovers saved observations");
+  assert.equal(clickable(dialog.view.render(), "Retry observations"), null);
+  for (const [operation, elapsed] of [["projects.list", 83], ["observation.list", 97]]) {
+    assertObservationDiagnostic(h, {
+      action: /\badd\b|capture|dialog/i, operation, category: /unavailable|reject|service.?error/i, elapsed,
+    });
+  }
 });
 
 test("Creations automatically remembers preexisting unfocused Spaces on all machines", async () => {

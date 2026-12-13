@@ -8,6 +8,32 @@ export class ObservationConflict extends Error {}
 export class ObservationUnknown extends Error {}
 export class ObservationRefusal extends Error {}
 
+function observationFailureCategory(error) {
+  if (error instanceof ServiceRejection) {
+    switch (error.code) {
+      case "service_error": return "service-error";
+      case "checkout_changed": return "checkout-changed";
+      case "unregistered": return "unregistered";
+      case "verification_failed": return "verification-failed";
+      case "service_unreachable": return "service-unreachable";
+      default: return "service-rejection";
+    }
+  }
+  return error instanceof ServiceUnconfirmed ? "unconfirmed-reply" : "read-error";
+}
+
+export function observationFailure(error, fallbackOperation) {
+  const requested = error instanceof ServiceRejection || error instanceof ServiceUnconfirmed ? error.operation : null;
+  const operation = ["projects.list", "observation.overview", "observation.list", "creation.identify"].includes(requested)
+    ? requested : fallbackOperation;
+  return { operation, category: observationFailureCategory(error) };
+}
+
+// Pass only fixed labels, never request values, response data, or error text.
+export function observationDiagnostic(action, operation, category, started, level = "warn") {
+  console[level](`Waystation Observations: action=${action} operation=${operation} category=${category} elapsedMs=${Math.max(0, Date.now() - started)}`);
+}
+
 export function observationTarget({ project, id }) {
   return projectSlug(project) && issueId(id) ? { project, id } : null;
 }

@@ -5,6 +5,7 @@ import { projectIconDigest, spaceIconKey, writeCachedIcons } from "./cached-icon
 import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, projectName, ready, routeFor, routeForAlias,
   ServiceRejection } from "./creation-cli.js";
 import { icon } from "./menus.js";
+import { observationFailure } from "./observation-cli.js";
 import { loadProjectIcon } from "./project-icon.js";
 import { closedSpaceMark, projectIconsOn, spaceAppearance, validMarkColor } from "./spaces.js";
 
@@ -45,13 +46,23 @@ export async function verifyObservationCheckout(cli, choice, pending) {
     return pending() && win?.active !== false && win?.visible !== false &&
       JSON.stringify(focusedCheckout()) === signature;
   };
-  if (!current()) return null;
-  const route = routeForAlias(await coreRoutes(), choice.machine);
-  if (!current() || !ready(route)) return null;
+  const changed = { category: "focus-changed", operation: "checkout.verify", level: "info" };
+  if (!current()) return changed;
+  let route;
+  try { route = routeForAlias(await coreRoutes(), choice.machine); }
+  catch { return current() ? { category: "routes-unavailable", operation: "herdr.routes" } : changed; }
+  const unavailable = { category: "route-unavailable", operation: "checkout.verify" };
+  if (!current()) return changed;
+  if (!ready(route)) return unavailable;
   // The adapter inspects the live cwd and verifies the permanent core identity.
   // A saved mapping alone does not prove which repository is currently there.
-  const project = await cli.identify(choice.folder, route);
-  return current() && ready(route) ? project : null;
+  try {
+    const project = await cli.identify(choice.folder, route);
+    if (!current()) return changed;
+    return ready(route) ? { project } : unavailable;
+  } catch (error) {
+    return current() ? observationFailure(error, "creation.identify") : changed;
+  }
 }
 
 function matchingSpaces(allSpaces, linked, route) {

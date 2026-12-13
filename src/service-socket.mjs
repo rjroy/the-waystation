@@ -546,58 +546,133 @@ function validateSelection(options) {
 
 class WorkerCapacityError extends Error {}
 
+const activeWorkerLimit = 4;
+const foregroundPendingLimit = 12;
+const workerDeadlineMs = 4500;
+const queuedReadOperations = new Set([
+  "creation/list", "creation/identify",
+  "observation/projects", "observation/overview", "observation/list", "observation/get",
+  "wick-read",
+]);
+
 // Each bounded worker uses the same lock and recovery path as local callers.
 // A separate process keeps synchronous flock and filesystem work off the listener.
-function workers(store) {
+function startWorker(input, finish) {
+  const child = spawn(process.execPath, [workerFile, "--service-worker"], {
+    detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
+  });
+  let result;
+  let failure;
+  let cancelled = false;
+  const cancel = () => {
+    if (cancelled || child.exitCode !== null || child.signalCode !== null) return;
+    cancelled = true;
+    if (child.pid === undefined) return;
+    // flock inherits the worker's process group and must not outlive it.
+    try { process.kill(-child.pid, "SIGKILL"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  };
+  child.stdio[4].on("error", (error) => { failure = error; cancel(); });
+  child.on("message", (message) => {
+    if (message?.type === "ready" && !cancelled) {
+      child.send(input, (error) => { if (error) { failure = error; cancel(); } });
+    } else if (message?.type === "result") {
+      result = message;
+      // Disarm only after all locked work has completed.
+      child.stdio[4].end("D");
+    }
+  });
+  child.once("error", (error) => { failure = error; });
+  child.once("exit", () => child.stdio[4].destroy());
+  child.once("close", (code) => {
+    if (failure || cancelled || code !== 0 || !result?.ok) finish(failure ?? new Error("worker failed or timed out"));
+    else finish(null, result.value);
+  });
+  return cancel;
+}
+
+function workers(store, maxPending = 0) {
   const active = new Set();
+  const pending = new Set();
   let stopping = false;
-  function run(operation, scope, id, request) {
-    if (stopping || active.size >= 4) {
+
+  function report(operation, reason, waitMs = 0) {
+    if (maxPending > 0) {
+      log("Worker pool: operation=%s reason=%s depth=%d wait_ms=%d", operation, reason, pending.size, Math.round(waitMs));
+    }
+  }
+
+  function dispatchPending() {
+    while (!stopping && active.size < activeWorkerLimit && pending.size) {
+      const task = pending.values().next().value;
+      pending.delete(task);
+      task.start();
+    }
+  }
+
+  function run(operation, scope, id, request, response) {
+    const queueable = maxPending > 0 && queuedReadOperations.has(operation);
+    const saturated = active.size >= activeWorkerLimit;
+    if (stopping || (saturated && (!queueable || pending.size >= maxPending))) {
+      report(operation, stopping ? "stopping" : queueable ? "queue_full" : "workers_full");
       const error = stopping ? new Error("worker unavailable") : new WorkerCapacityError("worker unavailable");
       return { promise: Promise.reject(error), cancel() {} };
     }
-    const child = spawn(process.execPath, [workerFile, "--service-worker"], {
-      detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
-    });
-    let result;
-    let failure;
-    let cancelled = false;
-    const cancel = () => {
-      if (cancelled || child.exitCode !== null || child.signalCode !== null) return;
-      cancelled = true;
-      if (child.pid === undefined) return;
-      // flock inherits the worker's process group and must not outlive it.
-      try { process.kill(-child.pid, "SIGKILL"); }
-      catch (error) { if (error.code !== "ESRCH") throw error; }
-    };
-    active.add(cancel);
-    const timer = setTimeout(cancel, 4500);
-    const promise = new Promise((resolvePromise, reject) => {
-      child.stdio[4].on("error", (error) => { failure = error; cancel(); });
-      child.on("message", (message) => {
-        if (message?.type === "ready") {
-          child.send({ store, operation, scope, id, request }, (error) => { if (error) { failure = error; cancel(); } });
-        } else if (message?.type === "result") {
-          result = message;
-          // Disarm only after all locked work has completed.
-          child.stdio[4].end("D");
-        }
-      });
-      child.once("error", (error) => { failure = error; });
-      child.once("exit", () => child.stdio[4].destroy());
-      child.once("close", (code) => {
+
+    const admittedAt = performance.now();
+    const deadline = admittedAt + workerDeadlineMs;
+    let task;
+    const promise = new Promise((resolveTask, reject) => {
+      let cancelActive;
+      const discard = (reason) => {
         clearTimeout(timer);
-        active.delete(cancel);
-        if (failure || cancelled || code !== 0 || !result?.ok) reject(failure ?? new Error("worker failed or timed out"));
-        else resolvePromise(result.value);
-      });
+        if (reason === "queue_deadline") report(operation, reason, performance.now() - admittedAt);
+        reject(new Error("worker unavailable"));
+      };
+      task = {
+        start() {
+          // The socket can be destroyed before its response emits "close".
+          if (saturated && (response?.destroyed || response?.socket?.destroyed)) {
+            discard("disconnected");
+            return;
+          }
+          if (queueable && performance.now() >= deadline) { discard("queue_deadline"); return; }
+          try {
+            cancelActive = startWorker({ store, operation, scope, id, request }, (error, value) => {
+              clearTimeout(timer);
+              active.delete(cancelActive);
+              if (error) reject(error);
+              else if (queueable && performance.now() >= deadline) reject(new Error("worker timed out"));
+              else resolveTask(value);
+              // Keep cancelled workers in the active limit until their child closes.
+              dispatchPending();
+            });
+            active.add(cancelActive);
+          } catch (error) {
+            clearTimeout(timer);
+            reject(error);
+          }
+        },
+        cancel(reason) {
+          if (pending.delete(task)) discard(reason);
+          else cancelActive?.();
+        },
+      };
+      // Queueing spends the same deadline as startup and execution.
+      const timer = setTimeout(() => task.cancel("queue_deadline"), workerDeadlineMs);
+      if (!saturated) task.start();
+      else {
+        pending.add(task);
+        if (pending.size === 1) report(operation, "queued_workers_full");
+      }
     });
-    return { promise, cancel };
+    return { promise, cancel: () => task.cancel("disconnected") };
   }
   return {
     run,
     stop() {
       stopping = true;
+      for (const task of pending) task.cancel("stopping");
       for (const cancel of active) cancel();
     },
   };
@@ -631,7 +706,7 @@ export async function startService({
   // Bounded read workers are short-lived. Keep the last derived index in the
   // listener and let each worker revalidate it under the canonical lock.
   let wickIssueIndex;
-  const pool = workers(store);
+  const pool = workers(store, foregroundPendingLimit);
   const abort = () => {
     wickWorker?.stop();
     wickPool?.stop();
@@ -694,7 +769,7 @@ export async function startService({
           if (write && applicationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
           const request = creationRequest(creationRoute, body);
           if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
-          const task = pool.run(`creation/${creationRoute}`, undefined, undefined, request);
+          const task = pool.run(`creation/${creationRoute}`, undefined, undefined, request, res);
           const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
           res.once("close", cancelOnClose);
           try {
@@ -710,10 +785,11 @@ export async function startService({
             reply(res, result.status, result.body, result.aliases);
           } catch (error) {
             if (write && error instanceof WorkerCapacityError) {
-              log("Creation remember refused before dispatch: worker pool full");
               if (!res.destroyed) reply(res, 503, { error: "service_busy" });
             } else {
-              log("Creation %s worker failed or was interrupted", creationRoute);
+              if (!res.destroyed && !(error instanceof WorkerCapacityError)) {
+                log("Creation %s worker failed or was interrupted", creationRoute);
+              }
               if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
             }
           } finally {
@@ -826,7 +902,7 @@ export async function startService({
               (observation === "patch" && !Object.hasOwn(body, "text") && !Object.hasOwn(body, "status"))) {
             reply(res, 400, { error: "invalid_request" }); return;
           }
-          const task = pool.run(`observation/${observation}`, undefined, undefined, body);
+          const task = pool.run(`observation/${observation}`, undefined, undefined, body, res);
           const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
           res.once("close", cancelOnClose);
           try {
@@ -867,7 +943,7 @@ export async function startService({
         }
         const task = wickRoute ? pool.run("wick-read", scope, body.id, {
           enabled: !!wickConfig, index: wickRoute === "latest" ? wickIssueIndex : undefined,
-        }) :
+        }, res) :
           pool.run(issueRoute ? "issue" : "work", scope, body.id, references);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
@@ -1002,6 +1078,6 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-watchdog") 
   });
   process.stdin.on("end", () => { if (!disarmed) terminate(); });
   process.stdin.on("error", () => { if (!disarmed) terminate(); });
-  setTimeout(terminate, 4500);
+  setTimeout(terminate, workerDeadlineMs);
   process.stdout.write("ready\n");
 }

@@ -29,7 +29,7 @@ export default class SheetSide extends View {
       const current = () => sameService(service, layoutService());
       if (service && sameService(service, options.waystationService)) {
         this.observations = new Observations(observationClient(service, current), {
-          ...options, defaultProject: service.project ?? options.defaultProject, authorityCurrent: current,
+          ...options, pinnedProject: service.project, authorityCurrent: current,
         }, cx);
       }
       return;
