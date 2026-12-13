@@ -3,7 +3,8 @@ import { assertOrdinaryWriter, prepareWorkerEnrollment } from "./knowledge-autho
 import { assignKnowledgeWorkerLocked, runKnowledgeOperationLocked } from "./knowledge-store.mjs";
 import { commitKnowledgeFiles, readKnowledgeEpoch } from "./knowledge-transaction.mjs";
 import { withStoreLock } from "./store-init.mjs";
-import { readSnapshot, storePath } from "./work-query.mjs";
+import { projectRecords, readSnapshot, storePath } from "./work-query.mjs";
+import { resolveProjectId } from "./project-records.mjs";
 import { resolveStore } from "./store-config.mjs";
 
 const log = debuglog("waystation");
@@ -47,7 +48,9 @@ function executeLocked(location, sessionID, operation, input) {
     if (["proposal-get", "proposal-edit", "accept", "reject"].includes(operation)) {
       proposalForProject(store, project, sessionID, input.proposal);
     }
-    if (operation === "import" && input.project !== project) throw new Error("Import must target the active project.");
+    if (operation === "import" && resolveProjectId(projectRecords(store), input.project) !== project) {
+      throw new Error("Import must target the active project.");
+    }
     return runKnowledgeOperationLocked(store, operation, input, { sessionID });
   });
 }

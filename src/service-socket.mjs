@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
 import { issueIdPattern, readStoreEpoch, withStoreLockTimeout } from "./store-init.mjs";
 import { orderWork, projectRecords, readIssueCreationIndexLocked, readIssueListLocked, readIssues, storePath } from "./work-query.mjs";
+import { requestedProjectAliases, resolveIssueId, resolveProjectId } from "./project-records.mjs";
 import { workIssue, workRow } from "./work-view.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { issueListPriorities, issueListStatuses } from "./issue-list.mjs";
@@ -23,6 +24,7 @@ import { creationOperation, creationRequest, resolveWickCheckout } from "./creat
 import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 
 const maxBody = 16 * 1024;
+const maxResponseBytes = 1024 * 1024; // Match the service client's response body limit.
 const workerFile = fileURLToPath(import.meta.url);
 const log = debuglog("waystation");
 
@@ -58,9 +60,21 @@ function ensureAbsent(path) {
   throw new Error("Socket path already exists; remove it only after verifying it is stale");
 }
 
-function reply(res, status, body) {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-  res.end(JSON.stringify(body));
+function reply(res, status, body, aliases) {
+  let serialized = JSON.stringify(body);
+  if (body && Object.hasOwn(body, "projectNames")) {
+    const bytes = Buffer.byteLength(serialized);
+    if (bytes > maxResponseBytes) {
+      // Keep the original inventory even when its optional labels don't fit.
+      const { projectNames: _projectNames, ...inventory } = body;
+      serialized = JSON.stringify(inventory);
+      log("Omitted optional project names from %d-byte service response", bytes);
+    }
+  }
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  if (aliases) headers["waystation-project-aliases"] = JSON.stringify(aliases);
+  res.writeHead(status, headers);
+  res.end(serialized);
 }
 
 function readBody(req, res, callback, limit = maxBody) {
@@ -99,19 +113,27 @@ function readBody(req, res, callback, limit = maxBody) {
 }
 
 function resolveProject(projects, scope) {
-  if (scope.project) return projects.some(({ slug }) => slug === scope.project) ? scope.project : null;
+  if (scope.project) return resolveProjectId(projects, scope.project) ?? null;
   const matches = projects.filter(({ github }) => github === scope.repository);
   return matches.length > 1 ? false : matches[0]?.slug ?? null;
 }
 
-function work(store, scope) {
+const aliasesFor = (projects, scope, ...refs) =>
+  requestedProjectAliases(projects, scope?.project, scope?.expectedProject, ...refs);
+
+function work(store, scope, references) {
   return withStoreLockTimeout(store, () => {
     const projects = projectRecords(store);
     const project = resolveProject(projects, scope);
     if (project === false) return { error: "repository_ambiguous" };
-    if (!project) return scope.repository ? { project: null, inProgress: [], ready: [] } : null;
+    if (!project || (scope.expectedProject && project !== resolveProjectId(projects, scope.expectedProject))) {
+      return scope.repository ? { project: null, inProgress: [], ready: [] } : null;
+    }
     const result = orderWork(readIssues(store, projects), project);
-    return { project: result.project, inProgress: result.inProgress.map(workRow), ready: result.ready.map(workRow) };
+    const name = projects.find(({ slug }) => slug === project).name;
+    return { body: { project, ...(name && name !== project ? { projectName: name } : {}),
+      inProgress: result.inProgress.map(workRow), ready: result.ready.map(workRow) },
+    aliases: aliasesFor(projects, scope, ...(references ?? [])) };
   }, 3);
 }
 
@@ -121,10 +143,10 @@ function issueWork(store, scope, id) {
     const project = resolveProject(projects, scope);
     if (project === false) return { error: "repository_ambiguous" };
     if (!project) return { error: "project_unregistered" };
-    if (scope.repository && project !== scope.expectedProject) return { error: "issue_unavailable" };
+    if (scope.expectedProject && project !== resolveProjectId(projects, scope.expectedProject)) return { error: "issue_unavailable" };
     const snapshot = orderWork(readIssues(store, projects), project);
-    const issue = workIssue(snapshot, store, id);
-    return issue ? { issue } : { error: "issue_unavailable" };
+    const issue = workIssue(snapshot, store, resolveIssueId(projects, id));
+    return issue ? { issue, aliases: aliasesFor(projects, scope, id) } : { error: "issue_unavailable" };
   }, 3);
 }
 
@@ -134,7 +156,7 @@ function wickRead(store, scope, id, request) {
     const project = resolveProject(projects, scope);
     if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
     if (!project) return { status: 404, body: { error: "project_unregistered" } };
-    if (scope.expectedProject && project !== scope.expectedProject) {
+    if (scope.expectedProject && project !== resolveProjectId(projects, scope.expectedProject)) {
       return { status: 404, body: { error: "issue_unavailable" } };
     }
     const epoch = readStoreEpoch(store);
@@ -142,17 +164,18 @@ function wickRead(store, scope, id, request) {
     const dates = snapshot?.index.dates;
     const latestIssueCreatedAt = dates && Object.hasOwn(dates, project) ? dates[project] : null;
     const body = wickReadLocked(store, project, projects, {
-      id, enabled: request.enabled, epoch, latestIssueCreatedAt, records: snapshot?.records,
+      id: resolveIssueId(projects, id), enabled: request.enabled, epoch, latestIssueCreatedAt, records: snapshot?.records,
     });
     if (!body) return { status: 404, body: { error: "issue_unavailable" } };
-    return { status: 200, body, ...(snapshot?.records ? { index: snapshot.index } : {}) };
+    return { status: 200, body, aliases: aliasesFor(projects, scope, id), ...(snapshot?.records ? { index: snapshot.index } : {}) };
   }, 3);
 }
 
 function issueListRequest(body) {
   if (!plainObject(body)) return null;
   const scope = Object.hasOwn(body, "project")
-    ? slug(body.project) && { project: body.project }
+    ? slug(body.project) && { project: body.project,
+      ...(slug(body.expectedProject) ? { expectedProject: body.expectedProject } : {}) }
     : isCanonicalGitHubRepository(body.repository) && { repository: body.repository };
   if (!scope || Object.keys(body).some((key) => !Object.hasOwn(scope, key) &&
       !["status", "priority", "all", "after"].includes(key))) return null;
@@ -170,6 +193,11 @@ function issueListRead(store, { scope, filters, after }) {
     const project = resolveProject(projects, scope);
     if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
     if (!project) return { status: 404, body: { error: "project_unregistered" } };
+    if (scope.expectedProject && project !== resolveProjectId(projects, scope.expectedProject)) {
+      return { status: 404, body: { error: "project_unregistered" } };
+    }
+    const aliases = aliasesFor(projects, scope, after);
+    after = resolveIssueId(projects, after);
     const { issues } = readIssueListLocked(store, projects, project, filters);
     const rows = [];
     let bytes = Buffer.byteLength(JSON.stringify({ project, issues: [] }));
@@ -179,20 +207,20 @@ function issueListRead(store, { scope, filters, after }) {
       const rowBytes = Buffer.byteLength(JSON.stringify(row)) + (rows.length ? 1 : 0);
       // Reserve the JSON member (and comma) for a cursor when more rows follow.
       const cursorBytes = i + 1 < issues.length ? Buffer.byteLength(JSON.stringify({ next: row.id })) - 1 : 0;
-      if (bytes + rowBytes + cursorBytes > 1024 * 1024) {
+      if (bytes + rowBytes + cursorBytes > maxResponseBytes) {
         if (!rows.length) return { status: 413, body: { error: "issue_row_too_large" } };
-        return { status: 200, body: { project, issues: rows, next: rows.at(-1).id } };
+        return { status: 200, body: { project, issues: rows, next: rows.at(-1).id }, aliases };
       }
       rows.push(row);
       bytes += rowBytes;
     }
-    return { status: 200, body: { project, issues: rows } };
+    return { status: 200, body: { project, issues: rows }, aliases };
   }, 3);
 }
 
 const issueArguments = {
   get: ["id"], find: ["query", "targetProject"],
-  create: ["type", "name", "parent", "blocked_by", "priority", "status", "description", "notes"],
+  create: ["type", "name", "parent", "blocked_by", "priority", "status", "description", "notes", "targetProject"],
   patch: ["id", "revision", "changes"], claim: ["id"],
   release: ["id", "epoch", "generation"], takeover: ["id", "previousSession", "epoch", "generation"],
   "transfer-preview": ["id", "destination"], "transfer-confirm": ["id", "destination", "token"],
@@ -241,11 +269,12 @@ function refreshRequest(body) {
 function knowledgeRead(store, request) {
   return withStoreLockTimeout(store, () => {
     const projects = projectRecords(store);
-    if (request.scope !== "global" && !projects.some(({ slug }) => slug === request.scope)) {
+    if (request.scope !== "global" && !resolveProjectId(projects, request.scope)) {
       return { status: 404, body: { error: "project_unregistered" } };
     }
     try {
-      return { status: 200, body: readKnowledgeLocked(store, request) };
+      return { status: 200, body: readKnowledgeLocked(store, request, projects),
+        aliases: requestedProjectAliases(projects, request.scope) };
     } catch (error) {
       if (error instanceof KnowledgeNotFoundError) return { status: 404, body: { error: "knowledge_unavailable" } };
       throw error;
@@ -318,15 +347,15 @@ function hostKnowledgeOperation(store, operation, request) {
     const project = resolveProject(projects, request.caller.scope);
     if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
     if (!project) return { status: 404, body: { error: "project_unregistered" } };
-    if (request.caller.scope.repository && project !== request.caller.scope.expectedProject) {
+    if (request.caller.scope.repository && project !== resolveProjectId(projects, request.caller.scope.expectedProject)) {
       return { status: 404, body: { error: "project_unavailable" } };
     }
     if (["add", "patch", "remove"].includes(operation) && request.input.scope !== "global" &&
-        !projects.some(({ slug }) => slug === request.input.scope)) {
+        !resolveProjectId(projects, request.input.scope)) {
       return { status: 400, body: { error: "invalid_request" } };
     }
-    if ((operation === "import" && request.input.project !== project) ||
-        (operation === "proposal-edit" && request.input.changes.some((change) => change.scope !== project))) {
+    if ((operation === "import" && resolveProjectId(projects, request.input.project) !== project) ||
+        (operation === "proposal-edit" && request.input.changes.some((change) => resolveProjectId(projects, change.scope) !== project))) {
       return { status: 400, body: { error: "invalid_request" } };
     }
     try {
@@ -337,7 +366,8 @@ function hostKnowledgeOperation(store, operation, request) {
       }
       if (["add", "patch", "remove", "import"].includes(operation)) assertOrdinaryWriter(store, request.caller.session);
       const sessionID = `host:${request.host}:${request.caller.session}`;
-      return { status: 200, body: runKnowledgeOperationLocked(store, operation, request.input, { sessionID, expectedProject: project }) };
+      return { status: 200, body: runKnowledgeOperationLocked(store, operation, request.input, { sessionID, expectedProject: project }),
+        aliases: aliasesFor(projects, request.caller.scope, request.input.scope) };
     } catch (error) {
       if (error instanceof OrdinaryWriterDeniedError || error instanceof ReviewWorkerDeniedError ||
           error instanceof KnowledgeGrantDeniedError) return { status: 403, body: { error: "write_forbidden" } };
@@ -356,17 +386,19 @@ function refreshRead(store, request) {
     const project = resolveProject(projects, request.scope);
     if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
     if (!project) return { status: 404, body: { error: "project_unregistered" } };
-    if (request.scope.repository && project !== request.scope.expectedProject) {
+    if (request.scope.repository && project !== resolveProjectId(projects, request.scope.expectedProject)) {
       return { status: 404, body: { error: "project_unavailable" } };
     }
-    const registered = new Set(projects.map(({ slug }) => slug));
-    if (request.input.issueRefs?.some(({ project: target }) => !registered.has(target)) ||
-        request.input.knowledgeRefs?.some(({ scope }) => scope !== "global" && !registered.has(scope))) {
+    if (request.input.issueRefs?.some(({ project: target }) => !resolveProjectId(projects, target)) ||
+        request.input.knowledgeRefs?.some(({ scope }) => scope !== "global" && !resolveProjectId(projects, scope))) {
       return { status: 400, body: { error: "invalid_request" } };
     }
     const snapshot = orderWork(readIssues(store, projects), project);
     try {
-      return { status: 200, body: sessionOperationLocked(store, snapshot, "service-read", "refresh", request.input) };
+      const { issueIds = [], issueRefs = [], knowledgeRefs = [] } = request.input;
+      return { status: 200, body: sessionOperationLocked(store, snapshot, "service-read", "refresh", request.input),
+        aliases: aliasesFor(projects, request.scope, ...issueIds, ...issueRefs.flatMap(({ project, id }) => [project, id]),
+          ...knowledgeRefs.map(({ scope }) => scope)) };
     } catch (error) {
       if (error instanceof IssueScopeError) return { status: 404, body: { error: "issue_unavailable" } };
       throw error;
@@ -402,14 +434,16 @@ function issueRequest(operation, body) {
 
 function applicationIssue(store, operation, request) {
   return withStoreLockTimeout(store, () => {
-    const project = resolveProject(projectRecords(store), request.scope);
+    const projects = projectRecords(store);
+    const project = resolveProject(projects, request.scope);
     if (project === false) return { status: 409, body: { error: "repository_ambiguous" } };
     if (!project) return { status: 404, body: { error: "project_unregistered" } };
-    if (request.scope.repository && project !== request.scope.expectedProject) {
+    if (request.scope.repository && project !== resolveProjectId(projects, request.scope.expectedProject)) {
       return { status: 404, body: { error: "issue_unavailable" } };
     }
     try {
-      return { status: 200, body: sessionOperationLocked(store, { project }, request.session ?? "service-read", operation, request.input) };
+      return { status: 200, body: sessionOperationLocked(store, { project }, request.session ?? "service-read", operation, request.input),
+        aliases: aliasesFor(projects, request.scope, request.input.id, request.input.project, request.input.destination) };
     } catch (error) {
       let status, code;
       if (error instanceof IssueNotFoundError || error instanceof IssueScopeError) [status, code] = [404, "issue_unavailable"];
@@ -424,7 +458,7 @@ function applicationIssue(store, operation, request) {
   }, 3);
 }
 
-function selectionRegistry(options, projects) {
+function selectionRegistry(options, readProjects) {
   const { now = Date.now, ttlMs = 30_000, maxEntries = 512 } = options;
   const entries = new Map();
   const identifiers = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -434,7 +468,7 @@ function selectionRegistry(options, projects) {
   const prune = (time) => {
     for (const [key, entry] of entries) if (time >= entry.expiresAt) entries.delete(key);
   };
-  return (route, body) => {
+  return async (route, body) => {
     const report = route === "/v1/selection/report";
     const keys = report
       ? ["project", "coreId", "terminalId", "sessionId", "publisherId", "sequence"]
@@ -446,24 +480,26 @@ function selectionRegistry(options, projects) {
           !Number.isSafeInteger(body.sequence) || body.sequence < 0))) {
       return { status: 400, body: { error: "invalid_request" } };
     }
-    if (!projects.has(body.project)) return { status: 404, body: { error: "project_unregistered" } };
+    const projects = await readProjects();
+    const project = resolveProjectId(projects, body.project);
+    if (!project) return { status: 404, body: { error: "project_unregistered" } };
     const time = now();
     if (!Number.isFinite(time)) return { status: 503, body: { error: "selection_unavailable" } };
     prune(time);
     const key = JSON.stringify([body.coreId, body.terminalId]);
     const current = entries.get(key);
     if (!report) {
-      const selection = current?.project === body.project && current.sessionId !== null
-        ? { project: current.project, coreId: body.coreId, terminalId: body.terminalId, sessionId: current.sessionId }
+      const selection = current && resolveProjectId(projects, current.project) === project && current.sessionId !== null
+        ? { project, coreId: body.coreId, terminalId: body.terminalId, sessionId: current.sessionId }
         : null;
-      return { status: 200, body: { selection } };
+      return { status: 200, body: { selection }, aliases: aliasesFor(projects, body) };
     }
     if (current?.publisherId === body.publisherId && body.sequence <= current.sequence) {
       return { status: 409, body: { error: "stale_sequence" } };
     }
     if (!current && entries.size >= maxEntries) return { status: 503, body: { error: "selection_capacity" } };
     entries.set(key, {
-      project: body.project, sessionId: body.sessionId, publisherId: body.publisherId,
+      project, sessionId: body.sessionId, publisherId: body.publisherId,
       sequence: body.sequence, expiresAt: time + ttlMs,
     });
     return { status: 200, body: { ok: true } };
@@ -605,8 +641,8 @@ export async function startService({
   try {
     if (signal?.aborted) throw new Error("Service startup cancelled");
     ensureAbsent(socket);
-    const projects = await pool.run("startup").promise;
-    const handleSelection = selection === undefined ? null : selectionRegistry(selection, new Set(projects));
+    await pool.run("startup").promise;
+    const handleSelection = selection === undefined ? null : selectionRegistry(selection, () => pool.run("startup").promise);
     const reservations = dispatchReservations();
     let heavyKnowledgeRequests = 0;
     if (signal?.aborted) throw new Error("Service startup cancelled");
@@ -664,7 +700,14 @@ export async function startService({
           try {
             const result = await task.promise;
             log("Creation %s completed: %d %s", creationRoute, result.status, result.body.error ?? "ok");
-            if (!res.destroyed) reply(res, result.status, result.body);
+            if (res.destroyed) return;
+            // Older remember clients treat extra response fields as an unknown write outcome.
+            if (write && result.status === 200 && req.headers["waystation-creation-fields"] !== "projectName") {
+              const { project, systemId, folder } = result.body;
+              reply(res, 200, { project, systemId, folder }, result.aliases);
+              return;
+            }
+            reply(res, result.status, result.body, result.aliases);
           } catch (error) {
             if (write && error instanceof WorkerCapacityError) {
               log("Creation remember refused before dispatch: worker pool full");
@@ -702,7 +745,7 @@ export async function startService({
               reply(res, 200, { reservation });
               return;
             }
-            if (!res.destroyed) reply(res, result.status, result.body);
+            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
           } catch {
             if (!res.destroyed) reply(res, 503, { error: ["proposal-get", "dispatch-check"].includes(hostOperation) ? "read_failed" : "write_outcome_unknown" });
           } finally {
@@ -711,8 +754,12 @@ export async function startService({
           return;
         }
         if (selectionRoute) {
-          const result = handleSelection(req.url, body);
-          reply(res, result.status, result.body);
+          try {
+            const result = await handleSelection(req.url, body);
+            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
+          } catch {
+            if (!res.destroyed) reply(res, 503, { error: "selection_unavailable" });
+          }
           return;
         }
         if (readRoute) {
@@ -730,7 +777,7 @@ export async function startService({
           res.once("close", cancelOnClose);
           try {
             const result = await task.promise;
-            if (!res.destroyed) reply(res, result.status, result.body);
+            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
           } catch {
             if (!res.destroyed) reply(res, 503, { error: "read_failed" });
           } finally {
@@ -749,7 +796,7 @@ export async function startService({
           res.once("close", cancelOnClose);
           try {
             const result = await task.promise;
-            if (!res.destroyed) reply(res, result.status, result.body);
+            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
           } catch {
             if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
           } finally {
@@ -763,13 +810,14 @@ export async function startService({
           const inventory = observation === "projects" || observation === "overview";
           const required = [...(inventory ? [] : ["project"]), ...(["get", "patch"].includes(observation) ? ["id"] : []),
             ...(observation === "create" ? ["text"] : []), ...(observation === "patch" ? ["revision"] : [])];
-          const allowed = new Set(["project", ...required, ...(observation === "patch" ? ["text", "status"] : []),
+          const allowed = new Set(["project", "expectedProject", ...required, ...(observation === "patch" ? ["text", "status"] : []),
             ...(observation === "list" ? ["after"] : [])]);
           const validText = (value) => typeof value === "string" && !!value.trim() &&
             !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value);
           if (!body || typeof body !== "object" || Array.isArray(body) ||
               Object.keys(body).some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(body, key)) ||
               (Object.hasOwn(body, "project") && !slug(body.project)) ||
+              (Object.hasOwn(body, "expectedProject") && (!slug(body.expectedProject) || !slug(body.project))) ||
               (Object.hasOwn(body, "id") && (typeof body.id !== "string" || !issueIdPattern.test(body.id))) ||
               (Object.hasOwn(body, "after") && (typeof body.after !== "string" || !issueIdPattern.test(body.after))) ||
               (Object.hasOwn(body, "revision") && (typeof body.revision !== "string" || !/^[a-f0-9]{64}$/.test(body.revision))) ||
@@ -783,7 +831,7 @@ export async function startService({
           res.once("close", cancelOnClose);
           try {
             const result = await task.promise;
-            if (!res.destroyed) reply(res, result.status, result.body);
+            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
           } catch {
             // A worker can be interrupted after publishing a recoverable journal.
             if (!res.destroyed) reply(res, 503, { error: write ? "write_outcome_unknown" : "read_failed" });
@@ -797,19 +845,30 @@ export async function startService({
         const expectedProject = typeof body?.expectedProject === "string" &&
           /^[a-z0-9]+$/.test(body.expectedProject) && body.expectedProject !== "global";
         const detailRoute = issueRoute || wickRoute === "issue";
-        const expectedKeys = detailRoute && repository ? 3 : detailRoute ? 2 : 1;
+        const workRoute = req.url === "/v1/work";
+        const allowsExpected = detailRoute || wickRoute === "latest" && project || workRoute && repository;
+        const keys = [project ? "project" : "repository", ...(detailRoute ? ["id"] : []),
+          ...(allowsExpected && expectedProject ? ["expectedProject"] : [])];
         if (!body || typeof body !== "object" || Array.isArray(body) ||
-            Object.keys(body).length !== expectedKeys || project === repository ||
+            !exactFields(body, keys) || project === repository ||
             (detailRoute && repository && !expectedProject) ||
             (detailRoute && (typeof body.id !== "string" || !/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(body.id)))) {
           reply(res, 400, { error: "invalid_request" }); return;
         }
-        const scope = project ? { project: body.project } :
-          detailRoute ? { repository: body.repository, expectedProject: body.expectedProject } : { repository: body.repository };
+        const scope = project ? { project: body.project, ...(expectedProject ? { expectedProject: body.expectedProject } : {}) } :
+          { repository: body.repository, ...(expectedProject ? { expectedProject: body.expectedProject } : {}) };
+        let references;
+        if (workRoute && req.headers["waystation-work-references"] !== undefined) {
+          try { references = JSON.parse(req.headers["waystation-work-references"]); } catch { /* rejected below */ }
+          if (!Array.isArray(references) || references.length !== 2 ||
+              (references[0] !== null && !slug(references[0])) || !referenceId(references[1])) {
+            reply(res, 400, { error: "invalid_request" }); return;
+          }
+        }
         const task = wickRoute ? pool.run("wick-read", scope, body.id, {
           enabled: !!wickConfig, index: wickRoute === "latest" ? wickIssueIndex : undefined,
         }) :
-          pool.run(issueRoute ? "issue" : "work", scope, body.id);
+          pool.run(issueRoute ? "issue" : "work", scope, body.id, references);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
         try {
@@ -827,16 +886,16 @@ export async function startService({
               // Older Windows adapters require this exact three-key response.
               if (req.headers["waystation-wick-fields"] !== "latestIssueCreatedAt") {
                 const { project, status, answer } = result.body;
-                reply(res, 200, { project, status, answer });
+                reply(res, 200, { project, status, answer }, result.aliases);
                 return;
             }
              }
-            reply(res, result.status, result.body);
+            reply(res, result.status, result.body, result.aliases);
           } else if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
           else if (issueRoute && result.error) reply(res, 404, { error: result.error });
-          else if (issueRoute) reply(res, 200, result.issue);
+          else if (issueRoute) reply(res, 200, result.issue, result.aliases);
           else if (!result) reply(res, 404, { error: "project_unregistered" });
-          else reply(res, 200, result);
+          else reply(res, 200, result.body ?? result, result.aliases);
         } catch {
           if (!res.destroyed) reply(res, 503, { error: "read_failed" });
         } finally {
@@ -903,8 +962,8 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
     let message;
     try {
       const value = operation === "startup"
-        ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug }) => slug), 3)
-        : operation === "work" ? work(store, scope)
+        ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug, aliases }) => ({ slug, aliases })), 3)
+        : operation === "work" ? work(store, scope, request)
           : operation === "issue" ? issueWork(store, scope, id)
             : operation === "wick-read" ? wickRead(store, scope, id, request)
             : operation === "wick-checkout" ? resolveWickCheckout(store, request.project)

@@ -138,14 +138,12 @@ test("service-mode registration refuses to mutate a writable local store", { ski
   const tmp = dirname(store);
   success(invokeWithEnv(store, { WAYSTATION_MODE: "local", WAYSTATION_SOCKET: undefined, TMPDIR: tmp }, "init"));
   const before = snapshot(store);
-  const socket = join(tmp, "nonexistent.sock");
-  assert.equal(existsSync(socket), false);
   const result = invokeWithEnv(store, {
     WAYSTATION_MODE: "service",
-    WAYSTATION_SOCKET: socket,
+    WAYSTATION_URL: "https://127.0.0.1:1",
     TMPDIR: tmp,
   }, "register", "alpha", repo);
-  refused(result, /service[\s-]*mode/i);
+  refused(result, /service[\s-]*mode|WAYSTATION_MODE=service/i);
   assert.deepEqual(snapshot(store), before, "service-mode registration must not mutate the local store");
   assert.equal(existsSync(join(store, "projects", "alpha.md")), false, "service-mode registration must not write a project record");
 });

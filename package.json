@@ -16,6 +16,7 @@
     "src/creation-client.mjs",
     "src/observation-cli.mjs",
     "src/observation-operation.mjs",
+    "src/project-records.mjs",
     "src/github-repository.mjs",
     "src/selection-observer.mjs",
     "src/tui.tsx",

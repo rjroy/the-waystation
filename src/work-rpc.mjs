@@ -1,6 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc";
 import { repositoryForLocation } from "./github-repository.mjs";
-import { requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceWork, serviceWorkIssue } from "./service-client.mjs";
+import { canonicalIssue, canonicalProject, requireServiceConfig, serviceConfigurationKey, serviceEnvironment,
+  serviceWork, serviceWorkIssue } from "./service-client.mjs";
 
 const string = { type: "string" };
 const key = { type: "string", minLength: 1 };
@@ -29,7 +30,10 @@ export const workRpc = Rpc.define({
   methods: {
     work: {
       input: shape({ sessionID: key }),
-      output: shape({ project: { anyOf: [string, { type: "null" }] }, inProgress: rows, ready: rows }),
+      output: {
+        ...shape({ project: { anyOf: [string, { type: "null" }] }, inProgress: rows, ready: rows }),
+        properties: { project: { anyOf: [string, { type: "null" }] }, inProgress: rows, ready: rows, projectName: string },
+      },
       errors,
     },
     issue: {
@@ -72,17 +76,19 @@ export async function registerWorkRpc(ctx, serviceOptions) {
         }
       };
       await unchanged();
-      const work = await serviceWork(env, signal, repository);
+      const work = await serviceWork(env, signal, repository, detail ? { references: [input.project ?? null, input.id] } : undefined);
       await unchanged();
       if (!detail) return work;
-      if (!work.project || (input.project !== undefined && input.project !== work.project) ||
-          ![...work.inProgress, ...work.ready].some((item) => item.id === input.id)) {
+      const id = canonicalIssue(work, input.id);
+      if (!work.project || (input.project !== undefined && canonicalProject(work, input.project) !== work.project) ||
+          ![...work.inProgress, ...work.ready].some((row) => row.id === id)) {
         return error("issue_unavailable", "This issue is no longer in the work list.", {});
       }
-      const issue = await serviceWorkIssue(input.id, env, signal, repository, work.project);
+      const issue = await serviceWorkIssue(id, env, signal, repository, work.project);
       await unchanged();
       return issue;
-    } catch {
+    } catch (cause) {
+      if (cause?.code === "issue_unavailable") return error("issue_unavailable", "This issue is no longer in the work list.", {});
       return error("read_failed", "Could not read the active session's Waystation work.", {});
     }
   }

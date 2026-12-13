@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { run } from "../src/store-init.mjs";
-import { requireServiceConfig, serviceLookupSelection, serviceMode, serviceWick } from "../src/service-client.mjs";
+import { adminUsage, run } from "../src/store-init.mjs";
+import { requireLocalCommandConfig, requireServiceConfig, serviceLookupSelection, serviceWick } from "../src/service-client.mjs";
 import { creationUsage, runCreation } from "../src/creation-client.mjs";
 import { runObservation } from "../src/observation-cli.mjs";
 import { issueListUsage, runIssueCommand } from "../src/issue-cli.mjs";
@@ -29,7 +29,8 @@ async function runWick([operation, ...args]) {
 try {
   const args = process.argv.slice(2);
   if (args.length === 1 && ["help", "--help", "-h"].includes(args[0])) {
-    console.log("Usage: waystation init | waystation register <slug> <repository> | waystation refresh-repository <slug> | waystation setup | waystation selection --core <native-id> --terminal <native-id>");
+    console.log(adminUsage);
+    console.log("Usage: waystation selection --core <native-id> --terminal <native-id>");
     console.log(wickUsage);
     console.log(issueListUsage);
     console.log(creationUsage);
@@ -60,9 +61,7 @@ try {
   } else if (args[0] === "service" && args[1] === "wick") {
     console.log(JSON.stringify(await runWick(args.slice(2))));
   } else {
-    if (serviceMode()) {
-      throw new Error("Service mode does not allow administrative commands; run them on the authority in local mode");
-    }
+    requireLocalCommandConfig("Administrative commands");
     run(args);
   }
 } catch (error) {

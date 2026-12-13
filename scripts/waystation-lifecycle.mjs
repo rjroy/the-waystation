@@ -7,7 +7,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { ArtifactError, inventoryArtifact } from "./waystation-artifact.mjs";
 import {
   activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectPath, inspectPlan, linkState,
-  PlanError, receiptMatchesHerdr, receiptMatchesUpgrade, retainedApplication,
+  permittedPreviousBackup, PlanError, receiptMatchesHerdr, receiptMatchesUpgrade, retainedApplication, retainedBackup,
 } from "./waystation-install.mjs";
 
 const drift = "target_drift";
@@ -70,7 +70,7 @@ function authorizeTargets(host, transaction, config, receipt) {
   const { service, appDir, herdrHome, openCodeConfig } = host;
   const paths = transaction.changes.map(({ path }) => path);
   const scope = [config, appDir, herdrHome, openCodeConfig, service.store, service.socket, service.runtimeDir, service.unit, service.unitSource,
-    transaction.artifact?.directory, ...paths].filter((path) => typeof path === "string");
+    transaction.artifact?.directory, transaction.previousBackup?.directory, ...paths].filter((path) => typeof path === "string");
   if (!cleanAbsolute(transaction.artifact?.directory) || !cleanAbsolute(receipt) ||
       scope.some((path) => overlaps(path, receipt))) {
     fail(invalidReceipt, receipt, "The receipt must be a separate absolute path outside deployment inputs and targets.");
@@ -95,7 +95,8 @@ async function authorizeFresh(host, transaction, config, receipt) {
   const { freshCoreChangesMatch } = await import("./waystation-fresh.mjs");
   const { artifact, changes, previousApp, readiness, registration, herdr } = transaction;
   const { service } = host;
-  if (!cleanAbsolute(artifact?.directory) || previousApp !== null || registration !== null) {
+  if (!cleanAbsolute(artifact?.directory) || previousApp !== null || registration !== null ||
+      transaction.previousBackup !== undefined) {
     fail(invalidReceipt, receipt, "Expected an explicitly absent previous application and unit registration.");
   }
   const expected = { before: null, after: {
@@ -127,9 +128,9 @@ async function authorize(transaction, config, receipt) {
   }
   if (isFresh(transaction)) return authorizeFresh(host, transaction, config, receipt);
 
-  const { changes, registration, artifact, previousApp } = transaction;
+  const { changes, registration, artifact, previousApp, previousBackup } = transaction;
   const allowed = [[service.unitSource, "file"], ...(waystationService ? [[openCodeConfig, "file"]] : []),
-    [activation.cli, "link"]];
+    [activation.cli, "link"], ...(activation.backupCli ? [[activation.backupCli, "link"]] : [])];
   if (registration?.target !== service.unitSource ||
       !Array.isArray(changes) || changes.length !== allowed.length ||
       allowed.some(([path, kind], index) => changes[index]?.path !== path || changes[index].kind !== kind)) {
@@ -138,10 +139,14 @@ async function authorize(transaction, config, receipt) {
   if (previousApp?.directory !== appDir || !digestPattern.test(previousApp.digest)) {
     fail(invalidReceipt, receipt, "Receipt does not identify the authorized previous application.");
   }
+  if (activation.backupCli ? !previousBackup || !digestPattern.test(previousBackup.digest) ||
+      !permittedPreviousBackup(previousBackup.directory, host, config, artifact?.directory) : previousBackup !== undefined) {
+    fail(invalidReceipt, receipt, "Receipt does not identify the authorized previous backup application.");
+  }
   authorizeTargets(host, transaction, config, receipt);
   const oldCli = join(appDir, "bin/waystation.mjs");
   const nextCli = join(artifact.directory, "app/bin/waystation.mjs");
-  const cli = changes.at(-1);
+  const cli = changes.at(activation.backupCli ? -2 : -1);
   if (![oldCli, relative(dirname(cli.path), oldCli)].includes(cli.before?.target) ||
       cli.after?.target !== nextCli) {
     fail(invalidReceipt, receipt, "Receipt CLI targets do not match the authorized upgrade.");
@@ -217,7 +222,15 @@ function imageStates(changes, required, read) {
 
 function states(transaction, required) {
   assertContext(transaction);
-  return imageStates(transaction.changes, required, readTarget);
+  const existing = imageStates(transaction.changes, required, readTarget);
+  verifyPreviousBackup(transaction);
+  return existing;
+}
+
+function verifyPreviousBackup({ previousBackup, changes }) {
+  if (!previousBackup) return;
+  const { path, before } = changes.at(-1);
+  expectState(path, retainedBackup(path, before, (directory) => directory === previousBackup.directory), previousBackup);
 }
 
 function herdrStates(transaction, required) {
@@ -266,6 +279,7 @@ function swapTarget(transaction, journal, change, from, to, read = readTarget) {
     assertContext(transaction);
     expectState(journal.path, fileState(journal.path, invalidReceipt), journal.state);
     expectState(change.path, read(change), change[from]);
+    if (transaction.previousBackup && change === transaction.changes.at(-1)) verifyPreviousBackup(transaction);
   };
   if (change[to] !== null) {
     // Herdr images must have exactly one link even if the publisher dies
@@ -497,7 +511,7 @@ async function inspectFreshAbsence(runtime, transaction, verify) {
 async function undoFresh(transaction, journal, runtime, required) {
   const existing = states(transaction, required);
   const herdrExisting = herdrStates(transaction, required);
-  const [, , source, registration, wants] = existing;
+  const [source, registration, wants] = existing.slice(-3);
   const registered = registration === "after";
   if ((registered && source !== "after") || (wants === "after" && !registered)) {
     fail(drift, transaction.unit, "The fresh service files do not represent a safe recovery boundary.");

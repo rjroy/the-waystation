@@ -3,9 +3,10 @@ import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFi
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { assertAllocatorContinuity } from "./backup.mjs";
-import { commitIssueReservation, commitIssueTransfer, issueIdPattern, parseIssuedIds, readStoreEpoch, withStoreLock } from "./store-init.mjs";
+import { commitIssueReservation, commitIssueTransfer, commitProjectRename, issueIdPattern, parseIssuedIds, readStoreEpoch, withStoreLock } from "./store-init.mjs";
 import { projectRecords, readIssues } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
+import { encodeProject, parseProject, readProjects, resolveIssueId, resolveProjectId } from "./project-records.mjs";
 
 const log = debuglog("waystation");
 // Records written before the rename carry the old spelling. The reader accepts
@@ -103,17 +104,20 @@ export function decodeIssueBody(bytes, item) {
   } catch { invalid("issue body UTF-8"); }
 }
 
-function readState(store) {
-  const projects = projectRecords(store);
-  const records = readIssues(store, projects);
+function readState(store, image) {
+  const projects = image ? readProjects(join(store, "projects"), {
+    names: image.names("projects"), read: (_path, name) => parseProject(image.read(`projects/${name}`), name),
+  }) : projectRecords(store);
+  const records = readIssues(store, projects, image);
   const dividers = new Map();
   for (const item of records.values()) {
     if (item.body_divider === undefined) continue;
     if (dividers.has(item.body_divider)) invalid("duplicate issue divider metadata");
     dividers.set(item.body_divider, item.id);
   }
-  const ledgerText = readFileSync(join(store, "issued-ids.md"), "utf8");
+  const ledgerText = image ? image.read("issued-ids.md").toString("utf8") : readFileSync(join(store, "issued-ids.md"), "utf8");
   const ids = parseIssuedIds(ledgerText);
+  if (ids.some((id) => resolveIssueId(projects, id) !== id)) invalid("noncanonical issued ID");
   const issued = new Set(ids);
   const childNumbers = new Map();
   for (const id of ids) {
@@ -133,7 +137,7 @@ function readState(store) {
   const holes = ids.filter((id) => !records.has(id));
   if (holes.length) invalid(`ledger issue ${holes[0]} missing; recovery required`);
   for (const [id, record] of records) {
-    const bytes = readFileSync(join(store, "issues", `${id}.md`));
+    const bytes = image ? image.read(`issues/${id}.md`) : readFileSync(join(store, "issues", `${id}.md`));
     const body = decodeIssueBody(bytes, record);
     const { description_bytes, notes_bytes, description_sha256, notes_sha256, ...fields } = record;
     const issue = { ...fields, ...body, revision: hash(bytes) };
@@ -149,8 +153,8 @@ function readState(store) {
 }
 
 // Offline candidate validation only.
-export function validateIssueImage(store) {
-  readState(store);
+export function validateIssueImage(store, image) {
+  readState(store, image);
 }
 
 function validateGraph(records) {
@@ -205,11 +209,13 @@ function output(issue, records) {
 }
 
 function findIssues(state, { project, query = "" }) {
-  if (!state.projects.some(({ slug }) => slug === project)) invalid("search project");
+  project = resolveProjectId(state.projects, project);
+  if (!project) invalid("search project");
   if (typeof query !== "string") invalid("issue search query");
   const needle = query.trim().toLowerCase();
   const matches = [...state.records.values()].filter(({ id, name, project: owner }) =>
-    owner === project && (id.includes(needle) || name.toLowerCase().includes(needle)));
+    owner === project && (id.includes(needle) || id.includes(resolveIssueId(state.projects, needle)) ||
+      name.toLowerCase().includes(needle)));
   matches.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   return { project, issues: matches.map((issue) => output(issue, state.records)) };
 }
@@ -252,8 +258,9 @@ export function readObservationOverviewLocked(store, project) {
 function getIssue(state, id) {
   if (typeof id !== "string") invalid("issue ID");
   if (!issueIdPattern.test(id)) invalid(`issue ${id}`);
-  if (!state.records.has(id)) throw new IssueNotFoundError(id);
-  return state.records.get(id);
+  const issue = state.records.get(resolveIssueId(state.projects, id));
+  if (!issue) throw new IssueNotFoundError(id);
+  return issue;
 }
 
 function issueDirectory(store) {
@@ -304,18 +311,22 @@ function nextId(state, project, parent) {
 }
 
 function create(store, state, request) {
-  assertAllocatorContinuity(store, state.issued);
+  assertAllocatorContinuity(store, state.issued, state.projects);
   const status = request.status === undefined ? "open" : request.status;
   if (!["open", "observation"].includes(status)) invalid("initial issue status");
   if (request.parent != null && typeof request.parent !== "string") invalid("parent");
+  const project = resolveProjectId(state.projects, request.project);
+  if (!project) invalid("project");
+  const parent = resolveIssueId(state.projects, request.parent ?? null);
   const issue = {
-    id: nextId(state, request.project, request.parent ?? null),
-    project: request.project, type: request.type, name: request.name,
+    id: nextId(state, project, parent),
+    project, type: request.type, name: request.name,
     created_at: new Date().toISOString(),
-    parent: request.parent ?? null, blocked_by: request.blocked_by ?? [],
+    parent, blocked_by: request.blocked_by ?? [],
     priority: request.priority ?? null, status, claim: null, claim_generation: 0,
     description: request.description ?? "", notes: request.notes ?? "",
   };
+  canonicalizeBlockers(issue, state.projects);
   validateFields(issue, state.projects);
   state.records.set(issue.id, issue);
   validateGraph(state.records);
@@ -327,6 +338,10 @@ function create(store, state, request) {
   return output(issue, state.records);
 }
 
+function canonicalizeBlockers(issue, projects) {
+  if (Array.isArray(issue.blocked_by)) issue.blocked_by = issue.blocked_by.map((id) => resolveIssueId(projects, id));
+}
+
 function patch(store, state, request) {
   const current = getIssue(state, request.id);
   if (typeof request.revision !== "string" || request.revision !== current.revision) throw new IssueRevisionConflictError(`Revision conflict: current revision ${current.revision}`);
@@ -335,6 +350,8 @@ function patch(store, state, request) {
   if (Object.keys(request.changes).some((key) => !allowed.has(key))) invalid("immutable or unsupported issue field");
   if (request.changes.status === "observation") invalid("observation is only an initial issue status");
   const issue = { ...current, ...request.changes };
+  issue.parent = resolveIssueId(state.projects, issue.parent);
+  canonicalizeBlockers(issue, state.projects);
   if (current.status === "observation" && issue.status === "in-progress") invalid("observation transition; open it before starting work");
   if (issue.status !== "in-progress") issue.claim = null;
   validateFields(issue, state.projects);
@@ -390,8 +407,8 @@ function subtreeIds(records, root) {
 function transferPlan(store, state, request) {
   const root = getIssue(state, request.id);
   const source = root.project;
-  const { destination } = request;
-  if (!state.projects.some(({ slug }) => slug === destination)) invalid("transfer destination registration");
+  const destination = resolveProjectId(state.projects, request.destination);
+  if (!destination) invalid("transfer destination registration");
   if (destination === source) invalid("transfer destination; issue already belongs to this project");
   const epoch = readStoreEpoch(store);
   const ids = subtreeIds(state.records, root.id);
@@ -421,9 +438,10 @@ function transfer(store, state, operation, request) {
   for (const [index, [label, value]] of fingerprints.entries()) {
     if (supplied[index + 1] !== value) throw new IssueTransferConflictError(`Transfer preview conflict: ${label} changed; request a fresh preview`);
   }
+  const root = resolveIssueId(state.projects, request.id);
   const changes = preview.ids.map((id) => {
     const current = state.records.get(id);
-    const issue = { ...current, project: preview.destination, parent: id === request.id ? null : current.parent };
+    const issue = { ...current, project: preview.destination, parent: id === root ? null : current.parent };
     state.records.set(id, issue);
     return issue;
   });
@@ -433,6 +451,54 @@ function transfer(store, state, operation, request) {
   commitIssueTransfer(store, epoch, entries);
   log("committed issue transfer root=%s source=%s destination=%s files=%d", request.id, preview.source, preview.destination, entries.length);
   return { ...preview, revisions: Object.fromEntries(entries.map(({ id, bytes }) => [id, hash(bytes)])) };
+}
+
+// The caller owns the canonical lock. Allocation prefix and current issue
+// owner are independent: a transfer changes the owner but never the ID.
+export function renameProjectLocked(store, oldId, newId, name) {
+  const state = readState(store);
+  const source = resolveProjectId(state.projects, oldId);
+  if (!source) invalid(`unregistered project ID ${oldId}`);
+  if (resolveProjectId(state.projects, newId) || state.ids.some((id) => id.startsWith(`${newId}-`))) {
+    invalid(`project ID ${newId}; already registered or reserved`);
+  }
+  assertAllocatorContinuity(store, state.issued, state.projects);
+  const prior = state.projects.find(({ slug }) => slug === source);
+  const updated = { ...prior, slug: newId, name: name ?? prior.name ?? source, aliases: [...(prior.aliases ?? []), source] };
+  const oldPath = `projects/${source}.md`;
+  const entries = [
+    { path: oldPath, before: hash(readFileSync(join(store, oldPath))), bytes: null },
+    { path: `projects/${newId}.md`, before: null, bytes: encodeProject(updated) },
+  ];
+  const rewrite = (id) => id?.startsWith(`${source}-`) ? `${newId}${id.slice(source.length)}` : id;
+  const records = new Map();
+  const issuePath = (id) => `issues/${id}.md`;
+  for (const current of state.records.values()) {
+    const id = rewrite(current.id);
+    const parent = rewrite(current.parent);
+    const blocked_by = current.blocked_by.map(rewrite);
+    const project = current.project === source ? newId : current.project;
+    const issue = { ...current, id, project, parent, blocked_by };
+    records.set(id, issue);
+    if (id === current.id && project === current.project && parent === current.parent &&
+        blocked_by.every((blocker, index) => blocker === current.blocked_by[index])) continue;
+    if (id !== current.id) {
+      entries.push({ path: issuePath(current.id), before: current.revision, bytes: null });
+      if (current.body_divider !== undefined) state.dividers.set(current.body_divider, id);
+    }
+    entries.push({ path: issuePath(id), before: id === current.id ? current.revision : null,
+      bytes: encodeIssueWithDividers(issue, state.dividers) });
+  }
+  validateGraph(records);
+  const ids = state.ids.map(rewrite);
+  if (ids.some((id, index) => id !== state.ids[index])) {
+    entries.push({ path: "issued-ids.md", before: hash(state.ledgerText),
+      bytes: Buffer.from(state.ledgerText.replace(/^- (.+)$/gm, (_, id) => `- ${rewrite(id)}`)) });
+  }
+  log("committing project rename from=%s to=%s files=%d", source, newId, entries.length);
+  commitProjectRename(store, source, newId, entries, name);
+  log("committed project rename from=%s to=%s files=%d", source, newId, entries.length);
+  console.log(`Renamed ${source} to ${newId} (${updated.name})`);
 }
 
 // Internal service entry point. The caller must hold the canonical store lock.

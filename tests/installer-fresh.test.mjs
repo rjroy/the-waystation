@@ -64,7 +64,7 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
 }
 
-function fixture(t, { existingConfig = false, herdr = false, waystationService = desktopClient } = {}) {
+function fixture(t, { existingConfig = false, herdr = false, backup = false, waystationService = desktopClient } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-fresh-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
@@ -75,6 +75,7 @@ function fixture(t, { existingConfig = false, herdr = false, waystationService =
   const artifact = join(dir, "releases/the-waystation-3.1.0");
   const app = join(artifact, "app");
   const cli = join(home, ".local/bin/waystation");
+  const backupCli = join(dirname(cli), "waystation-backup");
   const openCodeConfig = join(configHome, "opencode/opencode.jsonc");
   const herdrHome = join(configHome, "herdr-app");
   const runtimeDir = join(dir, "run");
@@ -94,7 +95,8 @@ function fixture(t, { existingConfig = false, herdr = false, waystationService =
   symlinkSync("/usr/bin/flock", join(binPath, "flock"));
   writeArtifact(artifact, marker);
   write(config, JSON.stringify({
-    appDir: null, openCodeConfig, herdrHome, activation: { cli, ...(herdr ? { herdr } : {}) }, service,
+    appDir: null, openCodeConfig, herdrHome,
+    activation: { cli, ...(herdr ? { herdr } : {}), ...(backup ? { backupCli } : {}) }, service,
     ...(waystationService === null ? {} : { waystationService }),
   }));
   if (existingConfig) write(openCodeConfig, originalJsonc);
@@ -106,7 +108,8 @@ function fixture(t, { existingConfig = false, herdr = false, waystationService =
   ];
   for (const [path, bytes] of untouched) write(path, bytes);
   const env = { HOME: home, PATH: binPath, XDG_CONFIG_HOME: configHome, XDG_RUNTIME_DIR: runtimeDir };
-  return { dir, config, receipt, artifact, app, cli, openCodeConfig, herdrHome, service, wants, env, marker, untouched };
+  return { dir, config, receipt, artifact, app, cli, backupCli,
+    openCodeConfig, herdrHome, service, wants, env, marker, untouched };
 }
 
 function snapshot(path) {
@@ -221,6 +224,7 @@ for (const existingConfig of [false, true]) {
       ["absent", registration], ["absent", registration], ["start", expectedTarget(f), true],
     ]);
     assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
+    assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined, "fresh hosts must opt in");
     assert.match(readFileSync(f.service.unitSource, "utf8"), /^RuntimeDirectoryPreserve=yes$/m);
     const text = readFileSync(f.openCodeConfig, "utf8");
     const registered = jsonc.parse(text).plugins.find(({ package: path }) => path === f.app);
@@ -270,6 +274,42 @@ for (const existingConfig of [false, true]) {
     }
   });
 }
+
+test("fresh opt-in installs and verifies both CLI links and rollback removes them", (t) => {
+  const f = fixture(t, { backup: true, waystationService: null });
+  const sibling = join(dirname(f.cli), "unrelated-cli");
+  write(sibling, "fixture user-owned sibling\n", 0o700);
+  const beforeSibling = snapshot(sibling);
+  const { digest, components } = plan(f);
+  assert.ok(components.some((component) => /backup/i.test(component)));
+  assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined);
+
+  const applied = command(f, "apply", digest);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
+  assert.equal(readlinkSync(f.backupCli), join(f.app, "bin/waystation-backup.mjs"));
+  const installed = snapshot(f.dir);
+  const verified = command(f, "verify", digest);
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(snapshot(f.dir), installed);
+
+  const rolledBack = command(f, "rollback", digest);
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assertRemoved(f);
+  assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined);
+  assert.deepEqual(snapshot(sibling), beforeSibling);
+});
+
+test("fresh backup CLI opt-in does not overwrite an existing file", (t) => {
+  const f = fixture(t, { backup: true, waystationService: null });
+  write(f.backupCli, "fixture pre-existing file\n", 0o700);
+  const before = snapshot(f.dir);
+  const { status, body } = run(f, [fileURLToPath(installer), "plan", "--config", f.config, "--artifact", f.artifact]);
+  assert.equal(status, 1);
+  assert.ok(body.errors.some(({ code, path }) => code === "target_drift" && path === f.backupCli));
+  assert.deepEqual(snapshot(f.dir), before);
+});
 
 test("fresh daemon and local admin activation does not alter desktop clients without an origin", (t) => {
   const f = fixture(t, { existingConfig: true, waystationService: null });

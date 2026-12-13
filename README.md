@@ -12,7 +12,9 @@ opencode plugin add "github:rjroy/the-waystation#${WAYSTATION_RELEASE_TAG:?Set t
 
 An existing tag does not include later working-tree changes. The [OpenCode setup runbook](docs/ai-install.md) describes the HTTPS configuration for a compatible build. Use `serviceUrl` in the OpenCode plugin options and `WAYSTATION_URL` for application CLI commands. Use an HTTPS origin with a trusted certificate, without credentials, a path, a query, or a fragment. There is no socket or direct-store fallback.
 
-Only the daemon and authority-local administrative commands need store access. `waystation init`, `register`, and `setup`, along with `waystation-backup` and `waystation-migrate`, remain local operations. The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
+Only the daemon and authority-local commands need store access. On the authority, set `WAYSTATION_STORE` to the absolute store path alongside `WAYSTATION_URL` and leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET` unset. Administration (`waystation init`, `register`, `setup`, and related commands) and `waystation-backup` use the explicit local store. A URL-only shell cannot run those commands, and explicit `WAYSTATION_MODE=service` blocks them even when a store is set. Application commands use HTTPS only and ignore the store setting. `waystation-migrate` remains a separate local rehearsal command with its own staging safeguards.
+
+The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
 
 For an operator-managed Linux user service, CLI, OpenCode plugin, and Herdr profile from a versioned artifact, see the [standalone installer](docs/waystation-installer.md).
 
@@ -40,24 +42,27 @@ npm install --prefix /tmp/opencode/waystation-install --ignore-scripts --no-audi
   "/tmp/opencode/$tarball"
 ```
 
-Create a disposable Git checkout for the store and another Git repository for project A. In this scratch shell, clear any inherited client routing and set the absolute `WAYSTATION_STORE` path **before** initializing the store:
+Create a disposable Git checkout for the store and another Git repository for project A. In this scratch shell, unset any mode or socket override and set the absolute `WAYSTATION_STORE` path **before** initializing the store:
 
 ```sh
 mkdir -p /tmp/opencode/waystation-checkout /tmp/opencode/project-A
 git -C /tmp/opencode/waystation-checkout init
 git -C /tmp/opencode/project-A init
-unset WAYSTATION_URL WAYSTATION_SOCKET WAYSTATION_PROJECT
-export WAYSTATION_MODE=local
+unset WAYSTATION_MODE WAYSTATION_SOCKET
 export WAYSTATION_STORE=/tmp/opencode/waystation-checkout/data
 export PATH="/tmp/opencode/waystation-install/node_modules/.bin:$PATH"
 cd /tmp/opencode/waystation-checkout
 waystation init
-waystation register alpha /tmp/opencode/project-A
+waystation register alpha /tmp/opencode/project-A --name "Project Alpha"
 ```
 
 This rehearsal exercises generic Waystation setup only. The synthetic `project-A` repository has no GitHub origin, so it cannot run Wick on its own. Use the [Wick prerequisites](#wick-whats-next) for that integration.
 
-The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and a lowercase alphanumeric project slug. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+
+Run `waystation set-project-name <id> <display-name>` on the authority with `WAYSTATION_STORE` set to change only the display name. The command accepts the current project ID or a prior ID.
+
+Use `waystation rename-project <old-id> <new-id> [--name <display-name>]` to change the ID. By default the display name stays the same. Supply `--name` to change both in one recoverable update. The command changes issue prefixes while keeping their suffixes and updates structured references. Old project and issue IDs remain valid links, and the prior project IDs cannot be registered or used as rename destinations. Re-read an affected issue before patching it, since rewriting its metadata changes its revision. Project knowledge keeps its original storage scope so existing revisions and reviews remain valid; use the canonical project ID or an alias to access it through Waystation. Run `waystation-backup checkpoint` separately to save the change in Git.
 
 ### Managed AGENTS.md block
 

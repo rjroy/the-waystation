@@ -63,13 +63,22 @@ export async function runObservation(args) {
   if (flags.has("--status") && !["open", "closed"].includes(flags.get("--status"))) invalid("status");
 
   requireServiceConfig(env);
-  const result = await serviceObservation(operation, {
-    ...(flags.has("--project") ? { project: flags.get("--project") } : {}),
-    ...(flags.has("--id") ? { id: flags.get("--id") } : {}),
-    ...(flags.has("--revision") ? { revision: flags.get("--revision") } : {}),
-    ...(flags.has("--text") ? { text: flags.get("--text") } : {}),
-    ...(flags.has("--status") ? { status: flags.get("--status") } : {}),
-  }, env);
+  const project = flags.get("--project");
+  let result;
+  try {
+    result = await serviceObservation(operation, {
+      ...(project === undefined ? {} : { project }),
+      ...(flags.has("--id") ? { id: flags.get("--id") } : {}),
+      ...(flags.has("--revision") ? { revision: flags.get("--revision") } : {}),
+      ...(flags.has("--text") ? { text: flags.get("--text") } : {}),
+      ...(flags.has("--status") ? { status: flags.get("--status") } : {}),
+    }, env);
+  } catch (error) {
+    if (error?.code === "project_unavailable" && project !== undefined && env.WAYSTATION_PROJECT !== project) {
+      throw new Error("The requested observation project does not match WAYSTATION_PROJECT.", { cause: error });
+    }
+    throw error;
+  }
   if (!summary || operation === "projects" || operation === "overview") return result;
   const projectRow = ({ id, project, name, status, revision }) => ({ id, project, name, status, revision });
   return operation === "list"

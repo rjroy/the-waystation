@@ -1,14 +1,16 @@
-import { issueId, registeredProjects, scopedProject, serviceRequest } from "./creation-cli.js";
+import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, projectInventory, registeredProjects,
+  serviceRequest } from "./creation-cli.js";
 
 export function wickClient(service, current) {
   const ask = serviceRequest(service, current);
   return {
     // A registered project can have a saved answer without a Creations checkout.
     projects: () => registeredProjects(service, ask),
+    projectInventory: () => projectInventory(service, ask),
     async latest(project) {
-      if (!scopedProject(service, project)) throw new Error("Invalid Wick project.");
+      if (!await allowsScopedProject(service, ask, project)) throw new Error("Invalid Wick project.");
       const result = await ask("wick.latest", { project });
-      if (result?.project !== project) throw new Error("Invalid Wick answer scope.");
+      if (!matchesServiceProject(result, result?.project, project)) throw new Error("Invalid Wick answer scope.");
       if (result.answer === null) return null;
       const { text, issueIds } = result.answer ?? {};
       const latestIssueCreatedAt = result.latestIssueCreatedAt ?? null;
@@ -19,9 +21,9 @@ export function wickClient(service, current) {
       return { text, issueIds: [...new Set(issueIds)], latestIssueCreatedAt };
     },
     async issue(project, id) {
-      if (!scopedProject(service, project) || !issueId(id)) throw new Error("Invalid Wick target.");
+      if (!issueId(id) || !await allowsScopedProject(service, ask, project)) throw new Error("Invalid Wick target.");
       const issue = await ask("wick.issue", { project, id });
-      if (issue?.id !== id || typeof issue.name !== "string" || typeof issue.status !== "string" ||
+      if (!matchesServiceIssue(issue, id) || !issueId(issue?.id) || typeof issue.name !== "string" || typeof issue.status !== "string" ||
           typeof issue.blocked !== "boolean" || typeof issue.description !== "string" ||
           typeof issue.notes !== "string" || !(issue.priority === null || /^P[1-4]$/.test(issue.priority))) {
         throw new Error("Invalid Wick issue detail.");

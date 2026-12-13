@@ -1,4 +1,5 @@
-import { issueId, projectSlug, registeredProjects, scopedProject, serviceRequest, ServiceRejection,
+import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, projectInventory, projectSlug,
+  registeredProjects, scopedProject, serviceRequest, ServiceRejection,
   ServiceUnconfirmed } from "./creation-cli.js";
 
 export const singleLine = value => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value);
@@ -11,8 +12,9 @@ export function observationTarget({ project, id }) {
   return projectSlug(project) && issueId(id) ? { project, id } : null;
 }
 
-function record(value, project, status = "observation", id = undefined) {
-  if (!issueId(value?.id) || (id !== undefined && value.id !== id) || value.project !== project ||
+function record(value, project, status = "observation", id = undefined, response = value) {
+  if (!issueId(value?.id) || (id !== undefined && !matchesServiceIssue(value, id)) ||
+      !matchesServiceProject(response, value.project, project) ||
       value.status !== status || typeof value.name !== "string" || !value.name.trim() ||
       typeof value.revision !== "string" || !value.revision || value.revision.includes("\0")) {
     throw new Error("Invalid observation response.");
@@ -23,14 +25,14 @@ function record(value, project, status = "observation", id = undefined) {
 
 export function observationClient(service, current) {
   const ask = serviceRequest(service, current);
-  const requireProject = project => {
-    if (!scopedProject(service, project)) throw new Error("Invalid observation project.");
+  const requireProject = async project => {
+    if (!await allowsScopedProject(service, ask, project)) throw new Error("Invalid observation project.");
   };
-  const requireTarget = (project, id) => {
-    requireProject(project);
+  const requireId = id => {
     if (!issueId(id)) throw new Error("Invalid observation target.");
   };
   const write = async (operation, params, status, expectedName) => {
+    if (!scopedProject(service, params.project)) await requireProject(params.project);
     let result;
     try {
       result = await ask(operation, params, { write: true });
@@ -42,6 +44,7 @@ export function observationClient(service, current) {
             throw new ObservationConflict("This observation is no longer available in this Creation.");
           case "writes_disabled": throw new ObservationRefusal("Observation writes are disabled. Your note is still here.");
           case "unregistered": throw new ObservationRefusal("This Creation is no longer registered. Your note is still here.");
+          case "scope_unverified": throw new ObservationRefusal("Could not verify this Creation. Your note is still here.");
         }
       }
       // A generic adapter service error does not distinguish a refusal from a
@@ -61,30 +64,41 @@ export function observationClient(service, current) {
     }
   };
 
+  const overviewWithNames = async () => {
+    const { observations, total, projectNames } = await ask("observation.overview");
+    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(observations) ||
+        observations.length !== Math.min(total, 8)) throw new Error("Invalid observation overview.");
+    const registered = observations.some(row => !scopedProject(service, row?.project)) ? await registeredProjects(service, ask) : [];
+    const rows = observations.map(value => {
+      const target = observationTarget(value ?? {});
+      if (!target || (!scopedProject(service, target.project) && !registered.includes(target.project))) {
+        throw new Error("Invalid observation target.");
+      }
+      return { ...record(value, target.project), project: target.project };
+    });
+    if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Duplicate observations.");
+    return { rows, total, projectNames };
+  };
   return {
     async overview() {
-      const { observations, total } = await ask("observation.overview");
-      if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(observations) ||
-          observations.length !== Math.min(total, 8)) throw new Error("Invalid observation overview.");
-      const rows = observations.map(value => {
-        const target = observationTarget(value ?? {});
-        if (!target || !scopedProject(service, target.project)) throw new Error("Invalid observation target.");
-        return { ...record(value, target.project), project: target.project };
-      });
-      if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Duplicate observations.");
+      const { rows, total } = await overviewWithNames();
       return { rows, total };
     },
+    overviewWithNames,
     projects: () => registeredProjects(service, ask),
+    projectInventory: () => projectInventory(service, ask),
     async list(project) {
-      requireProject(project);
-      const { observations } = await ask("observation.list", { project });
+      if (!scopedProject(service, project)) await requireProject(project);
+      const response = await ask("observation.list", { project });
+      const { observations } = response;
       if (!Array.isArray(observations)) throw new Error("Invalid observation list.");
-      const rows = observations.map(value => record(value, project));
+      const rows = observations.map(value => record(value, project, "observation", undefined, response));
       if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Duplicate observations.");
       return rows;
     },
     async get(project, id) {
-      requireTarget(project, id);
+      requireId(id);
+      if (!scopedProject(service, project)) await requireProject(project);
       try {
         return record(await ask("observation.get", { project, id }), project, "observation", id);
       } catch (error) {
@@ -95,11 +109,10 @@ export function observationClient(service, current) {
       }
     },
     async create(project, text) {
-      requireProject(project);
       return write("observation.create", { project, text }, "observation", text);
     },
     async patch(project, current, text, status) {
-      requireTarget(project, current?.id);
+      requireId(current?.id);
       return write("observation.patch", { project, id: current.id, revision: current.revision,
         ...(text !== undefined && text !== current.name ? { text } : {}),
         ...(status ? { status } : {}),

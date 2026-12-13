@@ -4,6 +4,7 @@ import { KnowledgeNotFoundError, readKnowledgeLocked } from "./knowledge-store.m
 import { projectRecords, readSnapshot, storePath } from "./work-query.mjs";
 import { issueIdPattern, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
+import { resolveProjectId } from "./project-records.mjs";
 
 const maxItems = 20;
 const maxKnowledgeBytes = 32 * 1024;
@@ -69,6 +70,8 @@ export function sessionOperationLocked(store, work, sessionID, operation, input)
     throw new IssueInputError("Invalid or unexpected session operation input.");
   }
   if (typeof sessionID !== "string" || !sessionID.trim()) throw new Error("Calling session identity unavailable.");
+    const projects = projectRecords(store);
+    const resolveProject = (id) => resolveProjectId(projects, id);
     const scopedIssue = (id, project = work.project) => {
       // A well-formed reference that cannot be an allocated ID is still missing
       // for refresh, without changing issue-operation validation.
@@ -77,14 +80,13 @@ export function sessionOperationLocked(store, work, sessionID, operation, input)
         throw new IssueNotFoundError(id);
       }
       const issue = runIssueOperationLocked(store, "get", { id });
-      if (issue.project !== project) throw new IssueScopeError("Issue is outside the specified project scope.");
+      if (issue.project !== resolveProject(project)) throw new IssueScopeError("Issue is outside the specified project scope.");
       return issue;
     };
     if (operation === "get") return scopedIssue(input.id);
     if (operation === "find") {
-      const project = input.project === undefined ? work.project : canonicalSlug(input.project);
-      const { issues: matches } = runIssueOperationLocked(store, "find", {
-        project, ...(input.query === undefined ? {} : { query: input.query }),
+      const { project, issues: matches } = runIssueOperationLocked(store, "find", {
+        project: input.project === undefined ? work.project : canonicalSlug(input.project), ...(input.query === undefined ? {} : { query: input.query }),
       });
       return {
         project,
@@ -96,7 +98,7 @@ export function sessionOperationLocked(store, work, sessionID, operation, input)
       };
     }
     if (operation === "create") {
-      if (input.project !== undefined && canonicalSlug(input.project) !== work.project) {
+      if (input.project !== undefined && resolveProject(canonicalSlug(input.project)) !== work.project) {
         throw new IssueInputError("Create project must match the active project scope.");
       }
       assertOrdinaryWriter(store, sessionID);
@@ -112,7 +114,7 @@ export function sessionOperationLocked(store, work, sessionID, operation, input)
       if (operation !== "transfer-preview") assertOrdinaryWriter(store, sessionID);
       if (operation.startsWith("transfer-")) {
         const destination = canonicalSlug(input.destination);
-        if (!projectRecords(store).some(({ slug }) => slug === destination)) {
+        if (!resolveProject(destination)) {
           throw new IssueInputError("Transfer requires a registered destination project.");
         }
         return runIssueOperationLocked(store, operation, { ...input, destination });
@@ -131,12 +133,11 @@ export function sessionOperationLocked(store, work, sessionID, operation, input)
     if (issueIds.length + knowledgePaths.length + issueRefs.length + knowledgeRefs.length > maxItems) {
       throw new Error(`Refresh accepts at most ${maxItems} total references.`);
     }
-    const projects = new Set(projectRecords(store).map(({ slug }) => slug));
     for (const ref of issueRefs) {
-      if (!projects.has(ref.project)) throw new Error("Issue reference requires a registered project.");
+      if (!resolveProject(ref.project)) throw new Error("Issue reference requires a registered project.");
     }
     for (const ref of knowledgeRefs) {
-      if (ref.scope !== "global" && !projects.has(ref.scope)) throw new Error("Knowledge reference requires a registered scope or global.");
+      if (ref.scope !== "global" && !resolveProject(ref.scope)) throw new Error("Knowledge reference requires a registered scope or global.");
     }
     const result = {
       work, issues: [], knowledge: [],

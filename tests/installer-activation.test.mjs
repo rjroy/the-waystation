@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
-  renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
@@ -222,6 +222,25 @@ function assertDrift({ status, body }, path) {
     `expected target_drift for ${path}`);
 }
 
+function existingBackup(f) {
+  const path = join(dirname(f.cli), "waystation-backup");
+  const rawTarget = "../lib/node_modules/the-waystation/bin/waystation-backup.mjs";
+  const packageLink = join(f.env.HOME, ".local/lib/node_modules/the-waystation");
+  const previousApp = join(f.dir, "releases/the-waystation-2.3.2/app");
+  const previousEntry = join(previousApp, "bin/waystation-backup.mjs");
+  const nextEntry = join(f.nextAppDir, "bin/waystation-backup.mjs");
+  writeApp(previousApp, "2.3.2", join(f.dir, "unexpected-command"));
+  mkdirSync(dirname(packageLink), { recursive: true, mode: 0o700 });
+  symlinkSync(previousApp, packageLink);
+  symlinkSync(rawTarget, path);
+  return { path, rawTarget, packageLink, previousApp, previousEntry, nextEntry };
+}
+
+function optInBackup(f, path) {
+  const host = JSON.parse(readFileSync(f.config, "utf8"));
+  writeJson(f.config, { ...host, activation: { ...host.activation, backupCli: path } });
+}
+
 for (const form of ["string", "object"]) {
   test(`activation preview identifies the linked upgrade from a ${form} OpenCode plugin entry`, (t) => {
     const f = fixture(t, form);
@@ -312,9 +331,11 @@ for (const kind of ["wrapper", "foreign symlink"]) {
   });
 }
 
-function lifecycleFixture(t, { herdr = false } = {}) {
+function lifecycleFixture(t, { herdr = false, backup = false } = {}) {
   const f = fixture(t, "object");
   const herdrActivation = herdr ? configureHerdrActivation(f) : undefined;
+  const backupActivation = backup ? existingBackup(f) : undefined;
+  if (backupActivation) optInBackup(f, backupActivation.path);
   const receipt = join(f.env.XDG_STATE_HOME, "waystation/receipts/upgrade.json");
   mkdirSync(dirname(receipt), { recursive: true, mode: 0o700 });
   const before = {
@@ -326,8 +347,9 @@ function lifecycleFixture(t, { herdr = false } = {}) {
   const untouched = [
     f.config, f.auth, f.defaultConfig, ...(herdrActivation?.unrelated ?? [f.herdrHome]),
     f.service.store, f.artifact, f.appDir, f.env.TMPDIR,
+    ...(backupActivation ? [backupActivation.packageLink, backupActivation.previousApp] : []),
   ].map((path) => [path, snapshot(path)]);
-  return { ...f, receipt, before, untouched, herdrActivation };
+  return { ...f, receipt, before, untouched, herdrActivation, backupActivation };
 }
 
 function approvedDigest(f) {
@@ -812,8 +834,142 @@ function readinessTarget(f, appDir) {
     entrypoint: join(appDir, "bin/waystation-service.mjs"), socket: f.service.socket };
 }
 
+test("opted-in backup CLI adopts an older staged executable and restores its exact raw link", (t) => {
+  const f = lifecycleFixture(t, { backup: true });
+  const backup = f.backupActivation;
+  assert.equal(readlinkSync(backup.path), backup.rawTarget);
+  assert.equal(realpathSync(backup.path), backup.previousEntry);
+  assert.notEqual(backup.previousApp, f.appDir);
+
+  const { status, body } = plan(f);
+  assert.equal(status, 0, JSON.stringify(body.errors));
+  assert.ok(body.activation.components.some((component) => /backup/i.test(component)));
+  assert.ok(JSON.stringify(body).includes(backup.path), "preview must identify the opted-in link");
+  const approve = body.activation.digest;
+  assert.match(approve, /^[0-9a-f]{64}$/);
+
+  const applied = publicCommand(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.equal(readlinkSync(f.cli), join(f.nextAppDir, "bin/waystation.mjs"));
+  assert.equal(readlinkSync(backup.path), backup.nextEntry);
+  assertUnrelatedState(f);
+
+  const active = snapshot(f.dir);
+  const verified = publicCommand(f, "verify", { approve });
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(snapshot(f.dir), active, "verify must not write");
+
+  const rolledBack = publicCommand(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.equal(readlinkSync(backup.path), backup.rawTarget, "restore the relative link, not its resolved path");
+  assert.equal(realpathSync(backup.path), backup.previousEntry);
+  assertRestored(f);
+});
+
+test("backup CLI approval binds both the raw symlink and the resolved old executable", (t) => {
+  const f = lifecycleFixture(t, { backup: true });
+  const backup = f.backupActivation;
+  const approve = approvedDigest(f);
+  unlinkSync(backup.path);
+  symlinkSync(backup.previousEntry, backup.path);
+  assert.equal(realpathSync(backup.path), backup.previousEntry);
+  assert.notEqual(approvedDigest(f), approve, "an equivalent but differently spelled link needs new approval");
+  unlinkSync(backup.path);
+  symlinkSync(backup.rawTarget, backup.path);
+
+  const beforeEdit = approvedDigest(f);
+  write(backup.previousEntry, `${readFileSync(backup.previousEntry, "utf8")}\n// Changed old executable\n`);
+  assert.notEqual(approvedDigest(f), beforeEdit, "the same raw link with different executable bytes needs new approval");
+  const changed = snapshot(f.dir);
+  const applied = publicCommand(f, "apply", { approve: beforeEdit });
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "approval_drift");
+  assert.deepEqual(applied.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), changed, "stale approval must not change targets or create a receipt");
+});
+
+test("backup CLI verify and rollback reject a changed active link without touching other targets", (t) => {
+  const f = lifecycleFixture(t, { backup: true });
+  const backup = f.backupActivation;
+  const approve = approvedDigest(f);
+  assert.equal(publicCommand(f, "apply", { approve }).status, 0);
+  unlinkSync(backup.path);
+  symlinkSync(backup.rawTarget, backup.path);
+  const changed = snapshot(f.dir);
+  for (const command of ["verify", "rollback"]) {
+    const result = publicCommand(f, command, { approve });
+    assert.equal(result.status, 1);
+    assert.equal(result.body.error.code, "target_drift");
+    assert.equal(result.body.error.path, backup.path);
+    assert.deepEqual(result.body.operations, []);
+    assert.deepEqual(snapshot(f.dir), changed, `blocked ${command} must preserve all targets and the receipt`);
+  }
+});
+
+test("backup CLI rollback rejects a retargeted previous package alias even when the active link is intact", (t) => {
+  const f = lifecycleFixture(t, { backup: true });
+  const backup = f.backupActivation;
+  const approve = approvedDigest(f);
+  assert.equal(publicCommand(f, "apply", { approve }).status, 0);
+  unlinkSync(backup.packageLink);
+  symlinkSync(f.appDir, backup.packageLink);
+  assert.equal(readlinkSync(backup.path), backup.nextEntry);
+  const changed = snapshot(f.dir);
+  const result = publicCommand(f, "rollback", { approve });
+  assert.equal(result.status, 1);
+  assert.equal(result.body.error.code, "target_drift");
+  assert.deepEqual(result.body.operations, []);
+  assert.deepEqual(snapshot(f.dir), changed, "rollback must not restore a raw link that now resolves elsewhere");
+});
+
+for (const entry of ["regular wrapper", "unrelated package link"]) {
+  test(`backup CLI plan refuses a ${entry}`, (t) => {
+    const f = lifecycleFixture(t, { backup: true });
+    const backup = f.backupActivation;
+    if (entry === "regular wrapper") {
+      unlinkSync(backup.path);
+      write(backup.path, `#!/bin/sh\nexec '${backup.previousEntry}' "$@"\n`, 0o700);
+    } else {
+      const manifest = join(backup.previousApp, "package.json");
+      writeJson(manifest, { ...JSON.parse(readFileSync(manifest, "utf8")), name: "unrelated-package" });
+    }
+    const { status, body } = plan(f);
+    assert.equal(status, 1);
+    assert.ok(body.errors.some((error) => error.code === "target_drift" &&
+      (error.path === backup.path || error.path === backup.previousApp || error.path?.startsWith(`${backup.previousApp}/`))),
+    `expected backup CLI drift, got ${JSON.stringify(body.errors)}`);
+  });
+}
+
+test("backup CLI must be a clean absolute target distinct from the main CLI", (t) => {
+  const f = fixture(t);
+  optInBackup(f, "waystation-backup");
+  let result = plan(f);
+  assert.equal(result.status, 1);
+  assert.ok(result.body.errors.some(({ code, path }) => code === "config_invalid" && path === f.config));
+  optInBackup(f, f.cli);
+  result = plan(f);
+  assert.equal(result.status, 1);
+  assert.ok(result.body.errors.some(({ code }) => code === "config_invalid" || code === "target_drift"));
+});
+
+function priorUpgradeReceipt(path) {
+  // Recreate the prior receipt contract independently of the current writer.
+  const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const { phase, transaction: { config, configHash, registration, unit, artifact, previousApp, changes, readiness } } =
+    JSON.parse(readFileSync(path, "utf8"));
+  const digest = hash(["waystation-upgrade-approval-v4", config, configHash, registration, unit,
+    artifact, previousApp, changes, readiness, null]);
+  const transaction = { config, configHash, registration, unit, artifact, previousApp, changes, readiness, digest };
+  const data = { format: 2, phase, transaction, images: changes.map(({ before, after }) => [hash(before), hash(after)]) };
+  return { ...data, checksum: hash(data) };
+}
+
 test("public upgrade commands dispatch to approved service targets and verify without writes", (t) => {
   const f = lifecycleFixture(t);
+  const unmanaged = existingBackup(f);
+  const unmanagedBefore = snapshot(unmanaged.path);
   const approve = approvedDigest(f);
   const registration = { unit: f.service.unit, unitSource: f.service.unitSource };
   const oldTarget = readinessTarget(f, f.appDir);
@@ -823,6 +979,11 @@ test("public upgrade commands dispatch to approved service targets and verify wi
   assert.deepEqual(applied.body.operations, [
     ["inspect", registration], ["verify", oldTarget], ["activate", newTarget, join(f.nextAppDir, "bin/waystation.mjs")],
   ]);
+  assert.deepEqual(snapshot(unmanaged.path), unmanagedBefore, "an unconfigured sibling must be left alone");
+  const prior = priorUpgradeReceipt(f.receipt);
+  assert.equal(prior.transaction.digest, approve, "no opt-in means existing approvals retain their meaning");
+  assert.deepEqual(prior.transaction.changes.map(({ path }) => path), [f.service.unitSource, f.openCodeConfig, f.cli]);
+  write(f.receipt, JSON.stringify(prior));
 
   const before = snapshot(f.dir);
   const verified = publicCommand(f, "verify", { approve });
@@ -838,6 +999,7 @@ test("public upgrade commands dispatch to approved service targets and verify wi
   const rolledBack = publicCommand(f, "rollback", { approve });
   assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
   assert.deepEqual(rolledBack.body.operations, [["inspect", registration], ["activate", oldTarget, f.before.cli]]);
+  assert.deepEqual(snapshot(unmanaged.path), unmanagedBefore, "a prior receipt cannot authorize touching the backup CLI");
   assertRestored(f);
 });
 

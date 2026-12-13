@@ -1,6 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, setShared, shared } from "herdr";
+import { displayProjectName, projectName, registeredProject } from "./creation-cli.js";
 import { ObservationConflict, ObservationRefusal, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
 
 const SAVE = "Save observation";
@@ -57,6 +58,8 @@ export class Observations {
     this.authorityCurrent = options.authorityCurrent ?? (() => true);
     this.overlay = options.overlay;
     this.target = observationTarget(options);
+    this.overviewProject = this.target?.project;
+    this.overviewName = this.target ? displayProjectName(options.projectName) : undefined;
     this.scope = null;
     this.draft = "";
     this.input = InputState.new({ placeholder: "What did you notice?" });
@@ -116,33 +119,58 @@ export class Observations {
   }
 
   loadProjects(defaultProject, cx) {
-    if (this.dismissed || this.loadingProjects || this.projects) return;
+    if (this.dismissed || this.loadingProjects || this.inventory) return;
     this.loadingProjects = true;
     this.projectError = null;
     cx.notify();
     cx.spawn(async cx => {
-      let projects, failed;
-      try { projects = await this.cli.projects(); }
+      let inventory, failed;
+      try { inventory = await this.cli.projectInventory(); }
       catch { failed = true; }
       if (this.dismissed) return;
-      this.projects = projects;
+      this.inventory = inventory;
+      if (inventory) this.projectLabels = this.labelsFor(inventory);
       this.projectError = failed ? "Can’t load registered Creations." : null;
       this.loadingProjects = false;
-      if (projects && this.target) {
+      if (inventory && this.target) {
         const { project, id } = this.target;
         this.target = null;
-        if (projects.includes(project)) this.selectProject(project, cx, id);
+        const canonical = registeredProject(inventory.projects, project);
+        if (canonical) this.selectProject(canonical, cx, id);
         else {
           this.targetError = "This observation’s Creation is no longer registered.";
           cx.notify();
         }
-      } else if (projects?.includes(defaultProject)) this.selectProject(defaultProject, cx);
-      else cx.notify();
+      } else {
+        const canonical = registeredProject(inventory?.projects, defaultProject);
+        if (canonical) this.selectProject(canonical, cx);
+        else cx.notify();
+      }
     });
   }
 
+  labelsFor({ projects, projectNames }) {
+    const labels = new Map();
+    const counts = new Map();
+    for (const project of projects) {
+      const label = projectName(projectNames, project) ??
+        (this.overviewProject === project ? this.overviewName : undefined) ?? project;
+      labels.set(project, label);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    for (const [project, base] of labels) {
+      if (counts.get(base) === 1) continue;
+      const suffix = ` (${project})`;
+      let label = base + suffix;
+      // A configured name can also match the generated label.
+      while (counts.has(label)) label += suffix;
+      labels.set(project, label);
+    }
+    return labels;
+  }
+
   selectProject(project, cx, id = null) {
-    if (this.dismissed || this.scope || !this.projects?.includes(project)) return;
+    if (this.dismissed || this.scope || !this.inventory?.projects.includes(project)) return;
     const scope = { project, detail: null, rows: [] };
     this.scope = scope;
     this.message = this.error = null;
@@ -211,6 +239,7 @@ export class Observations {
       try {
         const row = await this.cli.get(scope.project, id);
         if (!this.current(scope, detail)) return;
+        detail.id = row.id;
         detail.record = row;
         detail.conflict = false;
         detail.reviewed = keepDraft;
@@ -321,11 +350,13 @@ export class Observations {
     if (this.projectError) return body.child(note(t, this.projectError, t.blocked))
       .child(h_flex().child(action(t, "obs-retry-projects", "Retry Creations", true, cx => this.loadProjects(null, cx))));
     if (this.targetError) body.child(note(t, this.targetError, t.blocked));
-    if (!this.projects?.length) return body.child(note(t, "No Creations are registered yet."));
+    if (!this.inventory?.projects.length) return body.child(note(t, "No Creations are registered yet."));
     return body.child(note(t, "Observations are saved to the Creation you select."))
       .child(v_flex().id("obs-projects").flex_1().min_h(0).overflow_y_scrollbar().mode("hover")
-        .children(this.projects.map(project => action(t, `obs-project-${project}`, project, true,
-          cx => this.selectProject(project, cx)))));
+        .children(this.inventory.projects.map(project => {
+          const label = this.projectLabels.get(project);
+          return action(t, `obs-project-${project}`, label, true, cx => this.selectProject(project, cx)).tooltip(label);
+        })));
   }
 
   list(t, scope) {
@@ -422,8 +453,11 @@ export class Observations {
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).child("Observations"))
         .child(action(t, "obs-done", "Done", !this.writing, cx => this.dismiss(cx))));
     if (!scope) return base.child(this.chooser(t));
+    const label = this.projectLabels.get(scope.project);
+    const heading = `Creation: ${label}`;
     return base.child(h_flex().flex_none().items_center().gap(7)
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`Creation: ${scope.project}`))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+        .accessibility_label(heading).tooltip(heading).child(heading))
       .child(action(t, "obs-change-project", "Change Creation", !this.dirty && !this.writing,
         cx => this.changeProject(scope, cx))))
       .child(this.editor(t, scope))

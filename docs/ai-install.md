@@ -47,10 +47,15 @@ Skip it for a client-only installation with existing registrations.
 Set `CHECKOUT` to the absolute private store checkout. If creating a new dedicated directory, initialize Git there, **without a remote**. Set `umask 077`. The backup model tracks `data/` on the checkout's branch, so ensure Git locally ignores the sibling control files `/.data.*` (use `.git/info/exclude` if necessary) and that `/data/` is **not** ignored. Verify `git -C "$CHECKOUT" check-ignore --no-index .data.waystation.lock` succeeds and `git -C "$CHECKOUT" check-ignore --no-index data/epoch` fails. Stop and report if control files or credentials would be tracked.
 
 ```bash
-unset WAYSTATION_URL WAYSTATION_SOCKET WAYSTATION_PROJECT
-export WAYSTATION_MODE=local
+unset WAYSTATION_MODE WAYSTATION_SOCKET
 export WAYSTATION_STORE="$CHECKOUT/data"
 ```
+
+Keep `WAYSTATION_URL` set if the authority shell also runs application
+commands. With no mode override, administration and backups use the explicit
+store, while application commands use HTTPS only. A URL alone does not
+authorize administration, and `WAYSTATION_MODE=service` blocks administration
+and backups even with a store configured.
 
 Run the commands below as `waystation` on `PATH`; if the shims are not on `PATH`, call them through the installed package's `bin/waystation.mjs` with `node`. If the store and its sibling control files do not exist, run `waystation init`. If an initialized store exists, **reuse it; do not run init again**. Inspect existing registrations before adding any. An unexpected partial store, conflicting slug, or registration pointing at another repository is a reason to stop and report, not to delete files. For each approved new registration:
 
