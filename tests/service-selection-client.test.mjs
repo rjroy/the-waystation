@@ -75,7 +75,7 @@ test("selection clients use explicit service project and validate replies", asyn
   assert.deepEqual(f.requests.shift(), {
     method: "POST", path: "/v1/selection/report", body: { project: "alpha", ...event },
   });
-  f.reply({ selection: selected });
+  f.reply({ selection: { ...selected, futureSelectionField: true }, futureLookupField: true });
   assert.deepEqual(await client.serviceLookupSelection({ ...scope, project: "decoy" }, f.env), selected);
   assert.deepEqual(f.requests.shift(), {
     method: "POST", path: "/v1/selection/lookup", body: { project: "alpha", ...scope },

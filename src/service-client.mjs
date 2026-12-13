@@ -159,6 +159,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
     try {
       if (signal?.aborted) throw new Error("Service request aborted");
       const options = { method: "POST", headers: { "content-type": "application/json" }, signal };
+      if (path === "/v1/wick/latest") options.headers["Waystation-Wick-Fields"] = "latestIssueCreatedAt";
       if (host) options.agent = false;
       const onResponse = (res) => {
         receivedResponse = true;
@@ -370,29 +371,39 @@ export async function serviceKnowledgePatch(input, env, session, repository, pro
   return serviceKnowledgeHost("patch", input, env, session, repository, project, signal, host);
 }
 
+const workRowFields = ["id", "name", "priority", "blocked"];
+const workDetailFields = [...workRowFields, "status", "description", "notes"];
+
+function projectWork({ project, inProgress, ready }, row) {
+  return { project, inProgress: inProgress.map(row), ready: ready.map(row) };
+}
+
 export async function serviceWork(env = process.env, signal, repository) {
   const config = serviceConfig(env);
   const { project } = config;
   if (!project && !repository) return { project: null, inProgress: [], ready: [] };
   if (!project && !isCanonicalGitHubRepository(repository)) throw new Error("Invalid GitHub repository identity");
   const result = await postService(config, "/v1/work", project ? { project } : { repository }, signal);
-  const row = (item) => item && typeof item === "object" &&
+  const row = (item) => hasKeys(item, workRowFields) &&
     typeof item.id === "string" && typeof item.name === "string" &&
     (item.priority === null || ["P1", "P2", "P3", "P4"].includes(item.priority)) &&
     typeof item.blocked === "boolean";
-  if (!result || (project ? result.project !== project : !(result.project === null ||
+  if (!hasKeys(result, ["project", "ready", "inProgress"]) || (project ? result.project !== project : !(result.project === null ||
       (typeof result.project === "string" && /^[a-z0-9]+$/.test(result.project) && result.project !== "global"))) || !Array.isArray(result.ready) ||
       !Array.isArray(result.inProgress) || !result.ready.every(row) || !result.inProgress.every(row)) {
     throw new Error("Invalid service work response");
   }
   if (result.project === null && (result.ready.length || result.inProgress.length)) throw new Error("Invalid service work response");
-  return result;
+  return projectWork(result, (item) => projectFields(item, workRowFields));
 }
 
 const identifier = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
-const exactKeys = (value, keys) => value !== null && typeof value === "object" &&
-  !Array.isArray(value) && Object.keys(value).length === keys.length &&
+const hasKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
   keys.every((key) => Object.hasOwn(value, key));
+const exactKeys = (value, keys) => hasKeys(value, keys) && Object.keys(value).length === keys.length;
+// Successful ordinary reads validate the fields they understand, then return
+// only those fields. Keep exact key checks for protocol and authority envelopes.
+const projectFields = (value, keys) => Object.fromEntries(keys.map((key) => [key, value[key]]));
 
 const issueArguments = {
   get: ["id"], find: ["query", "project"],
@@ -408,14 +419,44 @@ const priority = (value) => [null, "P1", "P2", "P3", "P4"].includes(value);
 const status = (value) => ["observation", "open", "in-progress", "closed"].includes(value);
 const parentId = (value) => value === null || issueId(value);
 const nonempty = (value) => typeof value === "string" && !!value.trim();
+const issueDetailFields = [
+  "id", "project", "name", "status", "revision", "type", "parent", "blocked_by", "priority", "description", "notes", "ready",
+];
+const claimFields = ["session", "generation", "epoch"];
+const claimGeneration = (value) => Number.isSafeInteger(value) && value >= 0;
+const validClaim = (value) => value === null ||
+  (hasKeys(value, claimFields) && nonempty(value.session) && positiveGeneration(value.generation) && nonempty(value.epoch));
+const validOptionalClaim = (item) => (!Object.hasOwn(item, "claim") || validClaim(item.claim)) &&
+  (!Object.hasOwn(item, "claim_generation") || claimGeneration(item.claim_generation));
+function projectIssueWithClaim(item, fields) {
+  const result = projectFields(item, fields);
+  if (Object.hasOwn(item, "claim_generation")) result.claim_generation = item.claim_generation;
+  if (Object.hasOwn(item, "claim")) {
+    result.claim = item.claim === null ? null : projectFields(item.claim, claimFields);
+  }
+  return result;
+}
+const projectIssueDetail = (item) => projectIssueWithClaim(item, issueDetailFields);
+const refreshWorkFields = [...workRowFields, "project", "status"];
+const refreshWorkMetadata = Object.entries({
+  type: nonempty,
+  parent: parentId,
+  blocked_by: (value) => Array.isArray(value) && value.every(issueId),
+});
+function projectRefreshWorkRow(item) {
+  const row = projectIssueWithClaim(item, refreshWorkFields);
+  for (const [field] of refreshWorkMetadata) {
+    if (Object.hasOwn(item, field)) row[field] = item[field];
+  }
+  return row;
+}
 const fullIssue = (item) => item && typeof item === "object" && !Array.isArray(item) &&
   issueId(item.id) && nonempty(item.name) && nonempty(item.type) && status(item.status) &&
   priority(item.priority) && parentId(item.parent) && projectSlug(item.project) && revision(item.revision) &&
   Array.isArray(item.blocked_by) && item.blocked_by.every(issueId) &&
   typeof item.description === "string" && typeof item.notes === "string" && typeof item.ready === "boolean" &&
-  Number.isSafeInteger(item.claim_generation) && item.claim_generation >= 0 &&
-  (item.claim === null || (item.claim && nonempty(item.claim.session) &&
-    Number.isSafeInteger(item.claim.generation) && item.claim.generation > 0 && nonempty(item.claim.epoch)));
+  claimGeneration(item.claim_generation) && validClaim(item.claim);
+const knowledgeFields = ["scope", "path", "revision", "content", "createdAt", "editedAt", "reviewedAt", "reviewDigest"];
 const knowledgeItem = (item) => item && typeof item === "object" && !Array.isArray(item) &&
   validKnowledgeScope(item.scope) && validKnowledgePath(item.path) && revision(item.revision) &&
   typeof item.content === "string" && typeof item.createdAt === "string" && typeof item.editedAt === "string" &&
@@ -432,7 +473,7 @@ export async function serviceKnowledgeGet(input, env, signal) {
   if (!knowledgeItem(result) || result.scope !== input.scope || result.path !== input.path) {
     throw new Error("Invalid service knowledge response");
   }
-  return result;
+  return projectFields(result, knowledgeFields);
 }
 
 export async function serviceRefresh(input, env, repository, expectedProject, signal) {
@@ -470,16 +511,18 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
   const result = await postService(config, "/v1/refresh", body, signal);
   const workRow = (item, expectedStatus) => item && typeof item === "object" && !Array.isArray(item) &&
     issueId(item.id) && item.project === expectedProject && nonempty(item.name) && item.status === expectedStatus &&
-    priority(item.priority) && typeof item.blocked === "boolean";
+    priority(item.priority) && typeof item.blocked === "boolean" && validOptionalClaim(item) &&
+    refreshWorkMetadata.every(([field, validate]) => !Object.hasOwn(item, field) || validate(item[field]));
   const work = result?.work;
   const missing = result?.missing;
-  let valid = exactKeys(result, ["work", "issues", "knowledge", "missing"]) &&
-    work && work.project === expectedProject && Array.isArray(work.ready) && Array.isArray(work.inProgress) &&
+  let valid = hasKeys(result, ["work", "issues", "knowledge", "missing"]) &&
+    hasKeys(work, ["project", "ready", "inProgress"]) &&
+    work.project === expectedProject && Array.isArray(work.ready) && Array.isArray(work.inProgress) &&
     work.ready.every((item) => workRow(item, "open") && !item.blocked) &&
     work.inProgress.every((item) => workRow(item, "in-progress")) &&
     Array.isArray(result.issues) && result.issues.every(fullIssue) &&
     Array.isArray(result.knowledge) && result.knowledge.every(knowledgeItem) &&
-    exactKeys(missing, fields) && fields.every((field) => Array.isArray(missing[field]));
+    hasKeys(missing, fields) && fields.every((field) => Array.isArray(missing[field]));
   if (valid) {
     const key = (scope, id) => JSON.stringify([scope, id]);
     const issueExpected = [
@@ -498,8 +541,8 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
     };
     for (const field of fields) {
       const referenceKey = (value) => {
-        if (field === "issueRefs") return exactKeys(value, ["project", "id"]) ? key(value.project, value.id) : null;
-        if (field === "knowledgeRefs") return exactKeys(value, ["scope", "path"]) ? key(value.scope, value.path) : null;
+        if (field === "issueRefs") return hasKeys(value, ["project", "id"]) ? key(value.project, value.id) : null;
+        if (field === "knowledgeRefs") return hasKeys(value, ["scope", "path"]) ? key(value.scope, value.path) : null;
         return typeof value === "string" ? JSON.stringify(value) : null;
       };
       const requested = (body[field] ?? []).map(referenceKey);
@@ -519,8 +562,20 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
     }
   }
   if (!valid) throw new Error("Invalid service refresh response");
-  return result;
+  return {
+    work: projectWork(work, projectRefreshWorkRow),
+    issues: result.issues.map(projectIssueDetail),
+    knowledge: result.knowledge.map((item) => projectFields(item, knowledgeFields)),
+    missing: {
+      issueIds: missing.issueIds, knowledgePaths: missing.knowledgePaths,
+      issueRefs: missing.issueRefs.map((ref) => projectFields(ref, ["project", "id"])),
+      knowledgeRefs: missing.knowledgeRefs.map((ref) => projectFields(ref, ["scope", "path"])),
+    },
+  };
 }
+
+const issueSummaryFields = ["id", "name", "type", "status", "priority", "parent"];
+const issueListFields = ["id", "name", "priority", "status"];
 
 export async function serviceIssue(operation, input, env, session, repository, expectedProject, signal) {
   const config = serviceConfig(env);
@@ -546,11 +601,12 @@ export async function serviceIssue(operation, input, env, session, repository, e
   let valid;
   if (operation === "find") {
     const target = input.project === undefined ? expectedProject : body.targetProject;
-    const summary = (item) => item && typeof item === "object" && issueId(item.id) &&
+    const summary = (item) => hasKeys(item, issueSummaryFields) && issueId(item.id) &&
       typeof item.name === "string" && item.name.length <= 512 &&
       (item.type === null || (typeof item.type === "string" && item.type.length <= 128)) &&
       status(item.status) && priority(item.priority) && parentId(item.parent);
-    valid = result && result.project === target && Array.isArray(result.issues) && result.issues.length <= 20 &&
+    valid = hasKeys(result, ["project", "issues", "truncated"]) && result.project === target &&
+      Array.isArray(result.issues) && result.issues.length <= 20 &&
       result.issues.every(summary) && typeof result.truncated === "boolean";
   } else if (operation.startsWith("transfer-")) {
     valid = result && result.source === expectedProject && result.destination === body.destination &&
@@ -563,6 +619,13 @@ export async function serviceIssue(operation, input, env, session, repository, e
     valid = fullIssue(result) && result.project === expectedProject && (!input.id || result.id === input.id);
   }
   if (!valid) throw new Error(write ? "Issue write outcome unknown; re-read before retrying" : "Invalid service issue response");
+  if (operation === "get") return projectIssueDetail(result);
+  if (operation === "find") {
+    return {
+      project: result.project, truncated: result.truncated,
+      issues: result.issues.map((item) => projectFields(item, issueSummaryFields)),
+    };
+  }
   return result;
 }
 
@@ -586,17 +649,17 @@ export async function serviceIssueList({ project, repository, ...filters }, env 
       const page = await postService(config, "/v1/issue/list",
         { ...scope, ...filters, ...(after === undefined ? {} : { after }) }, controller.signal, false, false, true);
       const hasNext = page && Object.hasOwn(page, "next");
-      if (!exactKeys(page, hasNext ? ["project", "issues", "next"] : ["project", "issues"]) ||
+      if (!hasKeys(page, ["project", "issues"]) ||
           !projectSlug(page.project) || (resolvedProject !== undefined && page.project !== resolvedProject) ||
           !Array.isArray(page.issues)) throw new Error("Invalid service issue list response");
       resolvedProject = page.project;
       for (const row of page.issues) {
-        if (!exactKeys(row, ["id", "name", "priority", "status"]) || !issueId(row.id) || !nonempty(row.name) ||
+        if (!hasKeys(row, issueListFields) || !issueId(row.id) || !nonempty(row.name) ||
             !priority(row.priority) || !matchesIssueList(row, filters) || (after !== undefined && row.id <= after)) {
           throw new Error("Invalid service issue list row");
         }
         after = row.id;
-        issues.push(row);
+        issues.push(projectFields(row, issueListFields));
       }
       if (!hasNext) return { project: resolvedProject, issues };
       if (!page.issues.length || page.next !== after) throw new Error("Invalid service issue list pagination");
@@ -608,6 +671,9 @@ export async function serviceIssueList({ project, repository, ...filters }, env 
     clearTimeout(timer);
   }
 }
+
+const observationRowFields = ["id", "project", "name", "status", "revision"];
+const projectObservationRow = (item) => projectFields(item, observationRowFields);
 
 export async function serviceObservation(operation, input, env = process.env) {
   const config = serviceConfig(env);
@@ -626,12 +692,12 @@ export async function serviceObservation(operation, input, env = process.env) {
   const scope = project === undefined ? {} : { project };
   if (operation === "projects") {
     const result = await postService(config, "/v1/observation/projects", scope, undefined, true);
-    if (!exactKeys(result, ["projects"]) || !Array.isArray(result.projects) ||
+    if (!hasKeys(result, ["projects"]) || !Array.isArray(result.projects) ||
         !result.projects.every(projectSlug) || new Set(result.projects).size !== result.projects.length ||
         (project !== undefined && (result.projects.length !== 1 || result.projects[0] !== project))) {
       throw new Error("Invalid service observation projects response");
     }
-    return result;
+    return { projects: result.projects };
   }
   const write = operation === "create" || operation === "patch";
   const id = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
@@ -657,9 +723,9 @@ export async function serviceObservation(operation, input, env = process.env) {
         const page = await postService(config, "/v1/observation/list",
           { project, ...(after === undefined ? {} : { after }) }, controller.signal, true);
         const hasNext = page && Object.hasOwn(page, "next");
-        if (!exactKeys(page, hasNext ? ["observations", "next"] : ["observations"]) ||
+        if (!hasKeys(page, ["observations"]) ||
             !Array.isArray(page.observations) ||
-            !page.observations.every((item) => exactKeys(item, ["id", "project", "name", "status", "revision"]) &&
+            !page.observations.every((item) => hasKeys(item, observationRowFields) &&
               row(item, "observation"))) {
           throw new Error("Invalid service observation response");
         }
@@ -670,7 +736,7 @@ export async function serviceObservation(operation, input, env = process.env) {
             throw new Error("Invalid service observation pagination");
           }
           seen.add(item.id);
-          observations.push(item);
+          observations.push(projectObservationRow(item));
           previous = item.id;
         }
         if (!hasNext) return { observations };
@@ -691,9 +757,9 @@ export async function serviceObservation(operation, input, env = process.env) {
   const result = await postService(config, `/v1/observation/${operation}`, body, undefined, true, write);
   let valid;
   if (operation === "overview") {
-    valid = exactKeys(result, ["observations", "total"]) && Number.isSafeInteger(result.total) && result.total >= 0 &&
+    valid = hasKeys(result, ["observations", "total"]) && Number.isSafeInteger(result.total) && result.total >= 0 &&
       Array.isArray(result.observations) && result.observations.length === Math.min(result.total, 8) &&
-      result.observations.every((item) => exactKeys(item, ["id", "project", "name", "status", "revision"]) &&
+      result.observations.every((item) => hasKeys(item, observationRowFields) &&
         row(item, "observation") && Array.from(item.name).length <= 256);
   } else {
     const status = operation === "patch" && input.status ? input.status : "observation";
@@ -701,7 +767,14 @@ export async function serviceObservation(operation, input, env = process.env) {
       (!input.text || result.name === input.text);
   }
   if (!valid) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
-  return result;
+  if (write) return result;
+  if (operation === "overview") {
+    return { observations: result.observations.map(projectObservationRow), total: result.total };
+  }
+  if (!validOptionalClaim(result)) {
+    throw new Error("Invalid service observation response");
+  }
+  return projectIssueDetail(result);
 }
 
 const creationFields = new Map([
@@ -740,21 +813,25 @@ export async function serviceCreation(operation, input, env = process.env) {
   const result = await postService(config, `/v1/creation/${operation}`, body, undefined, false, remember);
   const inScope = (slug) => projectSlug(slug) && (project === undefined || slug === project);
   const rowFields = ["project", "systemId", "folder"];
+  const detailFields = resolveCheckout ? [...rowFields, "repository"] : rowFields;
   const row = (item) => inScope(item.project) && identifier(item.systemId) && creationFolder(item.folder);
   let valid;
   if (operation === "list") {
-    valid = exactKeys(result, ["checkouts"]) && Array.isArray(result.checkouts) &&
-      result.checkouts.every((item) => exactKeys(item, rowFields) && row(item));
+    valid = hasKeys(result, ["checkouts"]) && Array.isArray(result.checkouts) &&
+      result.checkouts.every((item) => hasKeys(item, rowFields) && row(item));
   } else if (operation === "identify") {
-    valid = exactKeys(result, ["project"]) && inScope(result.project);
+    valid = hasKeys(result, ["project"]) && inScope(result.project);
   } else {
-    valid = exactKeys(result, resolveCheckout ? [...rowFields, "repository"] : rowFields) &&
+    valid = (remember ? exactKeys(result, detailFields) : hasKeys(result, detailFields)) &&
       row(result) && result.systemId === input.systemId &&
       (input.folder === undefined || creationFolderKey(result.folder) === creationFolderKey(input.folder)) &&
       (!resolveCheckout || isCanonicalGitHubRepository(result.repository));
   }
   if (!valid) throw remember ? unknownCreationWrite() : new Error("Invalid creation service response");
-  return result;
+  if (remember) return result;
+  if (operation === "list") return { checkouts: result.checkouts.map((item) => projectFields(item, rowFields)) };
+  if (operation === "identify") return { project: result.project };
+  return projectFields(result, detailFields);
 }
 
 export async function serviceWorkIssue(id, env = process.env, signal, repository, expectedProject) {
@@ -766,14 +843,14 @@ export async function serviceWorkIssue(id, env = process.env, signal, repository
   }
   const result = await postService(config, "/v1/work/issue",
     config.project ? { project: config.project, id } : { repository, expectedProject, id }, signal);
-  if (!exactKeys(result, ["id", "name", "priority", "blocked", "status", "description", "notes"]) ||
+  if (!hasKeys(result, workDetailFields) ||
       result.id !== id || typeof result.name !== "string" ||
       !(result.priority === null || ["P1", "P2", "P3", "P4"].includes(result.priority)) ||
       typeof result.blocked !== "boolean" || !["open", "in-progress"].includes(result.status) ||
       typeof result.description !== "string" || typeof result.notes !== "string") {
     throw new Error("Invalid service work issue response");
   }
-  return result;
+  return projectFields(result, workDetailFields);
 }
 
 export async function serviceWick(operation, { project, repository, expectedProject, id } = {}, env = process.env) {
@@ -792,27 +869,32 @@ export async function serviceWick(operation, { project, repository, expectedProj
   const scope = selected ? { project: selected } : detail ? { repository, expectedProject } : { repository };
   const result = await postService(config, `/v1/wick/${operation}`, detail ? { ...scope, id } : scope);
   if (detail) {
-    if (!exactKeys(result, ["id", "name", "priority", "blocked", "status", "description", "notes"]) ||
+    if (!hasKeys(result, workDetailFields) ||
         result.id !== id || !nonempty(result.name) || !priority(result.priority) ||
         typeof result.blocked !== "boolean" || !["open", "in-progress", "closed"].includes(result.status) ||
         typeof result.description !== "string" || typeof result.notes !== "string") {
       throw new Error("Invalid Wick issue response");
     }
-  } else {
-    const hasDate = result != null && Object.hasOwn(result, "latestIssueCreatedAt");
-    const fields = ["project", "answer", "status", ...(hasDate ? ["latestIssueCreatedAt"] : [])];
-    const date = result?.latestIssueCreatedAt;
-    if (!exactKeys(result, fields) ||
-        (hasDate && date !== null && (typeof date !== "string" || date.length !== 24 ||
-          !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date)) ||
-        (selected ? result.project !== selected : !projectSlug(result.project)) ||
-        !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
-        (result.answer !== null && (!exactKeys(result.answer, ["text", "issueIds"]) || !nonempty(result.answer.text) ||
-          !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
-      throw new Error("Invalid Wick latest response");
-    }
+    return projectFields(result, workDetailFields);
   }
-  return result;
+
+  const hasDate = result != null && Object.hasOwn(result, "latestIssueCreatedAt");
+  const date = result?.latestIssueCreatedAt;
+  const answerFields = ["text", "issueIds"];
+  if (!hasKeys(result, ["project", "answer", "status"]) ||
+      (hasDate && date !== null && (typeof date !== "string" || date.length !== 24 ||
+        !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date)) ||
+      (selected ? result.project !== selected : !projectSlug(result.project)) ||
+      !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
+      (result.answer !== null && (!hasKeys(result.answer, answerFields) || !nonempty(result.answer.text) ||
+        !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
+    throw new Error("Invalid Wick latest response");
+  }
+  return {
+    project: result.project, status: result.status,
+    answer: result.answer === null ? null : projectFields(result.answer, answerFields),
+    ...(hasDate ? { latestIssueCreatedAt: date } : {}),
+  };
 }
 
 function selectionScope(input, project) {
@@ -845,13 +927,14 @@ export async function serviceLookupSelection(input, env = process.env) {
   const config = serviceConfig(env);
   const scope = selectionScope(input, config.project);
   const result = await postService(config, "/v1/selection/lookup", scope);
-  if (!exactKeys(result, ["selection"])) throw new Error("Invalid service selection response");
+  if (!hasKeys(result, ["selection"])) throw new Error("Invalid service selection response");
   const selection = result.selection;
   if (selection === null) return null;
-  if (!exactKeys(selection, ["project", "coreId", "terminalId", "sessionId"]) ||
+  const selectionFields = ["project", "coreId", "terminalId", "sessionId"];
+  if (!hasKeys(selection, selectionFields) ||
       selection.project !== scope.project || selection.coreId !== scope.coreId ||
       selection.terminalId !== scope.terminalId || !identifier(selection.sessionId)) {
     throw new Error("Invalid service selection response");
   }
-  return selection;
+  return projectFields(selection, selectionFields);
 }

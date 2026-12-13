@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { request } from "node:https";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -97,6 +98,25 @@ function seedAuthority(t, { cwd, env }) {
 
 const preview = ({ id, project, name, status, revision }) => ({ id, project, name, status, revision });
 
+function postLatest({ url, ca }, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request(new URL("/v1/wick/latest", url), {
+      ca, method: "POST", headers: { "content-type": "application/json", ...headers },
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+    req.setTimeout(5000, () => req.destroy(new Error("Wick fixture request timed out")));
+    req.end(JSON.stringify(body));
+  });
+}
+
 test("service clients discover authority inventory and read Observations and Wick over HTTPS", async (t) => {
   let daemon;
   let closeHttps;
@@ -157,11 +177,22 @@ test("service clients discover authority inventory and read Observations and Wic
     const { projects } = await observation("projects");
     const project = projects.find((slug) => slug === "beta");
     assert.equal(project, "beta");
-    const latest = await client("wick", "latest", { project });
-    assert.deepEqual(latest, {
-      project, status: "ready", latestIssueCreatedAt: betaTaskCreatedAt,
+    const legacy = {
+      project, status: "ready",
       answer: { text, issueIds: [task.id] },
+    };
+    const modern = { ...legacy, latestIssueCreatedAt: betaTaskCreatedAt };
+    const optIn = { "Waystation-Wick-Fields": "latestIssueCreatedAt" };
+    assert.deepEqual(await postLatest(https, { project }), { status: 200, body: legacy });
+    assert.deepEqual(await postLatest(https, { project }, { "Waystation-Wick-Fields": "unknownField" }), {
+      status: 200, body: legacy,
     });
+    assert.deepEqual(await postLatest(https, { project }, optIn), { status: 200, body: modern });
+    assert.deepEqual(await postLatest(https, { project, latestIssueCreatedAt: true }, optIn), {
+      status: 400, body: { error: "invalid_request" },
+    });
+    const latest = await client("wick", "latest", { project });
+    assert.deepEqual(latest, modern);
     const [id] = latest.answer.issueIds;
     assert.deepEqual(await client("wick", "issue", { project, id }), {
       id, name: task.name, description: task.description, notes: "", priority: null, blocked: false, status: "open",

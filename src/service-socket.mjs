@@ -824,7 +824,13 @@ export async function startService({
               }
               const activity = wickWorker?.activity(result.body.project);
               if (activity) result.body.status = activity.status;
+              // Older Windows adapters require this exact three-key response.
+              if (req.headers["waystation-wick-fields"] !== "latestIssueCreatedAt") {
+                const { project, status, answer } = result.body;
+                reply(res, 200, { project, status, answer });
+                return;
             }
+             }
             reply(res, result.status, result.body);
           } else if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
           else if (issueRoute && result.error) reply(res, 404, { error: result.error });

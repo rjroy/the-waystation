@@ -14,10 +14,10 @@ const intervalMs = 40;
 const latestRoute = "/v1/wick/latest";
 const otherModel = "openai/gpt-6.2-sol#high";
 
-function post(socketPath, path, body) {
+function post(socketPath, path, body, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = request({
-      socketPath, path, method: "POST", headers: { "content-type": "application/json" },
+      socketPath, path, method: "POST", headers: { "content-type": "application/json", ...headers },
     }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
@@ -114,7 +114,7 @@ function fixture(t, projects = ["alpha"]) {
   }
   const read = (path, body) => post(socket, path, body);
   async function latest(scope = { project: "alpha" }) {
-    const { status, body } = await read(latestRoute, scope);
+    const { status, body } = await post(socket, latestRoute, scope, { "Waystation-Wick-Fields": "latestIssueCreatedAt" });
     assert.equal(status, 200, `latest for ${JSON.stringify(scope)}: ${JSON.stringify(body)}`);
     return body;
   }
