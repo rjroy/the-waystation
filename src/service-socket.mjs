@@ -5,8 +5,8 @@ import { createServer } from "node:http";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
-import { issueIdPattern, withStoreLockTimeout } from "./store-init.mjs";
-import { orderWork, projectRecords, readIssueListLocked, readIssues, storePath } from "./work-query.mjs";
+import { issueIdPattern, readStoreEpoch, withStoreLockTimeout } from "./store-init.mjs";
+import { orderWork, projectRecords, readIssueCreationIndexLocked, readIssueListLocked, readIssues, storePath } from "./work-query.mjs";
 import { workIssue, workRow } from "./work-view.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { issueListPriorities, issueListStatuses } from "./issue-list.mjs";
@@ -137,8 +137,15 @@ function wickRead(store, scope, id, request) {
     if (scope.expectedProject && project !== scope.expectedProject) {
       return { status: 404, body: { error: "issue_unavailable" } };
     }
-    const body = wickReadLocked(store, project, projects, { id, enabled: request.enabled });
-    return body ? { status: 200, body } : { status: 404, body: { error: "issue_unavailable" } };
+    const epoch = readStoreEpoch(store);
+    const snapshot = id === undefined ? readIssueCreationIndexLocked(store, projects, epoch, request.index) : null;
+    const dates = snapshot?.index.dates;
+    const latestIssueCreatedAt = dates && Object.hasOwn(dates, project) ? dates[project] : null;
+    const body = wickReadLocked(store, project, projects, {
+      id, enabled: request.enabled, epoch, latestIssueCreatedAt, records: snapshot?.records,
+    });
+    if (!body) return { status: 404, body: { error: "issue_unavailable" } };
+    return { status: 200, body, ...(snapshot?.records ? { index: snapshot.index } : {}) };
   }, 3);
 }
 
@@ -585,6 +592,9 @@ export async function startService({
   mkdirSync(guard, { mode: 0o700 });
   let server;
   let wickWorker;
+  // Bounded read workers are short-lived. Keep the last derived index in the
+  // listener and let each worker revalidate it under the canonical lock.
+  let wickIssueIndex;
   const pool = workers(store);
   const abort = () => {
     wickWorker?.stop();
@@ -796,7 +806,9 @@ export async function startService({
         }
         const scope = project ? { project: body.project } :
           detailRoute ? { repository: body.repository, expectedProject: body.expectedProject } : { repository: body.repository };
-        const task = wickRoute ? pool.run("wick-read", scope, body.id, { enabled: !!wickConfig }) :
+        const task = wickRoute ? pool.run("wick-read", scope, body.id, {
+          enabled: !!wickConfig, index: wickRoute === "latest" ? wickIssueIndex : undefined,
+        }) :
           pool.run(issueRoute ? "issue" : "work", scope, body.id);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
@@ -805,9 +817,20 @@ export async function startService({
           if (res.destroyed) return;
           if (wickRoute) {
             if (wickRoute === "latest" && result.status === 200) {
+              if (result.index && result.index.stamp !== wickIssueIndex?.stamp) {
+                wickIssueIndex = result.index;
+                log("refreshed Wick issue creation index: dated_projects=%d",
+                  Object.keys(wickIssueIndex.dates).length);
+              }
               const activity = wickWorker?.activity(result.body.project);
               if (activity) result.body.status = activity.status;
+              // Older Windows adapters require this exact three-key response.
+              if (req.headers["waystation-wick-fields"] !== "latestIssueCreatedAt") {
+                const { project, status, answer } = result.body;
+                reply(res, 200, { project, status, answer });
+                return;
             }
+             }
             reply(res, result.status, result.body);
           } else if (result?.error === "repository_ambiguous") reply(res, 409, { error: result.error });
           else if (issueRoute && result.error) reply(res, 404, { error: result.error });

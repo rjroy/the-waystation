@@ -6,6 +6,8 @@ import { resolveStore } from "./store-config.mjs";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { matchesIssueList } from "./issue-list.mjs";
 
+const issueFilename = /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*\.md$/;
+
 function regularFile(path) {
   const stat = lstatSync(path);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Invalid store file: ${path}`);
@@ -47,7 +49,7 @@ export function projectRecords(store, { allowDuplicateCommonDirectories = false 
 }
 
 export function parseIssue(name, text, slugs) {
-  if (!/^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*\.md$/.test(name)) throw new Error(`Invalid issue filename: ${name}`);
+  if (!issueFilename.test(name)) throw new Error(`Invalid issue filename: ${name}`);
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   if (!match) throw new Error(`Missing issue frontmatter: ${name}`);
   const doc = parseDocument(match[1], { uniqueKeys: true });
@@ -57,6 +59,8 @@ export function parseIssue(name, text, slugs) {
   if (!item || typeof item !== "object" || Array.isArray(item) || (item.id != null && item.id !== id) ||
       !slugs.has(item.project) || !["observation", "open", "in-progress", "closed"].includes(item.status) ||
       typeof item.name !== "string" || !item.name.trim() ||
+      (item.created_at !== undefined && (typeof item.created_at !== "string" || item.created_at.length !== 24 ||
+        !Number.isFinite(Date.parse(item.created_at)) || new Date(item.created_at).toISOString() !== item.created_at)) ||
       (item.priority != null && !["P1", "P2", "P3", "P4"].includes(item.priority)) ||
       (item.blocked_by != null && (!Array.isArray(item.blocked_by) || item.blocked_by.some((value) => typeof value !== "string")))) {
     throw new Error(`Invalid issue fields: ${name}`);
@@ -80,6 +84,38 @@ export function readIssues(store, projects) {
     }
   }
   return result;
+}
+
+// Callers hold the store lock. An answer may mention absent or out-of-scope IDs.
+export function readIssueRecordLocked(store, id, slugs) {
+  const name = `${id}.md`;
+  if (!issueFilename.test(name)) return undefined;
+  try { return parseIssue(name, regularFile(join(store, "issues", name)), slugs); }
+  catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENAMETOOLONG") return undefined;
+    throw error;
+  }
+}
+
+// All canonical issue writes publish via rename. Use directory identity and
+// change time to invalidate the daemon's derived index after writes or recovery.
+export function readIssueCreationIndexLocked(store, projects, epoch, cached) {
+  let stamp = `${epoch}:absent`;
+  try {
+    const stat = lstatSync(join(store, "issues"), { bigint: true });
+    if (!stat.isDirectory()) throw new Error("Invalid store issue directory");
+    stamp = `${epoch}:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  if (cached?.stamp === stamp) return { index: cached };
+
+  const records = readIssues(store, projects);
+  const dates = new Map();
+  for (const { project, created_at } of records.values()) {
+    if (created_at !== undefined && (!dates.has(project) || created_at > dates.get(project))) {
+      dates.set(project, created_at);
+    }
+  }
+  return { index: { stamp, dates: Object.fromEntries(dates) }, records };
 }
 
 // The caller holds the store lock, including while selecting the project.

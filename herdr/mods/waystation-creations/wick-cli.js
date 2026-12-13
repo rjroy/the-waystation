@@ -11,11 +11,12 @@ export function wickClient(service, current) {
       if (result?.project !== project) throw new Error("Invalid Wick answer scope.");
       if (result.answer === null) return null;
       const { text, issueIds } = result.answer ?? {};
+      const latestIssueCreatedAt = result.latestIssueCreatedAt ?? null;
       // Stable IDs keep their original prefix when an issue moves projects.
       if (typeof text !== "string" || !text.trim() || !Array.isArray(issueIds) || !issueIds.every(issueId)) {
         throw new Error("Invalid Wick answer.");
       }
-      return { text, issueIds: [...new Set(issueIds)] };
+      return { text, issueIds: [...new Set(issueIds)], latestIssueCreatedAt };
     },
     async issue(project, id) {
       if (!scopedProject(service, project) || !issueId(id)) throw new Error("Invalid Wick target.");

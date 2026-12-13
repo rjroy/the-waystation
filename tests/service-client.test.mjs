@@ -6,9 +6,12 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import plugin from "../src/server.mjs";
-import { requireServiceConfig, serviceEnvironment, serviceMode } from "../src/service-client.mjs";
+import {
+  requireServiceConfig, serviceEnvironment, serviceIssueList, serviceMode, serviceRefresh,
+} from "../src/service-client.mjs";
 import { workRpc } from "../src/work-rpc.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
+import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const admin = join(root, "bin", "waystation.mjs");
@@ -296,4 +299,103 @@ test("shared service client rejects the legacy socket option even with an HTTPS 
   const env = { WAYSTATION_URL: "https://example.invalid", WAYSTATION_PROJECT: "alpha" };
   assert.throws(() => requireServiceConfig(serviceEnvironment({ serviceSocket: "/tmp/legacy.sock" }, env)),
     /serviceSocket|WAYSTATION_SOCKET/);
+});
+
+test("list and refresh project known response fields without relaxing cursor or reference checks", async (t) => {
+  const dir = mkdtempSync("/tmp/opencode/ws-tolerant-reads-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const requests = [];
+  const replies = [];
+  const { url, ca } = await startHttpsFixture(t, dir, { async handler(req, res) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ method: req.method, path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    const response = replies.shift();
+    res.writeHead(response ? 200 : 500, { "content-type": "application/json" });
+    res.end(JSON.stringify(response ?? { error: "unexpected_fixture_request" }));
+  } });
+  trustFixtureAuthorities(t, ca);
+  const project = "alpha";
+  const env = { WAYSTATION_URL: url, WAYSTATION_PROJECT: project };
+
+  await t.test("issue list ignores additive fields but rejects malformed required fields and cursors", async () => {
+    const first = { id: "alpha-1", name: "First task", priority: "P2", status: "open" };
+    const second = { ...first, id: "alpha-2", name: "Second task" };
+    const page = (row, fields = {}) => ({ project, issues: [{ ...row, futureRow: true }], ...fields, futurePage: true });
+    const list = () => serviceIssueList({ project, priority: "P2" }, env);
+    replies.push(page(first, { next: first.id }), page(second));
+    assert.deepEqual(await list(), { project, issues: [first, second] });
+
+    for (const [label, malformedPage] of [
+      ["null cursor", page(first, { next: null })],
+      ["null row name", page({ ...first, name: null })],
+    ]) {
+      replies.push(malformedPage);
+      await assert.rejects(list, /Invalid service issue list/, label);
+    }
+    const base = { method: "POST", path: "/v1/issue/list", body: { project, priority: "P2" } };
+    assert.deepEqual(requests.splice(0), [
+      base, { ...base, body: { ...base.body, after: first.id } }, base, base,
+    ]);
+  });
+
+  await t.test("refresh discards additive fields but still matches every requested reference", async () => {
+    const issueRef = { project: "beta", id: "beta-1" };
+    const knowledgeRef = { scope: "global", path: "missing.md" };
+    const input = { issueRefs: [issueRef], knowledgeRefs: [knowledgeRef] };
+    const workRow = { project, id: "alpha-1", name: "Ready task", status: "open", blocked: false, priority: null };
+    const ready = { ...workRow, type: "task", parent: null, blocked_by: [] };
+    const claim = { session: "runner:123", generation: 2, epoch: "11111111-1111-4111-8111-111111111111" };
+    const claimed = {
+      ...workRow, id: "alpha-1.1", name: "Claimed task", status: "in-progress",
+      type: "task", parent: ready.id, blocked_by: ["beta-2"], blocked: true,
+      claim, claim_generation: claim.generation,
+    };
+    const unclaimed = { ...workRow, id: "alpha-3", name: "Unclaimed task", status: "in-progress" };
+    const storageFields = {
+      created_at: "2025-01-01T00:00:00.000Z", body_divider: "fixture-divider",
+      description_bytes: 17, notes_bytes: 0,
+    };
+    const extendedClaimed = {
+      ...claimed, ...storageFields, futureRow: true, claim: { ...claim, futureClaimField: true },
+    };
+    const result = {
+      work: { project, inProgress: [claimed, unclaimed], ready: [ready] }, issues: [], knowledge: [],
+      missing: { issueIds: [], knowledgePaths: [], issueRefs: [issueRef], knowledgeRefs: [knowledgeRef] },
+    };
+    const extended = {
+      ...result, futureEnvelope: true,
+      work: {
+        ...result.work, futureWork: true, ready: [{ ...ready, ...storageFields, futureRow: true }],
+        inProgress: [extendedClaimed, unclaimed],
+      },
+      missing: {
+        ...result.missing, futureMissing: true,
+        issueRefs: [{ ...issueRef, futureIssueRef: true }],
+        knowledgeRefs: [{ ...knowledgeRef, futureKnowledgeRef: true }],
+      },
+    };
+    const refresh = (params = input) => serviceRefresh(params, env, undefined, project);
+    replies.push(extended, {
+      ...extended, missing: { ...extended.missing, issueRefs: [{ ...issueRef, project: "gamma", futureIssueRef: true }] },
+    });
+    assert.deepEqual(await refresh(), result);
+    await assert.rejects(refresh, /Invalid service refresh response/);
+    const malformedRows = [
+      ["invalid claim owner", { ...extendedClaimed, claim: { ...claim, session: 42 } }],
+      ["invalid claim epoch", { ...extendedClaimed, claim: { ...claim, epoch: null } }],
+      ["invalid nested claim generation", { ...extendedClaimed, claim: { ...claim, generation: "2" } }],
+      ["invalid row claim generation", { ...extendedClaimed, claim_generation: -1 }],
+      ["invalid issue type", { ...extendedClaimed, type: "" }],
+      ["invalid parent", { ...extendedClaimed, parent: true }],
+      ["invalid blocker IDs", { ...extendedClaimed, blocked_by: [42] }],
+    ];
+    for (const [label, malformed] of malformedRows) {
+      replies.push({ ...extended, work: { ...extended.work, inProgress: [malformed] } });
+      await assert.rejects(refresh, /Invalid service refresh response/, label);
+    }
+    await assert.rejects(() => refresh({ ...input, issueRefs: [{ ...issueRef, futureIssueRef: true }] }), /Invalid refresh input/);
+    const post = { method: "POST", path: "/v1/refresh", body: { project, ...input } };
+    assert.deepEqual(requests, [post, post, ...malformedRows.map(() => post)]);
+  });
 });

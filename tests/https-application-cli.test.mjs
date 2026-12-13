@@ -17,11 +17,14 @@ const observation = {
   id: "alpha-2", name: text, project, status: "observation", revision: "a".repeat(64),
   type: "task", parent: null, blocked_by: [], priority: null, description: "", notes: "", ready: false,
 };
+const issueRow = { id: "alpha-1", name: "Authority task", status: "open", priority: "P2" };
+const wickAnswer = { text: "Authority Wick answer", issueIds: ["alpha-1"] };
 const commands = [
   {
     args: ["issue", "list", "--project", project, "--priority", "P2", "--json"],
     path: "/v1/issue/list", body: { project, priority: "P2" },
-    response: { project, issues: [{ id: "alpha-1", name: "Authority task", status: "open", priority: "P2" }] },
+    response: { project, issues: [issueRow] },
+    additions: { issues: [{ ...issueRow, futureRowField: true }], futureResponseField: { version: 2 } },
   },
   {
     args: ["observation", "create", "--project", project, "--text", text],
@@ -30,7 +33,12 @@ const commands = [
   {
     args: ["service", "wick", "latest", "--project", project],
     path: "/v1/wick/latest", body: { project },
-    response: { project, status: "ready", answer: { text: "Authority Wick answer", issueIds: ["alpha-1"] } },
+    wickFields: "latestIssueCreatedAt",
+    response: {
+      project, status: "ready", latestIssueCreatedAt: "2025-01-01T00:00:00.000Z",
+      answer: wickAnswer,
+    },
+    additions: { answer: { ...wickAnswer, futureAnswerField: true }, futureResponseField: { version: 2 } },
   },
 ];
 
@@ -94,17 +102,20 @@ test("application commands reject socket-only and missing HTTPS without touching
   assert.deepEqual(snapshot(store), before, "application CLI changed the local store");
 });
 
-test("application commands use verified HTTPS and administrative commands do not", { timeout: 30000 }, async (t) => {
+test("application commands use verified HTTPS and omit additive response fields from JSON", { timeout: 30000 }, async (t) => {
   const { cwd, invoke } = fixture(t);
   const requests = [];
   const { url, caFile } = await startHttpsFixture(t, cwd, {
     async handler(req, res) {
       const data = [];
       for await (const chunk of req) data.push(chunk);
-      requests.push({ method: req.method, path: req.url, body: Buffer.concat(data).toString() });
+      requests.push({
+        method: req.method, path: req.url, body: JSON.parse(Buffer.concat(data).toString()),
+        wickFields: req.headers["waystation-wick-fields"],
+      });
       const command = commands.find(({ path }) => req.url === path);
       res.writeHead(command ? 200 : 404, { "content-type": "application/json" });
-      res.end(JSON.stringify(command?.response ?? { error: "not_found" }));
+      res.end(JSON.stringify(command ? { ...command.response, ...command.additions } : { error: "not_found" }));
     },
   });
   const env = { WAYSTATION_URL: url, WAYSTATION_PROJECT: project, NODE_EXTRA_CA_CERTS: caFile };
@@ -112,6 +123,5 @@ test("application commands use verified HTTPS and administrative commands do not
     assert.deepEqual(JSON.parse((await invoke(args, env)).stdout), response);
   }
   await refuses(invoke, ["init"], env, /administrative|local mode/i);
-  assert.deepEqual(requests.map(({ body, ...request }) => ({ ...request, body: JSON.parse(body) })),
-    commands.map(({ path, body }) => ({ method: "POST", path, body })));
+  assert.deepEqual(requests, commands.map(({ path, body, wickFields }) => ({ method: "POST", path, body, wickFields })));
 });

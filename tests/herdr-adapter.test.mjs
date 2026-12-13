@@ -221,7 +221,15 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
 
   await t.test("Wick uses the explicit verified HTTPS origin and never ambient scope or transport", { timeout: 35_000 }, async (t) => {
     const { cwd, invoke, https, onCleanup } = scratch(t);
-    const latest = { project: "alpha", status: "ready", answer: { text: "Review alpha-1.", issueIds: ["alpha-1"] } };
+    const oldServerLatest = {
+      project: "alpha", status: "ready",
+      answer: { text: "Review alpha-1.", issueIds: ["alpha-1"] },
+    };
+    const latest = { ...oldServerLatest, latestIssueCreatedAt: "2025-01-01T00:00:00.000Z" };
+    let latestResponse = {
+      ...latest, diagnostics: { server: "future" },
+      answer: { ...latest.answer, sources: ["future source"] },
+    };
     const issue = {
       id: "alpha-1", name: "Review the fixture", status: "open", priority: "P2",
       blocked: false, description: "Fixture issue detail", notes: "",
@@ -231,8 +239,14 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
       async handler(req, res) {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        requests.push({ method: req.method, path: req.url, body: Buffer.concat(chunks).toString() });
-        const reply = { "/v1/wick/latest": latest, "/v1/wick/issue": issue }[req.url];
+        requests.push({
+          method: req.method, path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()),
+          wickFields: req.headers["waystation-wick-fields"],
+        });
+        const reply = {
+          "/v1/wick/latest": latestResponse,
+          "/v1/wick/issue": { ...issue, diagnostics: { server: "future" } },
+        }[req.url];
         res.writeHead(reply ? 200 : 404, { "content-type": "application/json" });
         res.end(JSON.stringify(reply ?? { error: "not_found" }));
       },
@@ -251,6 +265,21 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
     success(await invoke(request, { ...env, WAYSTATION_MODE: "local", WAYSTATION_URL: "not-an-origin" }), latest);
     success(await invoke({ url, project: "alpha", operation: "wick.issue", params: { project: "alpha", id: issue.id } }, env), issue);
 
+    const timestampCases = [
+      { response: oldServerLatest, valid: true },
+      { response: { ...latest, latestIssueCreatedAt: null }, valid: true },
+      { response: { ...latest, latestIssueCreatedAt: "2025-02-30T00:00:00.000Z" }, valid: false },
+      { response: { ...latest, latestIssueCreatedAt: 1_735_689_600_000 }, valid: false },
+      { response: { ...latest, diagnostics: true, answer: { text: latest.answer.text } }, valid: false },
+      { response: { ...latest, project: "beta", diagnostics: true }, valid: false },
+    ];
+    for (const { response, valid } of timestampCases) {
+      latestResponse = response;
+      const reply = await invoke(request, env);
+      if (valid) success(reply, response);
+      else failure(reply, "service_error");
+    }
+
     failure(await invoke({ ...request, project: "beta" }, env));
     failure(await invoke({ ...request, params: {} }, env));
     for (const invalidUrl of [undefined, url.replace("https:", "http:"), `${url}/path`, `${url}?q=1`,
@@ -259,9 +288,13 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
     }
     failure(await invoke(request, { WAYSTATION_SOCKET: socket, NODE_TLS_REJECT_UNAUTHORIZED: "0" }));
     assert.equal(legacyConnections, 0, "The adapter contacted an ambient Unix socket");
-    assert.deepEqual(requests.map(({ body, ...rest }) => ({ ...rest, body: JSON.parse(body) })), [
-      { method: "POST", path: "/v1/wick/latest", body: { project: "alpha" } },
-      { method: "POST", path: "/v1/wick/issue", body: { project: "alpha", id: issue.id } },
+    const readLatest = {
+      method: "POST", path: "/v1/wick/latest", body: { project: "alpha" }, wickFields: "latestIssueCreatedAt",
+    };
+    assert.deepEqual(requests, [
+      readLatest,
+      { method: "POST", path: "/v1/wick/issue", body: { project: "alpha", id: issue.id }, wickFields: undefined },
+      ...timestampCases.map(() => readLatest),
     ]);
   });
 

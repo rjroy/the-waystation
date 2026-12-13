@@ -67,6 +67,9 @@ test("service issue tools use host session and service authority", { timeout: 30
   };
   const legacyIssue = { ...claimedIssue, claim: { ...claimedIssue.claim, session: "runner:123" } };
   const legacyPatched = { ...legacyIssue, name: "Legacy edited", revision: "a".repeat(64) };
+  const extendedIssue = (value) => ({
+    ...value, futureIssueField: { revision: "unrecognized" }, claim: { ...value.claim, futureClaimField: true },
+  });
   const issuePath = join(store, "issues", `${issue.id}.md`);
   const beforeIssueBytes = readFileSync(issuePath);
   const requests = [];
@@ -90,10 +93,12 @@ test("service issue tools use host session and service authority", { timeout: 30
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      if (req.url === "/v1/work") res.end(JSON.stringify(work));
-      else if (req.url === "/v1/work/issue") res.end(JSON.stringify(workIssue));
+      if (req.url === "/v1/work") res.end(JSON.stringify({
+        ...work, futureWorkField: true, ready: [{ ...row, futureRowField: true }],
+      }));
+      else if (req.url === "/v1/work/issue") res.end(JSON.stringify({ ...workIssue, futureDetailField: true }));
       else if (req.url === "/v1/issue/find") res.end(JSON.stringify(clippedFind));
-      else if (legacyResponse && req.url === "/v1/issue/get") res.end(JSON.stringify(legacyIssue));
+      else if (legacyResponse && req.url === "/v1/issue/get") res.end(JSON.stringify(extendedIssue(legacyIssue)));
       else if (legacyResponse && req.url === "/v1/issue/patch") res.end(JSON.stringify(legacyPatched));
       else res.end(JSON.stringify(req.url === "/v1/issue/claim" ? claimedIssue :
         req.url === "/v1/issue/patch" ? { ...serviceIssue, name: "Edited" } : serviceIssue));
@@ -200,7 +205,7 @@ test("service issue tools use host session and service authority", { timeout: 30
     assert.match(patch.content, /service-only/);
   });
 
-  await t.test("get and patch surface an existing claim with a legacy session owner", async () => {
+  await t.test("get omits additive fields while both get and patch preserve a legacy claim owner", async () => {
     legacyResponse = true;
     const count = issueRequests().length;
     try {

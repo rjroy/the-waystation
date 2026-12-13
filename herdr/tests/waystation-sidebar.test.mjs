@@ -381,7 +381,7 @@ test("one Windows service powers both Wick and Observations with a shared option
       }
       if (operation === "wick.latest") {
         assert.deepEqual(params, { project: "orchard" });
-        return serviceResult({ project: "orchard", answer });
+        return serviceResult({ project: "orchard", answer, latestIssueCreatedAt: "2025-01-01T00:00:00.000Z" });
       }
       assert.fail(`Unexpected operation: ${operation}`);
     }),
@@ -1254,7 +1254,9 @@ const unmappedWick = {
   },
 };
 
-async function wickHost({ configured = true, includeUnmappedProject = false, legacy = false } = {}) {
+async function wickHost({
+  configured = true, includeUnmappedProject = false, legacy = false, latestIssueDates = new Map(),
+} = {}) {
   const configuredLayout = withService(configured ? linuxService : null);
   const spaces = find(configuredLayout, "spaces");
   if (legacy) Object.assign(spaces.content.props, {
@@ -1315,7 +1317,10 @@ async function wickHost({ configured = true, includeUnmappedProject = false, leg
         assert.ok(registered.includes(project), "Wick reads use registered project scope");
         if (operation === "wick.latest") {
           assert.deepEqual(params, { project });
-          return serviceResult({ project, answer: isOriginal ? answers.get(project) ?? null : null });
+          return serviceResult({
+            project, answer: isOriginal ? answers.get(project) ?? null : null,
+            latestIssueCreatedAt: isOriginal ? latestIssueDates.get(project) ?? null : null,
+          });
         }
         if (operation === "wick.issue") {
           const issue = issueDetails.get(project);
@@ -1405,6 +1410,40 @@ test("What's next? below Observations collapses and restores its project preview
   assertPreviews(reopened, fresh);
   assert.ok(invocations.some(call => call.operation === "projects.list"), "previews use the registered project inventory");
   assertWickReadsOnly(h, { resizes: [section.min, expandedHeight] });
+});
+
+test("What's next? orders saved previews by newest issue creation without additional reads", async () => {
+  const latestIssueDates = new Map([
+    ["mill", "2025-01-01T00:00:00.000Z"],
+    [repo.project, "2025-02-01T00:00:00.000Z"],
+    [unmappedWick.project, "2025-02-01T00:00:00.000Z"],
+    ["press", "2025-03-01T00:00:00.000Z"],
+  ]);
+  const { sidebar, invocations, answers } = await wickHost({ includeUnmappedProject: true, latestIssueDates });
+  function assertPreviews(expectedProjects, since) {
+    const previews = elements(sidebar.view.render(), node => node.click && node.label?.includes(": "));
+    assert.deepEqual(previews.map(row => row.label.split(": ", 1)[0]), expectedProjects);
+    const requests = invocations.slice(since).map(({ operation, params }) =>
+      [operation, params.project ?? ""].join(":"));
+    assert.deepEqual(requests.sort(), [
+      "projects.list:", "wick.latest:mill", "wick.latest:nursery", "wick.latest:orchard", "wick.latest:press",
+    ], "each refresh only uses the existing inventory and per-project answer reads");
+  }
+
+  // Nursery and orchard tie in registration order. Press has the newest issue but no answer.
+  assertPreviews([unmappedWick.project, repo.project, "mill"], 0);
+
+  let before = invocations.length;
+  latestIssueDates.set(repo.project, "2025-04-01T00:00:00.000Z");
+  await sidebar.tick(30_000);
+  assertPreviews([repo.project, unmappedWick.project, "mill"], before);
+
+  before = invocations.length;
+  const refreshed = "Compare the new flour samples.";
+  answers.set("mill", { text: refreshed, issueIds: [] });
+  await sidebar.tick(30_000);
+  assert.equal(actionableRows(sidebar.view.render(), refreshed).length, 1);
+  assertPreviews([repo.project, unmappedWick.project, "mill"], before);
 });
 
 test("What's next? keeps its fold control and preview navigation on the sidebar rail", async () => {
