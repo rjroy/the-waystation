@@ -5,7 +5,7 @@ import { cachedProjectIcons } from "./cached-icons.js";
 import { creationClient, layoutService, projectName, sameService, supportedPlatform } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
-import { observationClient } from "./observation-cli.js";
+import { observationClient, observationDiagnostic, observationFailure } from "./observation-cli.js";
 import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
 import { findNode, PANEL_HEADER, previewArt, previewArtSlot, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 
@@ -51,7 +51,10 @@ export class ObservationSidebar {
         scope.cli = observationClient(authority, () => this.isCurrent(scope));
         this.scope = scope;
       }
-      this.capture?.deadline.cancel();
+      if (this.capture) {
+        this.capture.deadline.cancel();
+        observationDiagnostic("add", "checkout.verify", "scope-changed", this.capture.started, "info");
+      }
       this.capture = null;
       cx.notify();
     }
@@ -67,28 +70,51 @@ export class ObservationSidebar {
       sameService(scope.authority, layoutService(root));
   }
 
-  refresh(scope, cx) {
+  reportDiscard(action, operation, scope, started, root) {
+    if (this.closed) return;
+    const category = this.scope === scope && sameService(scope.authority, layoutService(root))
+      ? "panel-hidden" : "scope-changed";
+    observationDiagnostic(action, operation, category, started, "info");
+  }
+
+  refresh(scope, cx, action = "refresh") {
     if (scope.loading || !this.isCurrent(scope) || !active(window())) return;
     const marker = shared(OBSERVATIONS_CHANGED);
+    const started = Date.now();
+    const hadError = scope.error;
     scope.loading = true;
     scope.error = false;
     cx.notify();
     cx.spawn(async cx => {
-      let result;
-      try { result = await scope.cli.overviewWithNames(); } catch {}
+      let result, failure;
+      try { result = await scope.cli.overviewWithNames(); }
+      catch (error) { failure = observationFailure(error, "observation.overview"); }
       scope.loading = false;
-      if (!this.isCurrent(scope)) return;
+      const root = layout();
+      if (!this.isCurrent(scope, root)) {
+        this.reportDiscard(action, "observation.overview", scope, started, root);
+        return;
+      }
       if (marker !== shared(OBSERVATIONS_CHANGED) && active(window())) {
+        if (failure) observationDiagnostic(action, failure.operation, failure.category, started);
+        else observationDiagnostic(action, "observation.overview", "superseded", started, "info");
         this.refresh(scope, cx);
         return;
       }
       scope.marker = marker;
       scope.lastRead = Date.now();
-      if (result) scope.result = { total: result.total, rows: result.rows.map(row => ({
-        ...row, projectName: projectName(result.projectNames, row.project),
-        title: displayText(row.name).replaceAll("\n", " · ").trim(),
-      })) };
-      else scope.error = true;
+      if (!failure) {
+        if (result.total === 0 && (scope.result?.total !== 0 || hadError)) {
+          observationDiagnostic(action, "observation.overview", "empty", started, "info");
+        }
+        scope.result = { total: result.total, rows: result.rows.map(row => ({
+          ...row, projectName: projectName(result.projectNames, row.project),
+          title: displayText(row.name).replaceAll("\n", " · ").trim(),
+        })) };
+      } else {
+        scope.error = true;
+        observationDiagnostic(action, failure.operation, failure.category, started);
+      }
       cx.notify();
     });
   }
@@ -105,25 +131,33 @@ export class ObservationSidebar {
     if (scope.authority.project) { this.open(scope); return; }
     const choice = focusedCheckout();
     if (!choice) { this.open(scope); return; }
-    const request = {};
+    const request = { started: Date.now() };
     this.capture = request;
-    const finish = (defaultProject, cx) => {
+    const finish = ({ project, operation, category, level }, cx) => {
       if (this.capture !== request) return;
       this.capture = null;
       request.deadline.cancel();
       cx.notify();
-      this.open(scope, defaultProject ? { defaultProject } : {});
+      const root = layout();
+      if (!this.isCurrent(scope, root)) {
+        this.reportDiscard("add", "checkout.verify", scope, request.started, root);
+        return;
+      }
+      if (category) observationDiagnostic("add", operation, category, request.started, level);
+      this.open(scope, project ? { defaultProject: project } : {});
     };
-    request.deadline = cx.timer.after(3_500, cx => finish(null, cx));
+    request.deadline = cx.timer.after(3_500, cx => finish({ operation: "checkout.verify", category: "deadline" }, cx));
     cx.notify();
     const pending = () => this.capture === request && this.isCurrent(scope);
     cx.spawn(async cx => {
-      let project;
+      let outcome;
       try {
         const cli = creationClient(scope.authority, pending);
-        project = await verifyObservationCheckout(cli, choice, pending);
-      } catch {} // Without current checkout proof, the dialog needs a project choice.
-      finish(project, cx);
+        outcome = await verifyObservationCheckout(cli, choice, pending);
+      } catch (error) {
+        outcome = observationFailure(error, "checkout.verify");
+      }
+      finish(outcome, cx);
     });
   }
 
@@ -205,7 +239,7 @@ export class ObservationSidebar {
     } else {
       if (scope.error) {
         if (!narrow) list.child(message(scope.result ? "Couldn’t refresh observations." : "Couldn’t load observations.", t.blocked));
-        const retry = button(t, "observations-retry", "Retry observations", cx => this.refresh(scope, cx));
+        const retry = button(t, "observations-retry", "Retry observations", cx => this.refresh(scope, cx, "refresh-retry"));
         list.child(narrow ? retry.w(36).justify_center().text_size(10.5).child("Retry") : retry.px(6).child("Retry"));
       } else if (!scope.result) {
         if (!narrow) list.child(message("Loading observations…"));

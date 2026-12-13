@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect, createServer } from "node:net";
 import { basename, delimiter, dirname, join, win32 } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, urlToHttpOptions } from "node:url";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import { runIssueOperationLocked } from "../src/issue-store.mjs";
@@ -106,10 +106,15 @@ if (args[0] === "server" && args[1] === "status") {
 }
 
 function post(tls, action, body) {
+  return postJSON(httpsRequest, {
+    ...urlToHttpOptions(new URL(`/v1/creation/${action}`, tls.url)), ca: tls.ca, signal: AbortSignal.timeout(5000),
+  }, body);
+}
+
+function postJSON(request, options, body) {
   return new Promise((done, fail) => {
-    const req = httpsRequest(`${tls.url}/v1/creation/${action}`, {
-      method: "POST", ca: tls.ca, headers: { "content-type": "application/json" },
-      signal: AbortSignal.timeout(5000),
+    const req = request({
+      ...options, method: "POST", headers: { "content-type": "application/json", ...options.headers },
     }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
@@ -153,12 +158,12 @@ if (!existsSync(socket)) {
 
 async function holdWorkerLocks(socket) {
   let entered = 0;
-  const held = new Set();
+  const held = new Map();
   const server = createServer((connection) => {
-    entered++;
-    held.add(connection);
+    const index = ++entered;
+    held.set(index, connection);
     connection.on("error", () => connection.destroy());
-    connection.once("close", () => held.delete(connection));
+    connection.once("close", () => held.delete(index));
   });
   server.listen(socket);
   await once(server, "listening");
@@ -170,10 +175,17 @@ async function holdWorkerLocks(socket) {
       // Each gate connection comes from a dispatched worker reaching its store lock.
       while (entered < count) await once(server, "connection", { signal: AbortSignal.timeout(3000) });
     },
+    release(index) {
+      const connection = held.get(index);
+      assert.ok(connection, `worker lock ${index} is not held`);
+      connection.end("release");
+    },
     finish(command = "release") {
       if (!closed) {
         closed = new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-        for (const connection of held) connection.end(command);
+        for (const connection of held.values()) {
+          if (!connection.writableEnded) connection.end(command);
+        }
         closed = bounded(closed, 5000, "worker lock gate did not close");
       }
       return closed;
@@ -288,6 +300,19 @@ process.exitCode = 2;
       store: process.argv[1], socket: process.argv[2],
       applicationWrite: ${applicationWrite}, observationWrite: ${observationWrite},
     });
+    if (${gateWorkerLocks}) server.on("request", (req, res) => {
+      const id = req.headers["x-fixture-request"];
+      if (!id) return;
+      const notify = (event) => {
+        if (process.connected) process.send({ event, id, replied: res.headersSent }, () => {});
+      };
+      // These listeners run after the service's own body and cancellation handlers.
+      req.once("end", () => {
+        res.once("close", () => notify("closed"));
+        // Give immediate rejections a turn to send headers before sampling.
+        setImmediate(() => notify("handled"));
+      });
+    });
     process.once("disconnect", () => {
       server.stopWorkers();
       server.closeIdleConnections();
@@ -313,6 +338,30 @@ process.exitCode = 2;
   ]);
   ready = true;
   const initialFiles = savedFiles();
+  const workerEvents = new EventEmitter();
+  daemon.on("message", ({ event, id, replied }) => workerEvents.emit(`${event}:${id}`, replied));
+  let workerRequestId = 0;
+  function beginWorkerRequest(path, body) {
+    assert.equal(gateWorkerLocks, true);
+    const id = String(++workerRequestId);
+    const controller = new AbortController();
+    const timeout = AbortSignal.timeout(6500);
+    const handled = once(workerEvents, `handled:${id}`, { signal: timeout }).then(([replied]) => replied);
+    const result = postJSON(httpRequest, {
+      socketPath: socket, path, agent: false, headers: { "x-fixture-request": id },
+      signal: AbortSignal.any([timeout, controller.signal]),
+    }, body);
+    // The caller may inspect other requests first while observing this one.
+    void result.catch(() => {});
+    return {
+      handled, result,
+      async disconnect() {
+        const closed = once(workerEvents, `closed:${id}`, { signal: timeout });
+        controller.abort();
+        await closed;
+      },
+    };
+  }
 
   const requests = [];
   let beforeReply;
@@ -392,6 +441,8 @@ process.exitCode = 2;
     remoteProbes: () => readFileSync(remoteProbes, "utf8").trim().split("\n").map(JSON.parse),
     other: (operation, params, project) => invoke(operation, params, project, { ...client, FIXTURE_HERDR_STATE: otherStateFile }),
     beforeReply(callback) { beforeReply = callback; },
+    beginWorkerRequest,
+    stopWorkers() { daemon.disconnect(); },
     async holdWorkerLocks() {
       assert.equal(gateWorkerLocks, true);
       assert.equal(workerGate, undefined);
@@ -1041,6 +1092,90 @@ test("a saturated creation daemon refuses remember before dispatch and accepts i
   f.noProbesOrFallback();
   assert.deepEqual(refused, { status: 503, body: { error: "service_busy" } });
   denied(busy, "service_busy");
+});
+
+const creationListPath = "/v1/creation/list";
+const alphaScope = { project: "alpha" };
+const emptyCreationList = { status: 200, body: { checkouts: [] } };
+
+async function saturateReadWorkers(f) {
+  const gate = await f.holdWorkerLocks();
+  const active = Array.from({ length: 4 }, () => f.beginWorkerRequest(creationListPath, alphaScope));
+  const readers = Promise.allSettled(active.map(({ result }) => result));
+  await Promise.all(active.map(({ handled }) => handled));
+  await gate.waitFor(4);
+  return { gate, readers };
+}
+
+test("a short mixed read burst waits when all four service workers are busy", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true, syntheticRepos: true });
+  const { gate, readers } = await saturateReadWorkers(f);
+  const burst = [
+    [creationListPath, alphaScope, emptyCreationList.body],
+    ["/v1/creation/identify", { ...alphaScope, repository: alphaOrigin }, alphaScope],
+    ["/v1/observation/projects", {}, { projects: ["alpha", "beta"] }],
+    ["/v1/observation/list", alphaScope, { observations: [] }],
+    ["/v1/wick/latest", alphaScope, { project: "alpha", status: "disabled", answer: null }],
+  ].map(([path, input, expected]) => ({ path, expected, ...f.beginWorkerRequest(path, input) }));
+
+  assert.deepEqual(await Promise.all(burst.map(({ handled }) => handled)), Array(5).fill(false),
+    "all five reads must wait rather than reply while workers are held");
+  assert.equal(gate.held, 4);
+  assert.equal(gate.entered, 4, "the burst must not start additional workers while the slots are held");
+  await gate.finish();
+
+  assert.deepEqual(await readers, Array.from({ length: 4 }, () => ({ status: "fulfilled", value: emptyCreationList })));
+  for (const { path, result, expected } of burst) {
+    assert.deepEqual(await result, { status: 200, body: expected }, path);
+  }
+  f.noSideEffects();
+});
+
+test("the service read queue caps pending work, skips a disconnected head in FIFO order, and drains on shutdown",
+  { timeout: 30000 }, async (t) => {
+    const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true, syntheticRepos: true });
+    const { gate, readers } = await saturateReadWorkers(f);
+    const pending = [];
+    for (let i = 0; i < 12; i++) {
+      const read = f.beginWorkerRequest(creationListPath, alphaScope);
+      pending.push(read);
+      assert.equal(await read.handled, false, `pending read ${i + 1} should not reply yet`);
+    }
+    const overflow = f.beginWorkerRequest(creationListPath, alphaScope);
+    await overflow.handled;
+    assert.equal((await overflow.result).status, 503, "the thirteenth pending read must be refused");
+    assert.equal(gate.held, 4, "overflow must return before any active read finishes");
+    assert.equal(gate.entered, 4, "pending reads must not already have workers");
+
+    const [head, next, ...tail] = pending;
+    await head.disconnect();
+    await assert.rejects(head.result, { name: "AbortError" });
+    const replacement = f.beginWorkerRequest(creationListPath, alphaScope);
+    assert.equal(await replacement.handled, false, "the disconnect must free a pending slot");
+    tail.push(replacement);
+    gate.release(1);
+    await gate.waitFor(5);
+    gate.release(5);
+    assert.deepEqual(await next.result, emptyCreationList, "only the first live queued read should get the free slot");
+
+    f.stopWorkers();
+    const stopped = await Promise.all(tail.map(({ result }) => result));
+    assert.deepEqual(stopped.map(({ status }) => status), Array(11).fill(503));
+    assert.deepEqual((await readers).map(({ value }) => value?.status).sort(), [200, 503, 503, 503]);
+    f.noSideEffects();
+  });
+
+test("a queued read shares one deadline across queue wait and worker execution", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true, syntheticRepos: true });
+  const { readers } = await saturateReadWorkers(f);
+  const read = f.beginWorkerRequest("/v1/observation/list", alphaScope);
+  assert.equal(await read.handled, false, "a queued read must not be refused immediately");
+
+  // Hold every lock attempt until cleanup. Restarting the 4.5s timer after
+  // dispatch would run past the fixture's 6.5s request deadline.
+  assert.equal((await read.result).status, 503);
+  assert.deepEqual((await readers).map(({ value }) => value?.status), Array(4).fill(503));
+  f.noSideEffects();
 });
 
 test("a failed remember worker remains unknown after dispatch", { timeout: 30000 }, async (t) => {

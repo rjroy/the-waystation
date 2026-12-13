@@ -162,6 +162,32 @@ features without erasing shared history or changing native Spaces.
 The Herdr panel reads saved answers within the scope of `waystationService`.
 It does not need a separate socket or any Creations history.
 
+### Capture an intermittent Observations failure
+
+Launch the desktop app from the [sandbox shell](#install-and-verify) with
+Herdr’s mod console tracing enabled:
+
+```bash
+RUST_LOG=gpui_shell::script=info herdr-app >"$sandbox/herdr-app.log" 2>&1 &
+```
+
+With known data in a disposable service, try repeated Observations refreshes
+and `+` opens, first with stable focus and then while switching projects or
+terminals. Note the time, action, and visible outcome, including whether Retry
+or the next open recovered. Extract just the Observations diagnostics to share:
+
+```bash
+grep -F 'Waystation Observations:' "$sandbox/herdr-app.log"
+```
+
+Each line gives the action, operation, elapsed milliseconds, and a category.
+`empty`, `focus-changed`, `scope-changed`, `panel-hidden`, and `superseded` are
+not read errors.
+A `deadline` means checkout verification did not finish in time, not that a
+connection was lost. A controlled local reproduction showed that saturating
+the shared service can affect both Observations and What’s next? This does
+not establish what caused either symptom in the live setup.
+
 ## Files (the complete deployment manifest)
 
 ```text

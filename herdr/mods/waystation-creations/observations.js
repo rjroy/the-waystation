@@ -2,11 +2,13 @@ import { div } from "gpui-kit";
 import { Button, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, setShared, shared } from "herdr";
 import { displayProjectName, projectName, registeredProject } from "./creation-cli.js";
-import { ObservationConflict, ObservationRefusal, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
+import { ObservationConflict, ObservationRefusal, ObservationUnknown, observationDiagnostic,
+  observationFailure, observationTarget, singleLine } from "./observation-cli.js";
 
 const SAVE = "Save observation";
 const PROMOTE = "Promote to issue";
 const CLOSE = "Close observation";
+const LIST_INCOMPLETE = "Can’t load the full observation list for this Creation.";
 export const OBSERVATIONS_CHANGED = "waystation.observations.changed";
 
 export function copyObservationReference(id, cx) {
@@ -56,6 +58,7 @@ export class Observations {
   constructor(cli, options, cx) {
     this.cli = cli;
     this.authorityCurrent = options.authorityCurrent ?? (() => true);
+    this.pinnedProject = options.pinnedProject;
     this.overlay = options.overlay;
     this.target = observationTarget(options);
     this.overviewProject = this.target?.project;
@@ -76,7 +79,7 @@ export class Observations {
     this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.handle = cx.focus_handle();
     this.handle.focus();
-    this.loadProjects(options.defaultProject, cx);
+    this.loadProjects(this.pinnedProject ?? options.defaultProject, cx);
   }
 
   get dirty() {
@@ -118,21 +121,30 @@ export class Observations {
     if (typeof this.overlay === "string") closeOverlay(this.overlay);
   }
 
-  loadProjects(defaultProject, cx) {
-    if (this.dismissed || this.loadingProjects || this.inventory) return;
+  loadProjects(defaultProject, cx, action = "dialog-open") {
+    if (this.dismissed || !this.authorityCurrent() || this.loadingProjects || this.inventory) return;
+    const started = Date.now();
     this.loadingProjects = true;
     this.projectError = null;
     cx.notify();
     cx.spawn(async cx => {
-      let inventory, failed;
+      let inventory, failure;
       try { inventory = await this.cli.projectInventory(); }
-      catch { failed = true; }
+      catch (error) { failure = observationFailure(error, "projects.list"); }
       if (this.dismissed) return;
-      this.inventory = inventory;
-      if (inventory) this.projectLabels = this.labelsFor(inventory);
-      this.projectError = failed ? "Can’t load registered Creations." : null;
       this.loadingProjects = false;
-      if (inventory && this.target) {
+      const current = this.authorityCurrent();
+      if (!current || failure) {
+        this.projectError = "Can’t load registered Creations.";
+        if (current) observationDiagnostic(action, failure.operation, failure.category, started);
+        else observationDiagnostic(action, "projects.list", "scope-changed", started, "info");
+        cx.notify();
+        return;
+      }
+      if (inventory.projects.length === 0) observationDiagnostic(action, "projects.list", "empty", started, "info");
+      this.inventory = inventory;
+      this.projectLabels = this.labelsFor(inventory);
+      if (this.target) {
         const { project, id } = this.target;
         this.target = null;
         const canonical = registeredProject(inventory.projects, project);
@@ -142,7 +154,7 @@ export class Observations {
           cx.notify();
         }
       } else {
-        const canonical = registeredProject(inventory?.projects, defaultProject);
+        const canonical = registeredProject(inventory.projects, defaultProject);
         if (canonical) this.selectProject(canonical, cx);
         else cx.notify();
       }
@@ -170,7 +182,7 @@ export class Observations {
   }
 
   selectProject(project, cx, id = null) {
-    if (this.dismissed || this.scope || !this.inventory?.projects.includes(project)) return;
+    if (this.dismissed || !this.authorityCurrent() || this.scope || !this.inventory?.projects.includes(project)) return;
     const scope = { project, detail: null, rows: [] };
     this.scope = scope;
     this.message = this.error = null;
@@ -189,20 +201,43 @@ export class Observations {
     cx.notify();
   }
 
-  loadList(scope, cx, replace = false) {
+  loadList(scope, cx, replace = false, action = "dialog-list") {
     if (this.dismissed || this.scope !== scope || (scope.listRequest && !replace)) return;
+    if (!this.authorityCurrent()) {
+      // A pre-write read is obsolete even when we cannot start its replacement.
+      if (scope.listRequest) {
+        scope.listRequest = null;
+        scope.listError = LIST_INCOMPLETE;
+        cx.notify();
+      }
+      return;
+    }
+    const started = Date.now();
     const request = {};
     scope.listRequest = request;
     scope.listError = null;
     cx.notify();
     cx.spawn(async cx => {
-      let rows;
+      let rows, failure;
       try { rows = await this.cli.list(scope.project); }
-      catch {} // Known rows can still be shown alongside a read error.
-      if (this.dismissed || this.scope !== scope || scope.listRequest !== request) return;
+      catch (error) { failure = observationFailure(error, "observation.list"); }
+      if (this.dismissed) return;
+      if (this.scope !== scope) {
+        observationDiagnostic(action, "observation.list", "scope-changed", started, "info");
+        return;
+      }
+      if (scope.listRequest !== request) return;
       scope.listRequest = null;
-      if (rows) scope.rows = rows;
-      else scope.listError = "Can’t load the full observation list for this Creation.";
+      if (!this.authorityCurrent()) {
+        observationDiagnostic(action, "observation.list", "scope-changed", started, "info");
+        scope.listError = LIST_INCOMPLETE;
+      } else if (!failure) {
+        if (rows.length === 0) observationDiagnostic(action, "observation.list", "empty", started, "info");
+        scope.rows = rows;
+      } else {
+        observationDiagnostic(action, failure.operation, failure.category, started);
+        scope.listError = LIST_INCOMPLETE;
+      }
       cx.notify();
     });
   }
@@ -348,7 +383,9 @@ export class Observations {
       .child(div().font_semibold().child("Choose a Creation"));
     if (this.loadingProjects) return body.child(note(t, "Loading registered Creations…"));
     if (this.projectError) return body.child(note(t, this.projectError, t.blocked))
-      .child(h_flex().child(action(t, "obs-retry-projects", "Retry Creations", true, cx => this.loadProjects(null, cx))));
+      .child(h_flex().child(action(t, "obs-retry-projects", "Retry Creations", true,
+        // A configured pin can be revalidated. The opening checkout suggestion cannot.
+        cx => this.loadProjects(this.pinnedProject, cx, "dialog-retry"))));
     if (this.targetError) body.child(note(t, this.targetError, t.blocked));
     if (!this.inventory?.projects.length) return body.child(note(t, "No Creations are registered yet."));
     return body.child(note(t, "Observations are saved to the Creation you select."))
@@ -364,7 +401,8 @@ export class Observations {
       .child(div().text_size(12).font_semibold().child("Saved observations"));
     if (scope.listRequest) body.child(note(t, "Loading observations…"));
     if (scope.listError) body.child(note(t, scope.listError, t.blocked))
-      .child(h_flex().child(action(t, "obs-retry-list", "Retry observations", true, cx => this.loadList(scope, cx))));
+      .child(h_flex().child(action(t, "obs-retry-list", "Retry observations", true,
+        cx => this.loadList(scope, cx, false, "dialog-retry"))));
     if (!scope.rows.length) return scope.listRequest || scope.listError
       ? body : body.child(note(t, "No saved observations for this Creation."));
     return body.child(v_flex().id("obs-list").flex_1().min_h(0).overflow_y_scrollbar().mode("hover")

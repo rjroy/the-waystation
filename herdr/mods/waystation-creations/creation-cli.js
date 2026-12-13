@@ -110,10 +110,16 @@ export const matchesServiceProject = (result, actual, project) => projectSlug(ac
 export class ServiceRejection extends Error {
   constructor(operation, code) {
     super(`Waystation rejected ${operation}.`);
+    this.operation = operation;
     this.code = code;
   }
 }
-export class ServiceUnconfirmed extends Error {}
+export class ServiceUnconfirmed extends Error {
+  constructor(operation, message) {
+    super(message);
+    this.operation = operation;
+  }
+}
 
 export function serviceRequest(service, current) {
   const { command, args, url, project } = service;
@@ -140,27 +146,29 @@ export function serviceRequest(service, current) {
             !projectSlug(canonicalProject) || requestedProject === canonicalProject)) ||
           (requestedIssueId !== undefined && (requestedIssueId !== params.id || !issueId(requestedIssueId) ||
             !issueId(result?.id) || requestedIssueId === result.id))) {
-        throw new ServiceUnconfirmed(`Invalid selector binding for ${operation}.`);
+        throw new ServiceUnconfirmed(operation, `Invalid selector binding for ${operation}.`);
       }
       if (requestedProject !== undefined || requestedIssueId !== undefined) Object.defineProperty(result, selectorBinding, {
         value: { project: requestedProject, canonicalProject, id: requestedIssueId },
       });
       return result;
     }
-    throw new ServiceUnconfirmed(`No valid reply for ${operation}.`);
+    throw new ServiceUnconfirmed(operation, `No valid reply for ${operation}.`);
   };
 }
 
 export async function projectInventory(service, ask) {
-  const { projects, configuredProject, projectNames } = await ask("projects.list");
+  const { projects, configuredProject, projectNames } = await ask("projects.list") ?? {};
   if (!Array.isArray(projects) || !projects.every(projectSlug) || new Set(projects).size !== projects.length) {
-    throw new Error("Invalid registered project list.");
+    throw new ServiceUnconfirmed("projects.list", "Invalid registered project list.");
   }
   if (service.project === undefined) return { projects, projectNames };
   // Legacy inventories may list other projects. They only prove an exact pin;
   // a renamed pin requires a single result and the adapter's verified binding.
   if (projects.includes(service.project)) return { projects: [service.project], projectNames };
-  if (projects.length !== 1 || configuredProject !== service.project) throw new Error("Invalid scoped project list.");
+  if (projects.length !== 1 || configuredProject !== service.project) {
+    throw new ServiceUnconfirmed("projects.list", "Invalid scoped project list.");
+  }
   Object.defineProperty(projects, selectorBinding, { value: { project: configuredProject, canonicalProject: projects[0] } });
   return { projects, projectNames };
 }
