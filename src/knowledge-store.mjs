@@ -8,6 +8,7 @@ import {
 import { withStoreLock } from "./store-init.mjs";
 import { projectRecords, storePath } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
+import { resolveProjectId } from "./project-records.mjs";
 
 const log = debuglog("waystation");
 const knowledgeFormat = "waystation-knowledge-v1";
@@ -76,6 +77,17 @@ function address(input) {
 const knowledgePath = ({ scope, path }) => `knowledge/${scope}/${path}`;
 const contentDigest = ({ scope, path }, content) => hashJson([scope, path, content]);
 
+// Knowledge digests and proposal snapshots bind scope to content. Keep the
+// original storage scope so a project rename cannot alter reviewed bytes,
+// timestamps, proposal revisions, grants, or the files a review may publish.
+function storageAddress(projects, { scope, path }) {
+  if (scope === "global") return { scope, path };
+  const canonical = resolveProjectId(projects, scope);
+  const project = projects.find(({ slug }) => slug === canonical);
+  if (!project) invalid("knowledge scope; provide a registered project or global");
+  return { scope: project.aliases?.[0] ?? scope, path };
+}
+
 export class KnowledgeNotFoundError extends Error {
   constructor(target) {
     super(`Knowledge item does not exist: ${knowledgePath(target)}`);
@@ -116,11 +128,12 @@ function readItem(store, target) {
 }
 
 // The caller owns the canonical lock and resolves the active project first.
-export function readKnowledgeLocked(store, input) {
-  const target = address(input);
+export function readKnowledgeLocked(store, input, projects = projectRecords(store)) {
+  const { scope, path } = address(input);
+  const target = storageAddress(projects, { scope, path });
   const current = readItem(store, target);
   if (current === null) throw new KnowledgeNotFoundError(target);
-  return current.item;
+  return { ...current.item, scope: scope === "global" ? scope : resolveProjectId(projects, scope) };
 }
 
 function prepareItem(target, current, content, now, reviewed) {
@@ -143,22 +156,23 @@ function requireBase(target, current, operation, revision) {
   }
 }
 
-function directChange(store, operation, input) {
+function directChange(store, operation, input, projects) {
   fields(input, ["scope", "path", ...(operation !== "add" ? ["revision"] : []), ...(operation !== "remove" ? ["content"] : [])]);
-  const target = address(input);
+  const target = storageAddress(projects, address(input));
+  const scope = input.scope === "global" ? "global" : resolveProjectId(projects, input.scope);
   const current = readItem(store, target);
   requireBase(target, current, operation, input.revision);
   const before = current?.item.revision ?? null;
   const path = knowledgePath(target);
   if (operation === "remove") {
     commitKnowledgeFiles(store, [{ path, before, bytes: null }]);
-    return { ...target, removed: true, revision: before };
+    return { ...target, scope, removed: true, revision: before };
   }
   const content = text(input.content, maxContentBytes, "knowledge content");
-  if (current?.item.content === content) return current.item;
+  if (current?.item.content === content) return { ...current.item, scope };
   const next = prepareItem(target, current?.item, content, timestamp(), false);
   commitKnowledgeFiles(store, [{ path, before, bytes: next.bytes }]);
-  return next.item;
+  return { ...next.item, scope };
 }
 
 function proposalPath(id) {
@@ -280,12 +294,13 @@ function readProposal(store, id) {
 
 function importProposal(store, input, projects) {
   fields(input, ["project", "data"]);
-  if (!projects.has(input.project)) invalid("import project");
+  const project = resolveProjectId(projects, input.project);
+  if (!project) invalid("import project");
   const original = text(input.data, maxProposalBytes / 2, "import data");
   if (!original.trim()) invalid("empty import data");
   const id = randomUUID();
   const proposal = {
-    format: proposalFormat, id, project: input.project, createdAt: timestamp(), status: "pending",
+    format: proposalFormat, id, project, createdAt: timestamp(), status: "pending",
     generation: 0, assignments: { curator: null, reviewer: null }, candidates: [], reviews: [], original,
   };
   const path = proposalPath(id);
@@ -308,9 +323,9 @@ function assertAssignable(proposal, role, sessionID) {
 export function assignKnowledgeWorkerLocked(store, { proposal: id, role }, sessionID) {
   assertSessionID(sessionID);
   if (!roles.includes(role)) invalid("assignment role");
-  const projects = new Set(projectRecords(store).map(({ slug }) => slug));
+  const projects = projectRecords(store);
   const { path, before, proposal } = readProposal(store, id);
-  if (!projects.has(proposal.project)) invalid("proposal project");
+  if (!resolveProjectId(projects, proposal.project)) invalid("proposal project");
   assertAssignable(proposal, role, sessionID);
   const generation = proposal.generation + 1;
   if (!Number.isSafeInteger(generation)) invalid("assignment generation");
@@ -333,7 +348,9 @@ export function dispatchKnowledgeLocked(store, operation, { input, project, call
   const qualified = `host:${host}:${input.workerSession}`;
   const record = readProposal(store, input.proposal);
   const proposal = record.proposal;
-  if (proposal.project !== project) throw new KnowledgeProposalUnavailableError("Proposal is unavailable in this project");
+  if (resolveProjectId(projectRecords(store), proposal.project) !== project) {
+    throw new KnowledgeProposalUnavailableError("Proposal is unavailable in this project");
+  }
   const epoch = readKnowledgeEpoch(store);
   if (operation === "dispatch-check") {
     const grant = proposal.assignments[input.role];
@@ -369,13 +386,20 @@ function requireGrant(store, proposal, role, sessionID, request) {
   return grant;
 }
 
-function editProposal(store, record, input, sessionID) {
+function editProposal(store, record, input, sessionID, projects) {
   fields(input, ["proposal", "generation", "revision", "changes"]);
   const { path, before, proposal: previous } = record;
   const grant = requireGrant(store, previous, "curator", sessionID, input);
-  validateChanges(input.changes, previous.project, false);
-  const changes = input.changes.map((change) => {
-    const target = address(change);
+  if (!Array.isArray(input.changes)) invalid("proposal changes");
+  const requested = input.changes.map((change) => {
+    if (!isObject(change) || resolveProjectId(projects, change.scope) !== resolveProjectId(projects, previous.project)) {
+      invalid("proposal change scope");
+    }
+    return { ...change, scope: previous.project };
+  });
+  validateChanges(requested, previous.project, false);
+  const changes = requested.map((change) => {
+    const target = storageAddress(projects, address(change));
     const current = readItem(store, target);
     requireBase(target, current, change.operation, change.revision);
     return { ...change, before: current ? decode(current.file.bytes, "knowledge") : null };
@@ -412,7 +436,7 @@ function editProposal(store, record, input, sessionID) {
   return proposal;
 }
 
-function decideProposal(store, operation, record, input, sessionID, afterAcceptanceWrite) {
+function decideProposal(store, operation, record, input, sessionID, afterAcceptanceWrite, projects) {
   fields(input, ["proposal", "generation", "revision", ...(operation === "reject" ? ["reason"] : [])]);
   const { path, before, proposal } = record;
   const grant = requireGrant(store, proposal, "reviewer", sessionID, input);
@@ -424,7 +448,7 @@ function decideProposal(store, operation, record, input, sessionID, afterAccepta
     // Never take publishing bytes from the review request. The exact candidate
     // and every accepted source revision were fixed before the reviewer ran.
     for (const change of proposal.candidates.at(-1).changes) {
-      const target = address(change);
+      const target = storageAddress(projects, address(change));
       const current = readItem(store, target);
       requireBase(target, current, change.operation, change.revision);
       const replacement = change.operation === "remove" ? null : prepareItem(target, current?.item, change.content, now, true).bytes;
@@ -443,8 +467,11 @@ function decideProposal(store, operation, record, input, sessionID, afterAccepta
   return proposal;
 }
 
-function requireScope(projects, scope) {
-  if (scope !== "global" && !projects.has(scope)) invalid("knowledge scope; provide a registered project or global");
+function publicProposal(proposal, project) {
+  if (proposal.project === project) return proposal;
+  return { ...proposal, project, candidates: proposal.candidates.map((candidate) => ({
+    ...candidate, changes: candidate.changes.map((change) => ({ ...change, scope: project })),
+  })) };
 }
 
 // Identity comes from the invoking host (or the operator-only fixture), never
@@ -452,18 +479,16 @@ function requireScope(projects, scope) {
 export function runKnowledgeOperationLocked(store, operation, input, { sessionID, afterAcceptanceWrite, expectedProject } = {}) {
   if (!isObject(input)) invalid("request");
   assertSessionID(sessionID);
-  const projects = new Set(projectRecords(store).map(({ slug }) => slug));
+  const projects = projectRecords(store);
   switch (operation) {
     case "get":
       fields(input, ["scope", "path"]);
-      requireScope(projects, input.scope);
-      return readKnowledgeLocked(store, input);
+      return readKnowledgeLocked(store, input, projects);
     case "add":
     case "patch":
     case "remove":
       assertOrdinaryWriter(store, sessionID);
-      requireScope(projects, input.scope);
-      return directChange(store, operation, input);
+      return directChange(store, operation, input, projects);
     case "import":
       assertOrdinaryWriter(store, sessionID);
       return importProposal(store, input, projects);
@@ -472,25 +497,29 @@ export function runKnowledgeOperationLocked(store, operation, input, { sessionID
     case "accept":
     case "reject": {
       const record = readProposal(store, input.proposal);
-      if (!projects.has(record.proposal.project)) invalid("proposal project");
-      if (expectedProject !== undefined && record.proposal.project !== expectedProject) {
+      const project = resolveProjectId(projects, record.proposal.project);
+      if (!project) invalid("proposal project");
+      if (expectedProject !== undefined && project !== resolveProjectId(projects, expectedProject)) {
         throw new KnowledgeProposalUnavailableError("Proposal is unavailable in this project");
       }
       if (operation === "proposal-get") {
         fields(input, ["proposal"]);
-        return record.proposal;
+        return publicProposal(record.proposal, project);
       }
-      if (operation === "proposal-edit") return editProposal(store, record, input, sessionID);
-      return decideProposal(store, operation, record, input, sessionID, afterAcceptanceWrite);
+      const proposal = operation === "proposal-edit" ? editProposal(store, record, input, sessionID, projects)
+        : decideProposal(store, operation, record, input, sessionID, afterAcceptanceWrite, projects);
+      return publicProposal(proposal, project);
     }
-    case "refresh":
+    case "refresh": {
       fields(input, ["project", "knowledge"]);
-      if (!projects.has(input.project) || !Array.isArray(input.knowledge) || input.knowledge.length > maxKnowledgeChanges) invalid("refresh request");
-      return { project: input.project, knowledge: input.knowledge.map((target) => {
+      const project = resolveProjectId(projects, input.project);
+      if (!project || !Array.isArray(input.knowledge) || input.knowledge.length > maxKnowledgeChanges) invalid("refresh request");
+      return { project, knowledge: input.knowledge.map((target) => {
         fields(target, ["scope", "path"]);
-        if (target.scope !== input.project && target.scope !== "global") invalid("refresh knowledge scope");
-        return readKnowledgeLocked(store, target);
+        if (target.scope !== "global" && resolveProjectId(projects, target.scope) !== project) invalid("refresh knowledge scope");
+        return readKnowledgeLocked(store, target, projects);
       }) };
+    }
     default:
       invalid("knowledge operation");
   }

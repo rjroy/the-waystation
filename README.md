@@ -52,12 +52,14 @@ export WAYSTATION_STORE=/tmp/opencode/waystation-checkout/data
 export PATH="/tmp/opencode/waystation-install/node_modules/.bin:$PATH"
 cd /tmp/opencode/waystation-checkout
 waystation init
-waystation register alpha /tmp/opencode/project-A
+waystation register alpha /tmp/opencode/project-A --name "Project Alpha"
 ```
 
 This rehearsal exercises generic Waystation setup only. The synthetic `project-A` repository has no GitHub origin, so it cannot run Wick on its own. Use the [Wick prerequisites](#wick-whats-next) for that integration.
 
-The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and a lowercase alphanumeric project slug. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+
+Run `waystation rename-project <old-id> <new-id>` on the authority in local mode to change the ID without changing the display name. The command changes issue prefixes while keeping their suffixes and updates structured references. Old project and issue IDs remain valid links, and the prior project IDs cannot be registered or used as rename destinations. Re-read an affected issue before patching it, since rewriting its metadata changes its revision. Project knowledge keeps its original storage scope so existing revisions and reviews remain valid; use the canonical project ID or an alias to access it through Waystation. Run `waystation-backup checkpoint` separately to save the change in Git.
 
 ### Managed AGENTS.md block
 

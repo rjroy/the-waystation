@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { run } from "../src/store-init.mjs";
+import { adminUsage, run } from "../src/store-init.mjs";
 import { requireServiceConfig, serviceLookupSelection, serviceMode, serviceWick } from "../src/service-client.mjs";
 import { creationUsage, runCreation } from "../src/creation-client.mjs";
 import { runObservation } from "../src/observation-cli.mjs";
@@ -29,7 +29,8 @@ async function runWick([operation, ...args]) {
 try {
   const args = process.argv.slice(2);
   if (args.length === 1 && ["help", "--help", "-h"].includes(args[0])) {
-    console.log("Usage: waystation init | waystation register <slug> <repository> | waystation refresh-repository <slug> | waystation setup | waystation selection --core <native-id> --terminal <native-id>");
+    console.log(adminUsage);
+    console.log("Usage: waystation selection --core <native-id> --terminal <native-id>");
     console.log(wickUsage);
     console.log(issueListUsage);
     console.log(creationUsage);

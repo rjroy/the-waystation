@@ -3,8 +3,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { gitCommonDirectory, validateControlRecords, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
-import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { matchesIssueList } from "./issue-list.mjs";
+import { readProjects } from "./project-records.mjs";
 
 const issueFilename = /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*\.md$/;
 
@@ -25,27 +25,9 @@ export function storePath(value) {
   return join(realpathSync(dirname(requested)), basename(requested));
 }
 
-export function projectRecords(store, { allowDuplicateCommonDirectories = false } = {}) {
+export function projectRecords(store, options) {
   validateControlRecords(store);
-  const projects = join(store, "projects");
-  directory(projects);
-  const records = [];
-  const roots = new Set();
-  for (const name of readdirSync(projects)) {
-    const text = regularFile(join(projects, name));
-    const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n(?:github_repo: ("(?:[^"\\]|\\.)*")\n)?---\n$/.exec(text);
-    let slug, common, github;
-    try { if (match) [slug, common, github] = [JSON.parse(match[1]), JSON.parse(match[2]), match[3] === undefined ? undefined : JSON.parse(match[3])]; } catch { /* rejected below */ }
-    if (typeof slug !== "string" || !/^[a-z0-9]+$/.test(slug) || slug === "global" ||
-        name !== `${slug}.md` || typeof common !== "string" || !isAbsolute(common) ||
-        (!allowDuplicateCommonDirectories && roots.has(common)) ||
-        (github !== undefined && !isCanonicalGitHubRepository(github))) {
-      throw new Error(`Invalid or conflicting project record: ${name}`);
-    }
-    roots.add(common);
-    records.push(github === undefined ? { slug, common } : { slug, common, github });
-  }
-  return records;
+  return readProjects(join(store, "projects"), options);
 }
 
 export function parseIssue(name, text, slugs) {
@@ -68,13 +50,20 @@ export function parseIssue(name, text, slugs) {
   return { ...item, id, priority: item.priority ?? null, blocked_by: item.blocked_by ?? [] };
 }
 
-export function readIssues(store, projects) {
+export function readIssues(store, projects, image) {
   const path = join(store, "issues");
-  try { directory(path); } catch (error) { if (error.code === "ENOENT") return new Map(); throw error; }
+  let names;
+  try {
+    directory(path);
+    names = image ? image.names("issues") : readdirSync(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return new Map();
+    throw error;
+  }
   const result = new Map();
   const slugs = new Set(projects.map((project) => project.slug));
-  for (const name of readdirSync(path)) {
-    const text = regularFile(join(path, name));
+  for (const name of names) {
+    const text = image ? image.read(`issues/${name}`).toString("utf8") : regularFile(join(path, name));
     const item = parseIssue(name, text, slugs);
     result.set(item.id, item);
   }

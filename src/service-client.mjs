@@ -5,6 +5,7 @@ import { debuglog } from "node:util";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { matchesIssueList } from "./issue-list.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
+import { validProjectName } from "./project-records.mjs";
 
 const timeoutMs = 5000;
 const maxResponseBytes = 1024 * 1024;
@@ -129,7 +130,24 @@ export function requireServiceConfig(env = process.env) {
   serviceConfig(env);
 }
 
-function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null) {
+const aliasMetadata = Symbol("Waystation project aliases");
+export const canonicalProject = (response, id) => response?.[aliasMetadata]?.get(id) ?? id;
+export function canonicalIssue(response, id) {
+  const dash = typeof id === "string" ? id.indexOf("-") : -1;
+  return dash < 0 ? id : canonicalProject(response, id.slice(0, dash)) + id.slice(dash);
+}
+
+function attachProjectAliases(body, header) {
+  if (header === undefined) return body;
+  const aliases = JSON.parse(header);
+  if (!Array.isArray(aliases) || !aliases.every((pair) => Array.isArray(pair) && pair.length === 2 &&
+      pair.every(projectSlug) && pair[0] !== pair[1])) throw new Error("Invalid service project aliases");
+  const map = new Map(aliases);
+  if (map.size !== aliases.length || aliases.some(([, id]) => map.has(id))) throw new Error("Invalid service project aliases");
+  return Object.defineProperty(body, aliasMetadata, { value: map });
+}
+
+function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null, workReferences) {
   const creation = path.startsWith("/v1/creation/");
   const resource = issue ? "issue" : observation ? "observation" : creation ? "creation" :
     path.startsWith("/v1/wick/") ? "Wick" : "work";
@@ -160,6 +178,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
       if (signal?.aborted) throw new Error("Service request aborted");
       const options = { method: "POST", headers: { "content-type": "application/json" }, signal };
       if (path === "/v1/wick/latest") options.headers["Waystation-Wick-Fields"] = "latestIssueCreatedAt";
+      if (workReferences) options.headers["Waystation-Work-References"] = JSON.stringify(workReferences);
       if (host) options.agent = false;
       const onResponse = (res) => {
         receivedResponse = true;
@@ -186,6 +205,14 @@ function postService({ url }, path, body, signal, observation = false, write = f
           ended = true;
           if (settled) return;
             if (res.statusCode !== 200) {
+              if (path === "/v1/work/issue" && res.statusCode === 404) {
+                let response;
+                try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* generic failure below */ }
+                if (exactKeys(response, ["error"]) && response.error === "issue_unavailable") {
+                  fail(Object.assign(new Error("Issue is no longer in the work list"), { code: response.error }));
+                  return;
+                }
+              }
               if (path === "/v1/issue/list" && [404, 409, 413].includes(res.statusCode)) {
                 let response;
                 try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* generic failure below */ }
@@ -234,7 +261,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                   ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
                 ]) : new Map([
                  [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
-                 [404, ["observation_unavailable", "project_unregistered"]], [409, ["revision_conflict"]],
+                 [404, ["observation_unavailable", "project_unregistered", "project_unavailable"]], [409, ["revision_conflict"]],
                  [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],
                ]);
               const rejected = exactKeys(response, ["error"]) &&
@@ -253,7 +280,10 @@ function postService({ url }, path, body, signal, observation = false, write = f
              fail(new Error(`Service ${resource} request failed (HTTP ${res.statusCode})`));
             return;
           }
-          try { settle(null, JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+          try {
+            settle(null, attachProjectAliases(JSON.parse(Buffer.concat(chunks).toString("utf8")),
+              res.headers["waystation-project-aliases"]));
+          }
           catch { fail(new Error("Invalid service response")); }
         });
       };
@@ -296,9 +326,9 @@ const hostChange = (input, operation, proposal = false) => {
 const positiveGeneration = (value) => Number.isSafeInteger(value) && value > 0;
 const role = (value) => value === "curator" || value === "reviewer";
 
-function validHostInput(operation, input, project) {
+function validHostInput(operation, input) {
   if (["add", "patch", "remove"].includes(operation)) return hostChange(input, operation);
-  if (operation === "import") return exactKeys(input, ["project", "data"]) && input.project === project &&
+  if (operation === "import") return exactKeys(input, ["project", "data"]) && projectSlug(input.project) &&
     boundedText(input.data, 4 * 1024 * 1024) && !!input.data.trim();
   if (operation === "dispatch-bind") return exactKeys(input, ["reservation"]) &&
     typeof input.reservation === "string" && /^[A-Za-z0-9_-]{43}$/.test(input.reservation);
@@ -316,7 +346,7 @@ function validHostInput(operation, input, project) {
   if (operation === "proposal-edit") {
     if (!Array.isArray(input.changes) || !input.changes.length || input.changes.length > 20 ||
         input.changes.some((change) => !change || !["add", "patch", "remove"].includes(change.operation) ||
-          !hostChange(change, change.operation, true) || change.scope !== project)) return false;
+          !hostChange(change, change.operation, true) || change.scope === "global")) return false;
     const paths = input.changes.map(({ path }) => path).sort();
     if (paths.some((path, index) => index > 0 && (path === paths[index - 1] || path.startsWith(`${paths[index - 1]}/`)))) return false;
   }
@@ -325,10 +355,10 @@ function validHostInput(operation, input, project) {
 
 function validHostResult(operation, input, result, project) {
   if (operation === "add" || operation === "patch") {
-    return knowledgeItem(result) && result.scope === input.scope && result.path === input.path;
+    return knowledgeItem(result) && result.scope === canonicalProject(result, input.scope) && result.path === input.path;
   }
   if (operation === "remove") return exactKeys(result, ["scope", "path", "removed", "revision"]) &&
-    result.scope === input.scope && result.path === input.path && result.removed === true && result.revision === input.revision;
+    result.scope === canonicalProject(result, input.scope) && result.path === input.path && result.removed === true && result.revision === input.revision;
   if (operation === "import") return exactKeys(result, ["id", "status", "revision"]) &&
     uuid(result.id) && result.status === "pending" && revision(result.revision);
   if (operation === "dispatch-prepare") return exactKeys(result, ["reservation"]) &&
@@ -339,7 +369,7 @@ function validHostResult(operation, input, result, project) {
     positiveGeneration(result.generation) && revision(result.revision) && uuid(result.epoch);
   return result && typeof result === "object" && !Array.isArray(result) &&
     ["waystation-proposal-v1", "projman-proposal-v1"].includes(result.format) &&
-    result.id === input.proposal && result.project === project &&
+    result.id === input.proposal && result.project === canonicalProject(result, project) &&
     revision(result.revision) && ["pending", "accepted", "rejected"].includes(result.status) &&
     typeof result.original === "string" && typeof result.createdAt === "string" &&
     Number.isSafeInteger(result.generation) && result.generation >= 0 &&
@@ -352,7 +382,7 @@ export async function serviceKnowledgeHost(operation, input, env, session, repos
     throw new Error("Protected request unavailable with transport debug enabled");
   }
   const config = serviceConfig(env);
-  if (!validHostInput(operation, input, project) || !identifier(session) ||
+  if (!validHostInput(operation, input) || !identifier(session) ||
       !projectSlug(project) || (config.project && config.project !== project) ||
       (!config.project && !isCanonicalGitHubRepository(repository)) || !knowledgeHostCurrent(host, env)) {
     throw new Error("Invalid knowledge patch input or scope");
@@ -378,23 +408,31 @@ function projectWork({ project, inProgress, ready }, row) {
   return { project, inProgress: inProgress.map(row), ready: ready.map(row) };
 }
 
-export async function serviceWork(env = process.env, signal, repository) {
+export async function serviceWork(env = process.env, signal, repository, { expectedProject, references } = {}) {
   const config = serviceConfig(env);
   const { project } = config;
   if (!project && !repository) return { project: null, inProgress: [], ready: [] };
   if (!project && !isCanonicalGitHubRepository(repository)) throw new Error("Invalid GitHub repository identity");
-  const result = await postService(config, "/v1/work", project ? { project } : { repository }, signal);
+  if (expectedProject !== undefined && (project || !projectSlug(expectedProject))) throw new Error("Invalid expected work project");
+  const scope = project ? { project } : { repository, ...(expectedProject === undefined ? {} : { expectedProject }) };
+  const result = await postService(config, "/v1/work", scope, signal, false, false, false, null, references);
   const row = (item) => hasKeys(item, workRowFields) &&
     typeof item.id === "string" && typeof item.name === "string" &&
     (item.priority === null || ["P1", "P2", "P3", "P4"].includes(item.priority)) &&
     typeof item.blocked === "boolean";
-  if (!hasKeys(result, ["project", "ready", "inProgress"]) || (project ? result.project !== project : !(result.project === null ||
+  if (!hasKeys(result, ["project", "ready", "inProgress"]) || (project ? result.project !== canonicalProject(result, project) : !(result.project === null ||
       (typeof result.project === "string" && /^[a-z0-9]+$/.test(result.project) && result.project !== "global"))) || !Array.isArray(result.ready) ||
       !Array.isArray(result.inProgress) || !result.ready.every(row) || !result.inProgress.every(row)) {
     throw new Error("Invalid service work response");
   }
   if (result.project === null && (result.ready.length || result.inProgress.length)) throw new Error("Invalid service work response");
-  return projectWork(result, (item) => projectFields(item, workRowFields));
+  if (expectedProject !== undefined && result.project !== null && result.project !== canonicalProject(result, expectedProject)) {
+    throw new Error("Invalid service work project");
+  }
+  const work = projectWork(result, (item) => projectFields(item, workRowFields));
+  if (validProjectName(result.projectName)) work.projectName = result.projectName;
+  if (result[aliasMetadata]) Object.defineProperty(work, aliasMetadata, { value: result[aliasMetadata] });
+  return work;
 }
 
 const identifier = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -470,7 +508,7 @@ export async function serviceKnowledgeGet(input, env, signal) {
     throw new Error("Invalid knowledge address");
   }
   const result = await postService(config, "/v1/knowledge/get", { scope: input.scope, path: input.path }, signal);
-  if (!knowledgeItem(result) || result.scope !== input.scope || result.path !== input.path) {
+  if (!knowledgeItem(result) || result.scope !== canonicalProject(result, input.scope) || result.path !== input.path) {
     throw new Error("Invalid service knowledge response");
   }
   return projectFields(result, knowledgeFields);
@@ -509,15 +547,16 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
       (body.knowledgeRefs ?? []).some((ref) =>
         !validKnowledgeScope(ref.scope) || !validKnowledgePath(ref.path))) throw new Error("Invalid refresh input");
   const result = await postService(config, "/v1/refresh", body, signal);
+  const project = canonicalProject(result, expectedProject);
   const workRow = (item, expectedStatus) => item && typeof item === "object" && !Array.isArray(item) &&
-    issueId(item.id) && item.project === expectedProject && nonempty(item.name) && item.status === expectedStatus &&
+    issueId(item.id) && item.project === project && nonempty(item.name) && item.status === expectedStatus &&
     priority(item.priority) && typeof item.blocked === "boolean" && validOptionalClaim(item) &&
     refreshWorkMetadata.every(([field, validate]) => !Object.hasOwn(item, field) || validate(item[field]));
   const work = result?.work;
   const missing = result?.missing;
   let valid = hasKeys(result, ["work", "issues", "knowledge", "missing"]) &&
     hasKeys(work, ["project", "ready", "inProgress"]) &&
-    work.project === expectedProject && Array.isArray(work.ready) && Array.isArray(work.inProgress) &&
+    work.project === project && Array.isArray(work.ready) && Array.isArray(work.inProgress) &&
     work.ready.every((item) => workRow(item, "open") && !item.blocked) &&
     work.inProgress.every((item) => workRow(item, "in-progress")) &&
     Array.isArray(result.issues) && result.issues.every(fullIssue) &&
@@ -525,13 +564,15 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
     hasKeys(missing, fields) && fields.every((field) => Array.isArray(missing[field]));
   if (valid) {
     const key = (scope, id) => JSON.stringify([scope, id]);
+    const issueKey = (scope, id) => key(canonicalProject(result, scope), canonicalIssue(result, id));
+    const knowledgeKey = (scope, path) => key(canonicalProject(result, scope), path);
     const issueExpected = [
-      ...(body.issueIds ?? []).map((id) => key(expectedProject, id)),
-      ...(body.issueRefs ?? []).map(({ project, id }) => key(project, id)),
+      ...(body.issueIds ?? []).map((id) => issueKey(expectedProject, id)),
+      ...(body.issueRefs ?? []).map(({ project, id }) => issueKey(project, id)),
     ];
     const knowledgeExpected = [
-      ...(body.knowledgePaths ?? []).map((path) => key(expectedProject, path)),
-      ...(body.knowledgeRefs ?? []).map(({ scope, path }) => key(scope, path)),
+      ...(body.knowledgePaths ?? []).map((path) => knowledgeKey(expectedProject, path)),
+      ...(body.knowledgeRefs ?? []).map(({ scope, path }) => knowledgeKey(scope, path)),
     ];
     const consume = (list, value) => {
       const index = list.indexOf(value);
@@ -552,10 +593,10 @@ export async function serviceRefresh(input, env, repository, expectedProject, si
       })) { valid = false; break; }
     }
     if (valid) {
-      valid = missing.issueIds.every((id) => consume(issueExpected, key(expectedProject, id))) &&
-        missing.issueRefs.every(({ project, id }) => consume(issueExpected, key(project, id))) &&
-        missing.knowledgePaths.every((path) => consume(knowledgeExpected, key(expectedProject, path))) &&
-        missing.knowledgeRefs.every(({ scope, path }) => consume(knowledgeExpected, key(scope, path))) &&
+      valid = missing.issueIds.every((id) => consume(issueExpected, issueKey(expectedProject, id))) &&
+        missing.issueRefs.every(({ project, id }) => consume(issueExpected, issueKey(project, id))) &&
+        missing.knowledgePaths.every((path) => consume(knowledgeExpected, knowledgeKey(expectedProject, path))) &&
+        missing.knowledgeRefs.every(({ scope, path }) => consume(knowledgeExpected, knowledgeKey(scope, path))) &&
         result.issues.every(({ project, id }) => consume(issueExpected, key(project, id))) &&
         result.knowledge.every(({ scope, path }) => consume(knowledgeExpected, key(scope, path))) &&
         issueExpected.length === 0 && knowledgeExpected.length === 0;
@@ -586,13 +627,14 @@ export async function serviceIssue(operation, input, env, session, repository, e
   if (!projectSlug(expectedProject) || (config.project && config.project !== expectedProject) ||
       (!config.project && !isCanonicalGitHubRepository(repository))) throw new Error("Invalid issue scope");
   if (operation === "create" && input.project !== undefined &&
-      (typeof input.project !== "string" || input.project.toLowerCase() !== expectedProject)) {
+      (typeof input.project !== "string" || !projectSlug(input.project.toLowerCase()))) {
     throw new Error("Create project must match the active project scope");
   }
   const body = config.project ? { project: config.project, session } : { repository, expectedProject, session };
   for (const field of fields) {
-    if (!Object.hasOwn(input, field) || (operation === "create" && field === "project")) continue;
-    const key = operation === "find" && field === "project" ? "targetProject" : field;
+    if (!Object.hasOwn(input, field) || (operation === "create" && field === "project" &&
+        (input.project === undefined || input.project.toLowerCase() === expectedProject))) continue;
+    const key = field === "project" ? "targetProject" : field;
     body[key] = (key === "targetProject" || key === "destination") && typeof input[field] === "string"
       ? input[field].toLowerCase() : input[field];
   }
@@ -605,18 +647,20 @@ export async function serviceIssue(operation, input, env, session, repository, e
       typeof item.name === "string" && item.name.length <= 512 &&
       (item.type === null || (typeof item.type === "string" && item.type.length <= 128)) &&
       status(item.status) && priority(item.priority) && parentId(item.parent);
-    valid = hasKeys(result, ["project", "issues", "truncated"]) && result.project === target &&
+    valid = hasKeys(result, ["project", "issues", "truncated"]) && result.project === canonicalProject(result, target) &&
       Array.isArray(result.issues) && result.issues.length <= 20 &&
       result.issues.every(summary) && typeof result.truncated === "boolean";
   } else if (operation.startsWith("transfer-")) {
-    valid = result && result.source === expectedProject && result.destination === body.destination &&
+    valid = result && result.source === canonicalProject(result, expectedProject) &&
+      result.destination === canonicalProject(result, body.destination) &&
       Array.isArray(result.ids) && result.ids.length > 0 && result.ids.every(issueId) &&
-      result.ids.includes(input.id) && parentId(result.detachedParent) &&
+      result.ids.includes(canonicalIssue(result, input.id)) && parentId(result.detachedParent) &&
       (operation === "transfer-preview" ? nonempty(result.token) :
         result.revisions && typeof result.revisions === "object" && !Array.isArray(result.revisions) &&
         Object.keys(result.revisions).length === result.ids.length && result.ids.every((id) => revision(result.revisions[id])));
   } else {
-    valid = fullIssue(result) && result.project === expectedProject && (!input.id || result.id === input.id);
+    valid = fullIssue(result) && result.project === canonicalProject(result, expectedProject) &&
+      (!input.id || result.id === canonicalIssue(result, input.id));
   }
   if (!valid) throw new Error(write ? "Issue write outcome unknown; re-read before retrying" : "Invalid service issue response");
   if (operation === "get") return projectIssueDetail(result);
@@ -631,26 +675,26 @@ export async function serviceIssue(operation, input, env, session, repository, e
 
 export async function serviceIssueList({ project, repository, ...filters }, env = process.env) {
   const config = serviceConfig(env);
-  if (project !== undefined && config.project !== undefined && project !== config.project) {
-    throw new Error("Issue list --project must match WAYSTATION_PROJECT");
-  }
   const selected = project ?? config.project;
   if (!selected && !isCanonicalGitHubRepository(repository)) {
     throw new Error("Cannot detect a GitHub project from this directory. Specify --project <slug>.");
   }
-  const scope = selected ? { project: selected } : { repository };
+  const expectedProject = config.project && selected !== config.project ? config.project : undefined;
+  const scope = selected ? { project: selected, ...(expectedProject ? { expectedProject } : {}) } : { repository };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const issues = [];
   let after;
-  let resolvedProject = selected;
+  let resolvedProject;
   try {
     for (;;) {
       const page = await postService(config, "/v1/issue/list",
         { ...scope, ...filters, ...(after === undefined ? {} : { after }) }, controller.signal, false, false, true);
       const hasNext = page && Object.hasOwn(page, "next");
       if (!hasKeys(page, ["project", "issues"]) ||
-          !projectSlug(page.project) || (resolvedProject !== undefined && page.project !== resolvedProject) ||
+          !projectSlug(page.project) || (selected !== undefined && page.project !== canonicalProject(page, selected)) ||
+          (expectedProject !== undefined && page.project !== canonicalProject(page, expectedProject)) ||
+          (resolvedProject !== undefined && page.project !== resolvedProject) ||
           !Array.isArray(page.issues)) throw new Error("Invalid service issue list response");
       resolvedProject = page.project;
       for (const row of page.issues) {
@@ -678,6 +722,7 @@ const projectObservationRow = (item) => projectFields(item, observationRowFields
 export async function serviceObservation(operation, input, env = process.env) {
   const config = serviceConfig(env);
   const inventory = operation === "projects" || operation === "overview";
+  const project = input.project ?? config.project;
   if (!inventory && !config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
   if (!["projects", "overview", "list", "get", "create", "patch"].includes(operation)) {
     throw new Error("Invalid observation operation");
@@ -685,28 +730,43 @@ export async function serviceObservation(operation, input, env = process.env) {
   if (inventory && !exactKeys(input, []) && !exactKeys(input, ["project"])) {
     throw new Error("Invalid observation inventory input");
   }
-  if (input.project !== undefined && input.project !== config.project) {
-    throw new Error("Observation project must match WAYSTATION_PROJECT");
+  if (input.project !== undefined && !projectSlug(input.project)) {
+    throw new Error("Invalid observation project");
   }
-  const project = config.project;
-  const scope = project === undefined ? {} : { project };
+  const expectedProject = config.project !== project ? config.project : undefined;
+  const scope = project === undefined ? {} : { project, ...(expectedProject ? { expectedProject } : {}) };
+  const canonicalScope = (response) => canonicalProject(response, project);
+  const matchesScope = (response) => expectedProject === undefined ||
+    canonicalProject(response, expectedProject) === canonicalScope(response);
   if (operation === "projects") {
     const result = await postService(config, "/v1/observation/projects", scope, undefined, true);
-    if (!hasKeys(result, ["projects"]) || !Array.isArray(result.projects) ||
+    if (!matchesScope(result) || !hasKeys(result, ["projects"]) || !Array.isArray(result.projects) ||
         !result.projects.every(projectSlug) || new Set(result.projects).size !== result.projects.length ||
-        (project !== undefined && (result.projects.length !== 1 || result.projects[0] !== project))) {
+        (project !== undefined && (result.projects.length !== 1 || result.projects[0] !== canonicalProject(result, project)))) {
       throw new Error("Invalid service observation projects response");
     }
     return { projects: result.projects };
   }
   const write = operation === "create" || operation === "patch";
+  if (write && expectedProject !== undefined) {
+    // A legacy authority might ignore an extra scope assertion. Verify the
+    // alias before sending any write, then keep the assertion on the write
+    // itself so the current authority checks it under the mutation lock.
+    try { await serviceObservation("projects", { project }, env); }
+    catch (cause) {
+      if (cause.code === "project_unavailable") throw cause;
+      throw Object.assign(new Error(`Observation write not sent: ${cause.message}`, { cause }), {
+        code: "scope_unverified",
+      });
+    }
+  }
   const id = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
   const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-  const row = (item, status) => item && typeof item === "object" && !Array.isArray(item) &&
-    id(item.id) && (project === undefined ? projectSlug(item.project) : item.project === project) &&
+  const row = (item, status, response) => item && typeof item === "object" && !Array.isArray(item) &&
+    id(item.id) && (project === undefined ? projectSlug(item.project) : item.project === canonicalScope(response)) &&
     typeof item.name === "string" && !!item.name.trim() &&
     item.status === status && revision(item.revision);
-  const full = (item, status) => row(item, status) &&
+  const full = (item, status) => row(item, status, item) &&
     typeof item.type === "string" && !!item.type.trim() &&
     (item.parent === null || id(item.parent)) &&
     Array.isArray(item.blocked_by) && item.blocked_by.every(id) &&
@@ -721,12 +781,12 @@ export async function serviceObservation(operation, input, env = process.env) {
     try {
       for (;;) {
         const page = await postService(config, "/v1/observation/list",
-          { project, ...(after === undefined ? {} : { after }) }, controller.signal, true);
+          { ...scope, ...(after === undefined ? {} : { after }) }, controller.signal, true);
         const hasNext = page && Object.hasOwn(page, "next");
-        if (!hasKeys(page, ["observations"]) ||
+        if (!matchesScope(page) || !hasKeys(page, ["observations"]) ||
             !Array.isArray(page.observations) ||
             !page.observations.every((item) => hasKeys(item, observationRowFields) &&
-              row(item, "observation"))) {
+              row(item, "observation", page))) {
           throw new Error("Invalid service observation response");
         }
         let previous = after;
@@ -753,20 +813,20 @@ export async function serviceObservation(operation, input, env = process.env) {
       clearTimeout(timer);
     }
   }
-  const body = operation === "overview" ? scope : { ...input, project };
+  const body = operation === "overview" ? scope : { ...input, ...scope };
   const result = await postService(config, `/v1/observation/${operation}`, body, undefined, true, write);
   let valid;
   if (operation === "overview") {
     valid = hasKeys(result, ["observations", "total"]) && Number.isSafeInteger(result.total) && result.total >= 0 &&
       Array.isArray(result.observations) && result.observations.length === Math.min(result.total, 8) &&
       result.observations.every((item) => hasKeys(item, observationRowFields) &&
-        row(item, "observation") && Array.from(item.name).length <= 256);
+        row(item, "observation", result) && Array.from(item.name).length <= 256);
   } else {
     const status = operation === "patch" && input.status ? input.status : "observation";
-    valid = full(result, status) && (!input.id || result.id === input.id) &&
+    valid = full(result, status) && (!input.id || result.id === canonicalIssue(result, input.id)) &&
       (!input.text || result.name === input.text);
   }
-  if (!valid) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
+  if (!valid || !matchesScope(result)) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
   if (write) return result;
   if (operation === "overview") {
     return { observations: result.observations.map(projectObservationRow), total: result.total };
@@ -800,8 +860,11 @@ export async function serviceCreation(operation, input, env = process.env) {
   if (!fields || !input || typeof input !== "object" || Array.isArray(input) ||
       Object.keys(input).some((key) => !fields.includes(key))) throw new Error("Invalid creation operation input");
   if (input.project !== undefined && (!projectSlug(input.project) ||
-      (config.project !== undefined && input.project !== config.project))) throw new Error("Invalid creation project scope");
-  const project = config.project ?? input.project;
+      (operation !== "resolve" && config.project !== undefined && input.project !== config.project))) {
+    throw new Error("Invalid creation project scope");
+  }
+  const project = input.project ?? config.project;
+  const expectedProject = config.project !== project ? config.project : undefined;
   const remember = operation === "remember";
   const resolveCheckout = operation === "resolve";
   if (((operation === "identify" || remember) && !isCanonicalGitHubRepository(input.repository)) ||
@@ -809,9 +872,11 @@ export async function serviceCreation(operation, input, env = process.env) {
       ((remember || input.folder !== undefined) && !creationFolder(input.folder)) ||
       (resolveCheckout && project === undefined)) throw new Error("Invalid creation operation input");
 
-  const body = project === undefined ? { ...input } : { ...input, project };
+  const body = project === undefined ? { ...input } : { ...input, project,
+    ...(expectedProject === undefined ? {} : { expectedProject }) };
   const result = await postService(config, `/v1/creation/${operation}`, body, undefined, false, remember);
-  const inScope = (slug) => projectSlug(slug) && (project === undefined || slug === project);
+  const inScope = (slug) => projectSlug(slug) && (project === undefined || slug === canonicalProject(result, project)) &&
+    (expectedProject === undefined || slug === canonicalProject(result, expectedProject));
   const rowFields = ["project", "systemId", "folder"];
   const detailFields = resolveCheckout ? [...rowFields, "repository"] : rowFields;
   const row = (item) => inScope(item.project) && identifier(item.systemId) && creationFolder(item.folder);
@@ -842,9 +907,11 @@ export async function serviceWorkIssue(id, env = process.env, signal, repository
     throw new Error("Invalid expected project");
   }
   const result = await postService(config, "/v1/work/issue",
-    config.project ? { project: config.project, id } : { repository, expectedProject, id }, signal);
+    config.project ? { project: config.project, id,
+      ...(expectedProject !== undefined && expectedProject !== config.project ? { expectedProject } : {}) }
+      : { repository, expectedProject, id }, signal);
   if (!hasKeys(result, workDetailFields) ||
-      result.id !== id || typeof result.name !== "string" ||
+      result.id !== canonicalIssue(result, id) || typeof result.name !== "string" ||
       !(result.priority === null || ["P1", "P2", "P3", "P4"].includes(result.priority)) ||
       typeof result.blocked !== "boolean" || !["open", "in-progress"].includes(result.status) ||
       typeof result.description !== "string" || typeof result.notes !== "string") {
@@ -859,18 +926,23 @@ export async function serviceWick(operation, { project, repository, expectedProj
   const validId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
   if ((!detail && operation !== "latest") || (project !== undefined && !projectSlug(project)) ||
       (repository !== undefined && !isCanonicalGitHubRepository(repository)) ||
-      (repository && (config.project || project)) || (config.project && project && config.project !== project) ||
+      (repository && (config.project || project)) ||
       (!detail && (id !== undefined || expectedProject !== undefined)) ||
       (detail && (!validId(id) || (repository ? !projectSlug(expectedProject) : expectedProject !== undefined)))) {
     throw new Error("Invalid Wick request or project scope");
   }
-  const selected = config.project ?? project;
+  const selected = project ?? config.project;
+  const pinned = selected !== config.project ? config.project : undefined;
   if (!selected && !repository) throw new Error("Wick requires a project or repository scope");
-  const scope = selected ? { project: selected } : detail ? { repository, expectedProject } : { repository };
+  const scope = selected ? { project: selected, ...(pinned ? { expectedProject: pinned } : {}) }
+    : detail ? { repository, expectedProject } : { repository };
   const result = await postService(config, `/v1/wick/${operation}`, detail ? { ...scope, id } : scope);
+  if (pinned && canonicalProject(result, pinned) !== canonicalProject(result, selected)) {
+    throw new Error("Invalid Wick response scope");
+  }
   if (detail) {
     if (!hasKeys(result, workDetailFields) ||
-        result.id !== id || !nonempty(result.name) || !priority(result.priority) ||
+        result.id !== canonicalIssue(result, id) || !nonempty(result.name) || !priority(result.priority) ||
         typeof result.blocked !== "boolean" || !["open", "in-progress", "closed"].includes(result.status) ||
         typeof result.description !== "string" || typeof result.notes !== "string") {
       throw new Error("Invalid Wick issue response");
@@ -884,7 +956,7 @@ export async function serviceWick(operation, { project, repository, expectedProj
   if (!hasKeys(result, ["project", "answer", "status"]) ||
       (hasDate && date !== null && (typeof date !== "string" || date.length !== 24 ||
         !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date)) ||
-      (selected ? result.project !== selected : !projectSlug(result.project)) ||
+      (selected ? result.project !== canonicalProject(result, selected) : !projectSlug(result.project)) ||
       !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
       (result.answer !== null && (!hasKeys(result.answer, answerFields) || !nonempty(result.answer.text) ||
         !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
@@ -932,7 +1004,7 @@ export async function serviceLookupSelection(input, env = process.env) {
   if (selection === null) return null;
   const selectionFields = ["project", "coreId", "terminalId", "sessionId"];
   if (!hasKeys(selection, selectionFields) ||
-      selection.project !== scope.project || selection.coreId !== scope.coreId ||
+      selection.project !== canonicalProject(result, scope.project) || selection.coreId !== scope.coreId ||
       selection.terminalId !== scope.terminalId || !identifier(selection.sessionId)) {
     throw new Error("Invalid service selection response");
   }

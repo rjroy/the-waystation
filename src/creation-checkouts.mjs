@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { canonicalGitHubRepository, isCanonicalGitHubRepository, repositoryForGitDirectory } from "./github-repository.mjs";
 import { withStoreLockTimeout } from "./store-init.mjs";
 import { projectRecords } from "./work-query.mjs";
+import { requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
 
 const legacyFilename = "creation-checkouts.json";
 const historyFilename = "creation-checkouts-v2.json";
@@ -100,13 +101,14 @@ const creationFields = {
   list: ["project"],
   identify: ["project", "repository"],
   remember: ["project", "repository", "systemId", "folder"],
-  resolve: ["project", "systemId", "folder"],
+  resolve: ["project", "expectedProject", "systemId", "folder"],
 };
 
 export function creationRequest(operation, body) {
   if (!Object.hasOwn(creationFields, operation) || !body || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).some((key) => !creationFields[operation].includes(key))) return null;
   if ((operation === "resolve" || Object.hasOwn(body, "project")) && !projectSlug(body.project)) return null;
+  if (Object.hasOwn(body, "expectedProject") && !projectSlug(body.expectedProject)) return null;
   if ((operation === "identify" || operation === "remember") && !isCanonicalGitHubRepository(body.repository)) return null;
   if ((operation === "remember" || operation === "resolve") && !safeId(body.systemId)) return null;
   if ((operation === "remember" || Object.hasOwn(body, "folder")) && !absolute(body.folder)) return null;
@@ -123,23 +125,39 @@ function repositoryScope(records, repository, project) {
 }
 
 function creationOperationLocked(store, operation, request, records) {
-  const { project, systemId, folder, repository } = request;
-  const registration = project === undefined ? undefined : records.find(({ slug }) => slug === project);
-  if (project !== undefined && !registration) {
+  const { systemId, folder, repository } = request;
+  const project = resolveProjectId(records, request.project);
+  const registration = records.find(({ slug }) => slug === project);
+  if (request.project !== undefined && !registration) {
     return errorResponse(404, "project_unregistered");
   }
+  if (request.expectedProject !== undefined && resolveProjectId(records, request.expectedProject) !== project) {
+    return errorResponse(404, "project_unavailable");
+  }
+  const mappings = () => {
+    const seen = new Set();
+    return readMappings(store).map((row) => {
+      const current = { ...row, project: resolveProjectId(records, row.project) ?? row.project };
+      const key = rowKey(current);
+      if (seen.has(key)) throw new Error("Conflicting Creation directories after resolving project aliases");
+      seen.add(key);
+      return current;
+    });
+  };
+  const reply = (body) => ({ ...response(200, body),
+    aliases: requestedProjectAliases(records, request.project, request.expectedProject) });
   if (operation === "list") {
     const owners = new Map();
     for (const { slug, github } of records) {
       if (github) owners.set(github, owners.has(github) ? null : slug);
     }
-    const checkouts = readMappings(store).filter((row) =>
+    const checkouts = mappings().filter((row) =>
       (project === undefined || row.project === project) && owners.get(row.github) === row.project);
-    return response(200, { checkouts: checkouts.map(publicRow) });
+    return reply({ checkouts: checkouts.map(publicRow) });
   }
   if (operation === "resolve") {
     const key = folder === undefined ? undefined : folderKey(folder);
-    const matches = readMappings(store).filter((row) => row.project === project && row.systemId === systemId &&
+    const matches = mappings().filter((row) => row.project === project && row.systemId === systemId &&
       (key === undefined || folderKey(row.folder) === key));
     if (!matches.length) return errorResponse(404, "checkout_unavailable");
     const current = matches.filter((row) => row.github === registration.github);
@@ -147,22 +165,23 @@ function creationOperationLocked(store, operation, request, records) {
     const scope = repositoryScope(records, registration.github, project);
     if (scope.status !== 200) return scope;
     if (current.length > 1) return errorResponse(409, "checkout_ambiguous");
-    return response(200, { ...publicRow(current[0]), repository: registration.github });
+    return reply({ ...publicRow(current[0]), repository: registration.github });
   }
   const scope = repositoryScope(records, repository, project);
-  if (scope.status !== 200 || operation === "identify") return scope;
+  if (scope.status !== 200) return scope;
+  if (operation === "identify") return reply(scope.body);
 
   const key = rowKey({ project: scope.body.project, systemId, folder });
-  const rows = readMappings(store);
+  const rows = mappings();
   const previous = rows.findIndex((candidate) => rowKey(candidate) === key);
-  if (previous >= 0 && rows[previous].github === repository) return response(200, publicRow(rows[previous]));
+  if (previous >= 0 && rows[previous].github === repository) return reply(publicRow(rows[previous]));
   const row = { project: scope.body.project, systemId, folder: rows[previous]?.folder ?? folder, github: repository };
   if (previous < 0) rows.push(row);
   else rows[previous] = row;
   const contents = `${JSON.stringify({ version: historyVersion, checkouts: rows })}\n`;
   if (Buffer.byteLength(contents) > maxHistoryBytes) return errorResponse(413, "creation_history_capacity");
   writeMappings(store, contents);
-  return response(200, publicRow(row));
+  return reply(publicRow(row));
 }
 
 // Pinned identities need no Git. Legacy lookups inspect only common directories
@@ -227,6 +246,7 @@ function verifiedWickCommon(folder, github) {
 export function resolveWickCheckout(store, project) {
   const readLocked = (action) => withStoreLockTimeout(store, () => action(projectRecords(store)), 1);
   const records = readLocked((snapshot) => snapshot);
+  project = resolveProjectId(records, project);
   const record = records.find(({ slug }) => slug === project);
   if (!record || basename(record.common) !== ".git") return null;
   const root = dirname(record.common);

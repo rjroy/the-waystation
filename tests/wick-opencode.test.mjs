@@ -4,12 +4,15 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import plugin from "../src/server.mjs";
+import { startService } from "../src/service-socket.mjs";
 import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
 const project = "wickfixture";
+const cli = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
 const checkout = "/fixture/registered/checkout";
 const sessionID = "ses_wick_fixture";
 const foregroundID = "ses_foreground_fixture";
@@ -205,24 +208,38 @@ test("Wick cancellation closes the protected session without stopping the operat
   assert.equal(fixture.armed, false);
 });
 
-async function mountPlugin(t, { assertPermission = async () => {} } = {}) {
+async function mountPlugin(t, { assertPermission = async () => {}, renameFixture = false } = {}) {
   const dir = mkdtempSync("/tmp/opencode/wick-guard-test-");
   const repo = join(dir, "repo");
   const isFixtureEnv = (key) => key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED";
   const original = Object.fromEntries(Object.entries(process.env).filter(([key]) => isFixtureEnv(key)));
   for (const key of Object.keys(original)) delete process.env[key];
-  t.after(() => {
-    for (const key of Object.keys(process.env)) if (isFixtureEnv(key)) delete process.env[key];
-    Object.assign(process.env, original);
-    rmSync(dir, { recursive: true, force: true });
+  let daemon;
+  t.after(async () => {
+    try {
+      if (daemon) {
+        daemon.stopWorkers();
+        daemon.closeIdleConnections();
+        await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+      }
+    } finally {
+      for (const key of Object.keys(process.env)) if (isFixtureEnv(key)) delete process.env[key];
+      Object.assign(process.env, original);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
   mkdirSync(repo);
   const command = (file, args) => execFileSync(file, args, { cwd: repo, timeout: 10_000 });
   command("git", ["init", "-q"]);
-  command("git", ["remote", "add", "origin", "git@github.com:fixture/wickfixture.git"]);
-  const endpoint = await startHttpsFixture(t, dir, { handler(req, res) {
+  command("git", ["remote", "add", "origin", `git@github.com:fixture/${renameFixture ? "alpha" : project}.git`]);
+  const store = join(dir, "store");
+  const otherRepo = join(dir, "beta");
+  const admin = (...args) => execFileSync(process.execPath, [cli, ...args], {
+    cwd: dir, timeout: 10_000, env: { ...process.env, WAYSTATION_MODE: "local", WAYSTATION_STORE: store },
+  });
+  const mockWork = (req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -235,7 +252,21 @@ async function mountPlugin(t, { assertPermission = async () => {} } = {}) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ project, inProgress: [], ready: [] }));
     });
-  } });
+  };
+  let endpoint;
+  if (renameFixture) {
+    command("git", ["init", "-q", otherRepo]);
+    command("git", ["-C", otherRepo, "remote", "add", "origin", "git@github.com:fixture/beta.git"]);
+    admin("init");
+    admin("register", "alpha", repo);
+    admin("register", "beta", otherRepo);
+    const socket = join(dir, "s");
+    daemon = await startService({ store, socket });
+    endpoint = await startHttpsFixture(t, dir, { socket });
+    process.env.WAYSTATION_PROJECT = "alpha";
+  } else {
+    endpoint = await startHttpsFixture(t, dir, { handler: mockWork });
+  }
   trustFixtureAuthorities(t, endpoint.ca);
 
   const rpcs = new Set();
@@ -336,7 +367,7 @@ async function mountPlugin(t, { assertPermission = async () => {} } = {}) {
   };
   return {
     repo, get rpc() { return guard(); }, cleanup, context, created, removed, sessions, dispatch, selectAgent, lifecycle,
-    tools,
+    tools, otherRepo, renameProject: () => admin("rename-project", "alpha", "ap"),
   };
 }
 
@@ -392,6 +423,26 @@ test("Waystation's server arms only its own checkout-scoped sessions without gra
   const nextSession = host.sessions.get(second.sessionID);
   assert.notEqual(nextSession.agent, protectedSession.agent, "a new run must not reactivate an old agent ID");
   await host.rpc.close(second, host.context);
+});
+
+test("430-R5 Wick guard accepts its renamed checkout with a pinned old project and rejects an unrelated checkout", async (t) => {
+  const host = await mountPlugin(t, { renameFixture: true });
+  assert.ok(host.rpc);
+  const old = await host.rpc.open({ project: "alpha", model: defaultModel }, host.context);
+  assert.equal(old.sessionID, sessionID);
+  await host.rpc.close(old, host.context);
+  host.renameProject();
+
+  const unrelated = { ...host.context, location: { directory: host.otherRepo } };
+  const denied = await host.rpc.open({ project: "beta", model: defaultModel }, unrelated);
+  assert.equal(denied?.sessionID, undefined);
+  assert.equal(host.created.length, 1, "the unrelated checkout must not create a Wick session");
+
+  const renamed = await host.rpc.open({ project: "ap", model: defaultModel }, host.context);
+  assert.match(renamed?.sessionID ?? "", /^ses_/);
+  assert.equal(host.created.length, 2);
+  assert.equal(host.sessions.get(renamed.sessionID).location.directory, host.repo);
+  await host.rpc.close(renamed, host.context);
 });
 
 test("unloading the Waystation guard ends its protected session without changing foreground work", async (t) => {

@@ -8,7 +8,9 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
 import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
-import { isCanonicalGitHubRepository, repositoryForGitDirectory } from "./github-repository.mjs";
+import { repositoryForGitDirectory } from "./github-repository.mjs";
+import { encodeProject, parseProject, readProject, readProjects, resolveProjectId, validProjectName } from "./project-records.mjs";
+import { renameProjectLocked, validateIssueImage } from "./issue-store.mjs";
 
 const epochHeader = "# Store epoch\n\n";
 const issuedHeader = "# Issued IDs\n";
@@ -108,35 +110,94 @@ function journalEntries(store, journal) {
   const transfer = journal?.version === 2 && journal.kind === "issue-transfer";
   const reservation = journal?.version === 1 && journal.kind === undefined;
   const repository = journal?.version === 3 && journal.kind === "repository-refresh";
-  if (!(transfer || reservation || repository) || !Array.isArray(journal.entries) ||
+  const rename = journal?.version === 4 && journal.kind === "project-rename";
+  if (!(transfer || reservation || repository || rename) || !Array.isArray(journal.entries) ||
       (reservation ? journal.entries.length !== 2 : repository ? journal.entries.length !== 1 : journal.entries.length === 0)) fail("Invalid transaction journal");
   directory(store);
-  directory(join(store, repository ? "projects" : "issues"));
-  if ((transfer || repository) && journal.epoch !== readStoreEpoch(store)) fail("Transaction epoch conflict; operator recovery required");
+  directory(join(store, repository || rename ? "projects" : "issues"));
+  if (!reservation && journal.epoch !== readStoreEpoch(store)) fail("Transaction epoch conflict; operator recovery required");
   const paths = new Set();
   const entries = journal.entries.map((entry) => {
-    if (!entry || typeof entry.path !== "string" || paths.has(entry.path) || typeof entry.data !== "string") {
+    if (!entry || typeof entry.path !== "string" || paths.has(entry.path) ||
+        !(typeof entry.data === "string" || (rename && entry.data === null))) {
       fail("Invalid transaction journal entry");
     }
     const ledger = entry.path === "issued-ids.md";
     const issue = entry.path.startsWith("issues/") && entry.path.endsWith(".md") &&
       issueIdPattern.test(entry.path.slice("issues/".length, -".md".length));
     const project = /^projects\/([a-z0-9]+)\.md$/.exec(entry.path);
-    if ((repository ? !project || project[1] === "global" : (transfer && !issue) || (!ledger && !issue)) ||
-        ((transfer || ledger || repository) ? !isDigest(entry.before) : entry.before !== null) ||
-        entry.before === entry.after) fail("Invalid transaction journal entry");
+    const validPath = rename ? issue || ledger || (project && project[1] !== "global")
+      : repository ? project && project[1] !== "global" : issue || (reservation && ledger);
+    const validBefore = rename && !ledger ? entry.before === null || isDigest(entry.before)
+      : reservation && !ledger ? entry.before === null : isDigest(entry.before);
+    if (!validPath || !validBefore || (ledger && !isDigest(entry.after))) {
+      fail("Invalid transaction journal entry");
+    }
+    if (entry.before === entry.after) fail("Invalid transaction journal entry");
     paths.add(entry.path);
-    const bytes = Buffer.from(entry.data, "base64");
-    if (bytes.toString("base64") !== entry.data || digest(bytes) !== entry.after) fail("Invalid transaction journal hash or encoding");
+    const bytes = entry.data === null ? null : Buffer.from(entry.data, "base64");
+    if (bytes === null ? entry.after !== null : bytes.toString("base64") !== entry.data || digest(bytes) !== entry.after) {
+      fail("Invalid transaction journal hash or encoding");
+    }
+    if (rename && project && bytes !== null) parseProject(bytes, `${project[1]}.md`);
+    if (rename && ledger) parseIssuedIds(bytes.toString("utf8"));
     if (repository) {
-      const record = parseRegistration(bytes.toString("utf8"), entry.path, `${project[1]}.md`);
+      const record = parseProject(bytes, `${project[1]}.md`);
       if (!record.github) fail("Invalid repository refresh journal");
-      const existing = readRegistration(join(store, entry.path), `${project[1]}.md`);
-      if (existing.common !== record.common || existing.slug !== record.slug) fail("Invalid repository refresh journal");
+      const existing = readProject(join(store, entry.path), `${project[1]}.md`);
+      if (!encodeProject({ ...existing, github: record.github }).equals(bytes)) fail("Invalid repository refresh journal");
     }
     return { ...entry, bytes, full: join(store, entry.path) };
   });
   if (reservation && !paths.has("issued-ids.md")) fail("Invalid transaction journal paths");
+  if (rename) {
+    if (entries.some(({ path }) => path.startsWith("issues/"))) directory(join(store, "issues"));
+    const oldPath = `projects/${journal.oldId}.md`, newPath = `projects/${journal.newId}.md`;
+    const projects = entries.filter(({ path }) => path.startsWith("projects/"));
+    const removed = projects.find(({ path, after }) => path === oldPath && after === null);
+    const added = projects.find(({ path, before }) => path === newPath && before === null);
+    const next = added && parseProject(added.bytes, `${journal.newId}.md`);
+    if (projects.length !== 2 || !removed || !next || next.aliases?.at(-1) !== journal.oldId) {
+      fail("Invalid project rename journal");
+    }
+    const previous = currentBytes(removed.full);
+    if (previous !== null) {
+      const prior = parseProject(previous, `${journal.oldId}.md`);
+      if (!encodeProject({ ...prior, slug: journal.newId, name: prior.name ?? prior.slug,
+        aliases: [...(prior.aliases ?? []), prior.slug] }).equals(added.bytes)) fail("Invalid project rename registration");
+    }
+    const changed = new Map(entries.filter(({ path }) => path.startsWith("issues/")).map((entry) => [entry.path, entry]));
+    const oldPrefix = `issues/${journal.oldId}-`, newPrefix = `issues/${journal.newId}-`;
+    let moved = 0;
+    for (const entry of changed.values()) {
+      if (entry.after === null) {
+        if (!entry.path.startsWith(oldPrefix) || changed.get(newPrefix + entry.path.slice(oldPrefix.length))?.before !== null) {
+          fail("Invalid project rename issue deletion");
+        }
+        moved++;
+      } else if (entry.before === null) {
+        if (!entry.path.startsWith(newPrefix) || changed.get(oldPrefix + entry.path.slice(newPrefix.length))?.after !== null) {
+          fail("Invalid project rename issue addition");
+        }
+      }
+    }
+    if (Boolean(moved) !== paths.has("issued-ids.md")) fail("Invalid project rename ledger paths");
+    if (moved) {
+      const ledger = entries.find(({ path }) => path === "issued-ids.md");
+      const current = currentBytes(ledger.full);
+      if (current !== null && digest(current) === ledger.before) {
+        const priorIds = parseIssuedIds(current.toString("utf8"));
+        const expectedIds = priorIds.map((id) => {
+          const path = `issues/${id}.md`;
+          if (!path.startsWith(oldPrefix)) return id;
+          if (changed.get(path)?.after !== null) fail("Incomplete project rename journal");
+          return `${journal.newId}${id.slice(journal.oldId.length)}`;
+        });
+        const expectedLedger = `${issuedHeader}${expectedIds.map((id) => `- ${id}\n`).join("")}`;
+        if (!ledger.bytes.equals(Buffer.from(expectedLedger))) fail("Invalid project rename ledger");
+      }
+    }
+  }
   return entries;
 }
 
@@ -147,13 +208,39 @@ function targetHash(entry) {
   return hash;
 }
 
-function applyJournal(store, entries, pauseAt) {
+function validateRenameImage(store, entries) {
+  const replacements = new Map(entries.map(({ path, bytes }) => [path, bytes]));
+  const staged = new Set(entries.filter(({ bytes }) => bytes !== null).map(({ path, after }) =>
+    `${dirname(path)}/.waystation-txn-${after}.tmp`));
+  const image = {
+    names(folder) {
+      const current = new Set(readdirSync(join(store, folder)).filter((name) => !staged.has(`${folder}/${name}`)));
+      for (const [path, bytes] of replacements) {
+        if (dirname(path) !== folder) continue;
+        if (bytes === null) current.delete(basename(path));
+        else current.add(basename(path));
+      }
+      return current;
+    },
+    read(path) {
+      const bytes = replacements.has(path) ? replacements.get(path) : currentBytes(join(store, path));
+      if (bytes === null) fail(`Missing projected rename record: ${path}`);
+      return bytes;
+    },
+  };
+  try { validateIssueImage(store, image); }
+  catch (cause) { throw new Error(`Invalid project rename journal image: ${cause.message}; operator recovery required`, { cause }); }
+}
+
+function applyJournal(store, entries, pauseAt, kind) {
   for (const entry of entries) {
     targetHash(entry);
   }
+  if (kind === "project-rename") validateRenameImage(store, entries);
   // A writer may have died in writeNew before syncing the complete stage.
   // Only a regular single-link prefix of this journal's image is recoverable.
   for (const entry of entries) {
+    if (entry.bytes === null) continue;
     const temp = join(dirname(entry.full), `.waystation-txn-${entry.after}.tmp`);
     const staged = currentBytes(temp);
     if (staged !== null && (lstatSync(temp).nlink !== 1 ||
@@ -165,20 +252,27 @@ function applyJournal(store, entries, pauseAt) {
   syncDirectory(dirname(store));
   for (const [index, entry] of entries.entries()) {
     const hash = targetHash(entry);
-    const temp = join(dirname(entry.full), `.waystation-txn-${entry.after}.tmp`);
-    const staged = currentBytes(temp);
-    if (hash !== entry.after) {
-      if (staged !== null && staged.length !== entry.bytes.length) unlinkSync(temp);
-      if (staged === null || staged.length !== entry.bytes.length) writeNew(temp, entry.bytes);
-      else {
-        const fd = openSync(temp, constants.O_RDONLY | constants.O_NOFOLLOW);
-        try { fsyncSync(fd); } finally { closeSync(fd); }
+    if (entry.bytes === null) {
+      if (hash !== null) {
+        unlinkSync(entry.full);
+        syncDirectory(dirname(entry.full));
       }
-      renameSync(temp, entry.full);
-      syncDirectory(dirname(entry.full));
-    } else if (staged !== null) {
-      unlinkSync(temp);
-      syncDirectory(dirname(entry.full));
+    } else {
+      const temp = join(dirname(entry.full), `.waystation-txn-${entry.after}.tmp`);
+      const staged = currentBytes(temp);
+      if (hash !== entry.after) {
+        if (staged !== null && staged.length !== entry.bytes.length) unlinkSync(temp);
+        if (staged === null || staged.length !== entry.bytes.length) writeNew(temp, entry.bytes);
+        else {
+          const fd = openSync(temp, constants.O_RDONLY | constants.O_NOFOLLOW);
+          try { fsyncSync(fd); } finally { closeSync(fd); }
+        }
+        renameSync(temp, entry.full);
+        syncDirectory(dirname(entry.full));
+      } else if (staged !== null) {
+        unlinkSync(temp);
+        syncDirectory(dirname(entry.full));
+      }
     }
     if (pauseAt && index === 0 && process.env.WAYSTATION_TEST_PAUSE_AT === pauseAt) {
       process.stderr.write(`WAYSTATION_TEST_PAUSED ${pauseAt}\n`);
@@ -198,9 +292,9 @@ export function recoverStoreJournal(store) {
     let journal;
     try { journal = JSON.parse(bytes.toString("utf8")); } catch { fail("Invalid transaction journal"); }
     const entries = journalEntries(store, journal);
-    log("recovering issue transaction store=%s files=%d", store, entries.length);
-    applyJournal(store, entries);
-    log("recovered issue transaction store=%s files=%d", store, entries.length);
+    log("recovering store transaction kind=%s store=%s files=%d", journal.kind ?? "issue-reservation", store, entries.length);
+    applyJournal(store, entries, undefined, journal.kind);
+    log("recovered store transaction kind=%s store=%s files=%d", journal.kind ?? "issue-reservation", store, entries.length);
   }
   recoverRegistrationTemps(store);
 }
@@ -217,10 +311,11 @@ function commitStoreJournal(store, journal, pauseAt) {
   syncDirectory(dirname(store));
   unlinkSync(temp);
   syncDirectory(dirname(store));
-  applyJournal(store, entries, pauseAt);
+  applyJournal(store, entries, pauseAt, journal.kind);
 }
 
 function journalEntry(path, before, bytes) {
+  if (bytes === null) return { path, before, after: null, data: null };
   return { path, before, after: digest(bytes), data: bytes.toString("base64") };
 }
 
@@ -240,9 +335,19 @@ export function commitIssueTransfer(store, epoch, changes) {
   commitStoreJournal(store, { version: 2, kind: "issue-transfer", epoch, entries }, "transfer-after-first-write");
 }
 
+export function commitProjectRename(store, oldId, newId, changes) {
+  const entries = changes.map(({ path, before, bytes }) => journalEntry(path, before, bytes));
+  for (const entry of entries) {
+    const current = currentBytes(join(store, entry.path));
+    if ((current === null ? null : digest(current)) !== entry.before) fail(`Project rename conflict at ${entry.path}`);
+  }
+  commitStoreJournal(store, { version: 4, kind: "project-rename", epoch: readStoreEpoch(store), oldId, newId, entries },
+    "project-rename-after-first-write");
+}
+
 function normalizeSlug(value) {
-  if (!/^[A-Za-z0-9]+$/.test(value)) {
-    fail("Invalid project slug; use ASCII letters and digits");
+  if (!/^[A-Za-z0-9]{1,252}(?![\s\S])/.test(value)) {
+    fail("Invalid project slug; use 1 to 252 ASCII letters and digits");
   }
   const slug = value.toLowerCase();
   if (slug === "global") {
@@ -263,26 +368,6 @@ export function gitCommonDirectory(repo) {
   return realpathSync(common);
 }
 
-function registration(slug, common, github) {
-  // JSON strings are valid YAML double-quoted scalars and safely encode paths.
-  return `---\nslug: ${JSON.stringify(slug)}\ncommon_dir: ${JSON.stringify(common)}\n${github ? `github_repo: ${JSON.stringify(github)}\n` : ""}---\n`;
-}
-
-function parseRegistration(text, path, filename) {
-  const match = /^---\nslug: ("(?:[^"\\]|\\.)*")\ncommon_dir: ("(?:[^"\\]|\\.)*")\n(?:github_repo: ("(?:[^"\\]|\\.)*")\n)?---\n$/.exec(text);
-  if (!match) fail(`Invalid project record: ${path}`);
-  let slug, common, github;
-  try { slug = JSON.parse(match[1]); common = JSON.parse(match[2]); github = match[3] === undefined ? undefined : JSON.parse(match[3]); } catch { fail(`Invalid project record: ${path}`); }
-  if (typeof slug !== "string" || normalizeSlug(slug) !== slug || filename !== `${slug}.md` ||
-      typeof common !== "string" || !isAbsolute(common) || (github !== undefined && !isCanonicalGitHubRepository(github))) fail(`Invalid project record: ${path}`);
-  return { slug, common, github };
-}
-
-function readRegistration(path, filename) {
-  regularFile(path);
-  return parseRegistration(readFileSync(path, "utf8"), path, filename);
-}
-
 function recoverRegistrationTemps(store) {
   const projects = join(store, "projects");
   try {
@@ -297,14 +382,7 @@ function recoverRegistrationTemps(store) {
   if (!temporary.length) return;
   validateControlRecords(store);
   const published = names.filter((name) => !temporary.includes(name));
-  const slugs = new Set();
-  const roots = new Set();
-  for (const name of published) {
-    const record = readRegistration(join(projects, name), name);
-    if (slugs.has(record.slug) || roots.has(record.common)) fail(`Conflicting project metadata: ${name}`);
-    slugs.add(record.slug);
-    roots.add(record.common);
-  }
+  readProjects(projects, { names: published });
   // Only the exact hard link to a validated record proves completed publication.
   for (const name of temporary) {
     const path = join(projects, name);
@@ -320,29 +398,21 @@ function recoverRegistrationTemps(store) {
   syncDirectory(projects);
 }
 
-function register(store, slugInput, repo) {
+function register(store, slugInput, repo, name) {
   validateControlRecords(store);
   const slug = normalizeSlug(slugInput);
-  const common = gitCommonDirectory(repo);
-  const github = repositoryForGitDirectory(common);
+  if (name !== undefined && !validProjectName(name)) fail("Invalid project display name; use 1 to 256 bytes of nonblank text without control characters");
   const projects = join(store, "projects");
-  const seenSlugs = new Set();
-  const seenRoots = new Set();
-  const seenRepositories = new Set();
-  for (const name of readdirSync(projects)) {
-    const record = readRegistration(join(projects, name), name);
-    if (seenSlugs.has(record.slug) || seenRoots.has(record.common)) fail(`Conflicting project metadata: ${name}`);
-    seenSlugs.add(record.slug);
-    seenRoots.add(record.common);
-    if (record.github) seenRepositories.add(record.github);
-  }
-  if (seenSlugs.has(slug)) fail(`Project slug already registered: ${slug}`);
-  if (seenRoots.has(common)) fail(`Git common directory already registered: ${common}`);
-  if (github && seenRepositories.has(github)) fail("GitHub repository already registered");
+  const records = readProjects(projects);
+  if (resolveProjectId(records, slug)) fail(`Project ID already registered or reserved: ${slug}`);
+  const common = gitCommonDirectory(repo);
+  const github = repositoryForGitDirectory(common) ?? undefined;
+  if (records.some((record) => record.common === common)) fail(`Git common directory already registered: ${common}`);
+  if (github && records.some((record) => record.github === github)) fail("GitHub repository already registered");
   const target = join(projects, `${slug}.md`);
   const temp = join(projects, `.waystation-${randomUUID()}.tmp`);
   try {
-    writeNew(temp, registration(slug, common, github));
+    writeNew(temp, encodeProject({ slug, common, github, name }));
     // Link without replacement, including against non-cooperating creators.
     linkSync(temp, target);
     syncDirectory(projects);
@@ -352,14 +422,14 @@ function register(store, slugInput, repo) {
       syncDirectory(projects);
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
-  console.log(`Registered ${slug}: ${common}`);
+  console.log(`Registered ${slug}${name && name !== slug ? ` (${name})` : ""}: ${common}`);
 }
 
 function refreshRepository(store, slugInput) {
   validateControlRecords(store);
-  const slug = normalizeSlug(slugInput);
   const projects = join(store, "projects");
-  const records = readdirSync(projects).map((name) => readRegistration(join(projects, name), name));
+  const records = readProjects(projects);
+  const slug = resolveProjectId(records, normalizeSlug(slugInput));
   const record = records.find((item) => item.slug === slug);
   if (!record) fail("Project is not registered");
   const github = repositoryForGitDirectory(record.common);
@@ -367,7 +437,7 @@ function refreshRepository(store, slugInput) {
   if (records.some((item) => item.slug !== slug && item.github === github)) fail("GitHub repository is already registered");
   const target = join(projects, `${slug}.md`);
   const before = readFileSync(target);
-  const after = Buffer.from(registration(slug, record.common, github));
+  const after = encodeProject({ ...record, github });
   if (!before.equals(after)) {
     const entry = journalEntry(`projects/${slug}.md`, digest(before), after);
     commitStoreJournal(store, { version: 3, kind: "repository-refresh", epoch: readStoreEpoch(store), entries: [entry] },
@@ -378,6 +448,9 @@ function refreshRepository(store, slugInput) {
 
 import { setupProjects } from "./agents-setup.mjs";
 
+export const adminUsage = "Usage: waystation init | waystation register <id> <repository> [--name <display-name>] | " +
+  "waystation rename-project <old-id> <new-id> | waystation refresh-repository <id> | waystation setup";
+
 function parseArgs(args) {
   const configured = process.env.WAYSTATION_STORE;
   if (!configured || !isAbsolute(configured)) fail("WAYSTATION_STORE must be an absolute data directory");
@@ -385,9 +458,11 @@ function parseArgs(args) {
   const parent = realpathSync(dirname(requested));
   const store = join(parent, basename(requested));
   const [command, ...rest] = args;
-  if (!((command === "init" && rest.length === 0) || (command === "register" && rest.length === 2) ||
+  if (!((command === "init" && rest.length === 0) ||
+      (command === "register" && (rest.length === 2 || (rest.length === 4 && rest[2] === "--name"))) ||
+      (command === "rename-project" && rest.length === 2) ||
       (command === "setup" && rest.length === 0) || (command === "refresh-repository" && rest.length === 1))) {
-    fail("Usage: waystation init | waystation register <slug> <repository> | waystation refresh-repository <slug> | waystation setup");
+    fail(adminUsage);
   }
   return { store, parent, command, rest };
 }
@@ -397,7 +472,8 @@ export function runLocked(args) {
   if (command === "init") init(store);
   else if (command === "setup") setupProjects(store);
   else if (command === "refresh-repository") refreshRepository(store, rest[0]);
-  else register(store, rest[0], rest[1]);
+  else if (command === "rename-project") renameProjectLocked(store, normalizeSlug(rest[0]), normalizeSlug(rest[1]));
+  else register(store, rest[0], rest[1], rest[3]);
 }
 
 // An optional inherited fd must remain open for the entire outer operation.

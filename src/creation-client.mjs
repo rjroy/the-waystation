@@ -176,7 +176,7 @@ const parameters = new Map([
   ["resolve", ["project", "systemId", "folder"]],
 ]);
 
-function validate(operation, params, scope) {
+function validate(operation, params) {
   const allowed = parameters.get(operation);
   if (!allowed || !params || typeof params !== "object" || Array.isArray(params) ||
       Object.keys(params).some((key) => !allowed.includes(key))) {
@@ -185,7 +185,7 @@ function validate(operation, params, scope) {
   const { project, systemId, folder, machine = null } = params;
   if (operation === "list") return;
   if (operation === "resolve") {
-    if (!slug(project) || (scope !== undefined && scope !== project) || !safeId(systemId) ||
+    if (!slug(project) || !safeId(systemId) ||
         (folder !== undefined && pathKind(folder) === null)) throw new Error("Invalid Creation checkout or project scope");
   } else if (!pathKind(folder) || (machine !== null && !safeId(machine)) ||
       (systemId !== undefined && !safeId(systemId))) {
@@ -207,7 +207,7 @@ function verifyTarget(folder, machine, systemId) {
 export async function creationRequest(operation, params, env = process.env) {
   requireServiceConfig(env);
   const scope = env.WAYSTATION_PROJECT;
-  validate(operation, params, scope);
+  validate(operation, params);
   const scoped = scope === undefined ? {} : { project: scope };
   if (operation === "list") return serviceCreation(operation, scoped, env);
   if (operation === "resolve") {

@@ -1,5 +1,6 @@
 import { IssueNotFoundError, readObservationOverviewLocked, runIssueOperationLocked } from "./issue-store.mjs";
 import { projectRecords } from "./work-query.mjs";
+import { requestedProjectAliases, resolveIssueId, resolveProjectId } from "./project-records.mjs";
 
 const maxListBytes = 1024 * 1024 - 1;
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -43,28 +44,32 @@ function listPage(observations, after) {
 
 // The caller holds the store lock for scope validation and the entire operation.
 export function observationOperationLocked(store, operation, request) {
-  const { project } = request;
-  const projects = projectRecords(store).map(({ slug }) => slug);
-  if (project === undefined && operation !== "projects" && operation !== "overview") {
+  const projects = projectRecords(store);
+  const project = resolveProjectId(projects, request.project);
+  const aliases = requestedProjectAliases(projects, request.project, request.expectedProject, request.id, request.after);
+  if (request.project === undefined && operation !== "projects" && operation !== "overview") {
     return { status: 400, body: { error: "invalid_request" } };
   }
-  if (project !== undefined && !projects.includes(project)) {
+  if (request.project !== undefined && project === undefined) {
     return { status: 404, body: { error: "project_unregistered" } };
   }
+  if (request.expectedProject !== undefined && project !== resolveProjectId(projects, request.expectedProject)) {
+    return { status: 404, body: { error: "project_unavailable" } };
+  }
   if (operation === "projects") {
-    return { status: 200, body: { projects: project === undefined ? projects.sort() : [project] } };
+    return { status: 200, body: { projects: project === undefined ? projects.map(({ slug }) => slug).sort() : [project] }, aliases };
   }
   if (operation === "overview") {
-    return { status: 200, body: readObservationOverviewLocked(store, project) };
+    return { status: 200, body: readObservationOverviewLocked(store, project), aliases };
   }
   if (operation === "list") {
     const { issues } = runIssueOperationLocked(store, "find", { project });
-    return listPage(issues.filter((issue) => issue.status === "observation"), request.after);
+    return { ...listPage(issues.filter((issue) => issue.status === "observation"), resolveIssueId(projects, request.after)), aliases };
   }
   if (operation === "create") {
     return { status: 200, body: runIssueOperationLocked(store, "create", {
       project, type: "task", name: request.text, status: "observation",
-    }) };
+    }), aliases };
   }
   let issue;
   try { issue = runIssueOperationLocked(store, "get", { id: request.id }); }
@@ -76,7 +81,7 @@ export function observationOperationLocked(store, operation, request) {
     return { status: 404, body: { error: "observation_unavailable" } };
   }
   if (operation === "get") {
-    return jsonBytes(issue) > maxListBytes ? detailTooLarge() : { status: 200, body: issue };
+    return jsonBytes(issue) > maxListBytes ? detailTooLarge() : { status: 200, body: issue, aliases };
   }
   if (issue.revision !== request.revision) return { status: 409, body: { error: "revision_conflict" } };
   const changes = {
@@ -87,5 +92,5 @@ export function observationOperationLocked(store, operation, request) {
   // true. Using false conservatively accounts for the longer JSON boolean.
   const predicted = { ...issue, ...changes, claim: null, ready: false };
   if (jsonBytes(predicted) > maxListBytes) return detailTooLarge();
-  return { status: 200, body: runIssueOperationLocked(store, "patch", { id: request.id, revision: request.revision, changes }) };
+  return { status: 200, body: runIssueOperationLocked(store, "patch", { id: request.id, revision: request.revision, changes }), aliases };
 }

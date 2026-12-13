@@ -5,10 +5,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect, createServer } from "node:net";
-import { delimiter, join, win32 } from "node:path";
+import { basename, delimiter, dirname, join, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import vm from "node:vm";
+import { runIssueOperationLocked } from "../src/issue-store.mjs";
+import { readStoreEpoch, withStoreLock } from "../src/store-init.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 
 const cli = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
@@ -175,7 +178,7 @@ async function holdWorkerLocks(socket) {
   };
 }
 
-async function fixture(t, { applicationWrite = true, seedMappings = true, gateWorkerLocks = false } = {}) {
+async function fixture(t, { applicationWrite = true, observationWrite = false, seedMappings = true, gateWorkerLocks = false } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-creation-service-");
   const store = join(dir, "authority-store");
   const caller = join(dir, "caller");
@@ -267,7 +270,10 @@ process.exitCode = 2;
   writeProbeGuard(guard, caller, probes);
   daemon = spawn(process.execPath, ["--input-type=module", "-e", `
     import { startService } from ${JSON.stringify(service)};
-    const server = await startService({ store: process.argv[1], socket: process.argv[2], applicationWrite: ${applicationWrite} });
+    const server = await startService({
+      store: process.argv[1], socket: process.argv[2],
+      applicationWrite: ${applicationWrite}, observationWrite: ${observationWrite},
+    });
     process.once("disconnect", () => {
       server.stopWorkers();
       server.closeIdleConnections();
@@ -364,6 +370,7 @@ process.exitCode = 2;
   };
   return {
     store, tls, requests, command, invoke, state, run, childFolder, alphaRow, betaRow, remoteRow,
+    renameProject: (oldId, newId) => run(process.execPath, [cli, "rename-project", oldId, newId], local),
     savedFiles, noSideEffects, noProbesOrFallback,
     remoteProbes: () => readFileSync(remoteProbes, "utf8").trim().split("\n").map(JSON.parse),
     other: (operation, params, project) => invoke(operation, params, project, { ...client, FIXTURE_HERDR_STATE: otherStateFile }),
@@ -437,6 +444,234 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
     assert.ok(!Object.hasOwn(body, "folder") && !Object.hasOwn(body, "machine"), JSON.stringify(body));
   }
   f.noSideEffects();
+});
+
+test("430-R4 Herdr adapter resolves an explicit canonical checkout inside its old configured project", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t);
+  await f.renameProject("alpha", "ap");
+  const resolve = (project, systemId, configured) => f.invoke("creation.resolve", { project, systemId }, configured);
+  const beta = { ...f.betaRow, machine: null };
+  ok(await resolve("beta", beta.systemId, "beta"), beta);
+  denied(await resolve("beta", beta.systemId, "alpha"));
+  ok(await resolve("ap", f.alphaRow.systemId, "alpha"), { ...f.alphaRow, project: "ap", machine: null });
+});
+
+function herdrClients(f) {
+  const context = vm.createContext({});
+  const config = { command: adapter, args: [], url: f.tls.url, project: "alpha" };
+  const api = {
+    async exec(file, args) {
+      assert.equal(file, adapter);
+      const { url, operation, params, project } = JSON.parse(args.at(-1));
+      assert.equal(url, f.tls.url);
+      const reply = await f.invoke(operation, params, project);
+      return { code: 0, stdout: JSON.stringify(reply) };
+    },
+    closeOverlay() {},
+    hc() {},
+    layout: () => ({
+      spaces: { content: { mod: "waystation-creations", props: { part: "spaces", waystationService: config } } },
+      sidebar: {}, wick: {},
+    }),
+    machines() { return []; },
+    openOverlay() {},
+    window() { return { platform: "linux" }; },
+  };
+  const stubs = new Map(Object.entries({
+    herdr: api,
+    "gpui-kit": { div() {} },
+    "gpui-base": { Button: {}, h_flex() {}, ScrollHandle: { new: () => ({}) }, TextView: {}, v_flex() {} },
+    "./sidebar.js": { findNode: (root, id) => root[id], PANEL_HEADER: 26, sectionIcon() {}, sectionTitle() {}, SidebarPanelHeight: class {} },
+    "./menus.js": { icon() {} },
+    "./observations.js": { displayText: (text) => text },
+  }));
+  const modules = new Map();
+  function moduleFor(name) {
+    if (modules.has(name)) return modules.get(name);
+    const exports = stubs.get(name);
+    let mod;
+    if (exports) {
+      mod = new vm.SyntheticModule(Object.keys(exports), function () {
+        for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+      }, { context });
+    } else {
+      assert.match(name, /^\.\/(?:creation-cli|wick-cli|wick-sidebar|observation-cli)\.js$/);
+      const source = new URL(`../herdr/mods/waystation-creations/${name.slice(2)}`, import.meta.url);
+      mod = new vm.SourceTextModule(readFileSync(source, "utf8"), { context, identifier: source.href });
+    }
+    modules.set(name, mod);
+    return mod;
+  }
+  return {
+    config, current: () => true,
+    async load(name) {
+      const mod = moduleFor(`./${name}.js`);
+      if (mod.status === "unlinked") await mod.link(moduleFor);
+      if (mod.status === "linked") await mod.evaluate();
+      return mod.namespace;
+    },
+  };
+}
+
+test("430-R4 Herdr creation client uses canonical inventory and checkout with an old configured project", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t);
+  const host = herdrClients(f);
+  const { registeredProjects, serviceRequest, creationClient } = await host.load("creation-cli");
+  const service = host.config;
+  const current = () => true;
+  const ask = serviceRequest(service, current);
+  const client = creationClient(service, current);
+  assert.deepEqual(Array.from(await registeredProjects(service, ask)), ["alpha"]);
+
+  await f.renameProject("alpha", "ap");
+  assert.deepEqual(Array.from(await registeredProjects(service, ask)), ["ap"]);
+  const rows = Array.from((await client.list()).values(), (row) => ({ ...row }));
+  assert.deepEqual(rows.sort((a, b) => a.systemId.localeCompare(b.systemId)),
+    [{ ...f.alphaRow, project: "ap" }, { ...f.remoteRow, project: "ap" }]);
+  const local = rows.find(({ systemId }) => systemId === f.alphaRow.systemId);
+  assert.deepEqual({ ...await client.resolve(local) }, { ...local, machine: null });
+  await assert.rejects(client.resolve(f.betaRow));
+});
+
+test("430-R4 Herdr resolves a cached checkout after rename without a follow-up inventory request", { timeout: 45000 }, async (t) => {
+  const f = await fixture(t);
+  const host = herdrClients(f);
+  const { creationClient } = await host.load("creation-cli");
+  const { project: pinnedProject, ...unpinnedConfig } = host.config;
+  const unpinned = creationClient(unpinnedConfig, host.current);
+  const pinned = creationClient(host.config, host.current);
+  const cached = Array.from((await unpinned.list()).values()).find(({ project, systemId }) =>
+    project === pinnedProject && systemId === f.alphaRow.systemId);
+  assert.deepEqual({ ...cached }, f.alphaRow);
+  await f.renameProject("alpha", "ap");
+
+  for (const [scope, client] of [["unpinned", unpinned], ["pinned", pinned]]) {
+    await t.test(scope, async () => {
+      const from = f.requests.length;
+      try {
+        assert.deepEqual({ ...await client.resolve(cached) }, { ...f.alphaRow, project: "ap", machine: null });
+      } finally {
+        assert.deepEqual(f.requests.slice(from), [{
+          method: "POST", path: "/v1/creation/resolve",
+          body: { project: "alpha", systemId: f.alphaRow.systemId, folder: f.alphaRow.folder },
+        }], "the adapter's verified resolve must be the only authority request");
+      }
+    });
+  }
+});
+
+test("430-R4 Herdr Wick and Observation clients keep canonical requests within the old configured scope", { timeout: 60000 }, async (t) => {
+  const f = await fixture(t, { observationWrite: true });
+  const wickState = join(dirname(f.store), `.${basename(f.store)}.wick`);
+  mkdirSync(wickState, { mode: 0o700 });
+  const epoch = readStoreEpoch(f.store);
+  const seed = (project, status, name) => withStoreLock(f.store, () =>
+    runIssueOperationLocked(f.store, "create", { project, type: "task", status, name }));
+  function recommendation(project) {
+    const task = seed(project, "open", `${project} task`);
+    const text = `Start with ${task.id}.`;
+    writeFileSync(join(wickState, `${project}.json`), JSON.stringify({
+      version: 1, epoch, answer: { fingerprint: "0".repeat(64), text }, attempt: null,
+    }), { mode: 0o600 });
+    return { task, text, note: seed(project, "observation", `${project} observation`) };
+  }
+  const alpha = recommendation("alpha");
+  const beta = recommendation("beta");
+  const taskId = alpha.task.id.replace(/^alpha-/, "ap-");
+  const noteId = alpha.note.id.replace(/^alpha-/, "ap-");
+  await f.renameProject("alpha", "ap");
+
+  const host = herdrClients(f);
+  const { wickClient } = await host.load("wick-cli");
+  const { observationClient } = await host.load("observation-cli");
+  const wick = wickClient(host.config, host.current);
+  const observation = observationClient(host.config, host.current);
+  const direct = (operation, params, configured = "alpha") => f.invoke(operation, params, configured);
+
+  await t.test("direct adapter dispatch accepts ap and excludes an independently registered beta", async (t) => {
+    for (const [operation, selected, foreign] of [
+      ["wick.latest", { project: "ap" }, { project: "beta" }],
+      ["wick.issue", { project: "ap", id: taskId }, { project: "beta", id: beta.task.id }],
+      ["observation.list", { project: "ap" }, { project: "beta" }],
+      ["observation.get", { project: "ap", id: noteId }, { project: "beta", id: beta.note.id }],
+    ]) {
+      await t.test(operation, async () => {
+        const canonical = await direct(operation, selected, "ap");
+        assert.equal(canonical.ok, true, JSON.stringify(canonical));
+        const unrelated = await direct(operation, foreign, "beta");
+        assert.equal(unrelated.ok, true, JSON.stringify(unrelated));
+        denied(await direct(operation, foreign));
+        assert.deepEqual(await direct(operation, selected), canonical);
+      });
+    }
+  });
+
+  await t.test("Wick latest returns the saved recommendation and canonical link", async () => {
+    await assert.rejects(wick.latest("beta"));
+    const answer = await wick.latest("ap");
+    assert.equal(answer?.text, alpha.text);
+    assert.deepEqual(Array.from(answer.issueIds), [taskId]);
+  });
+
+  await t.test("Wick issue details accept the canonical link", async () => {
+    await assert.rejects(wick.issue("beta", beta.task.id));
+    const issue = await wick.issue("ap", taskId);
+    assert.equal(issue.id, taskId);
+    assert.equal(issue.name, alpha.task.name);
+  });
+
+  await t.test("Observation overview returns only the canonical project's row", async () => {
+    const expected = { id: noteId, project: "ap", name: alpha.note.name };
+    const directOverview = await direct("observation.overview", {});
+    assert.equal(directOverview.ok, true, JSON.stringify(directOverview));
+    assert.equal(directOverview.result.total, 1);
+    assert.deepEqual(directOverview.result.observations.map(({ revision, status, ...row }) => row), [expected]);
+    const overview = await observation.overview();
+    assert.equal(overview.total, 1);
+    assert.deepEqual(Array.from(overview.rows, ({ revision, ...row }) => row), [expected]);
+  });
+
+  await t.test("Observation list and detail accept the canonical project", async () => {
+    await assert.rejects(observation.list("beta"));
+    await assert.rejects(observation.get("beta", beta.note.id));
+    const list = Array.from(await observation.list("ap"), (row) => ({ ...row }));
+    assert.deepEqual(list.map(({ revision, ...row }) => row), [{ id: noteId, name: alpha.note.name }]);
+    assert.deepEqual({ ...await observation.get("ap", noteId) }, list[0]);
+  });
+
+  await t.test("Observation writes work in the canonical project without permitting unrelated writes", async () => {
+    await assert.rejects(observation.create("beta", "Must not be saved"));
+    await assert.rejects(observation.patch("beta", beta.note, "Must not change"));
+    const foreign = await direct("observation.list", { project: "beta" }, "beta");
+    assert.equal(foreign.ok, true, JSON.stringify(foreign));
+    assert.deepEqual(foreign.result.observations.map(({ id, name }) => ({ id, name })),
+      [{ id: beta.note.id, name: beta.note.name }]);
+
+    const created = await observation.create("ap", "Created after rename");
+    assert.match(created.id, /^ap-/);
+    const updated = await observation.patch("ap", created, "Edited after rename");
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.name, "Edited after rename");
+    assert.notEqual(updated.revision, created.revision);
+  });
+
+  await t.test("Wick detail overlay opens the canonical recommendation without revealing beta", async () => {
+    const { WickDetail } = await host.load("wick-sidebar");
+    async function open(project) {
+      const pending = [];
+      const cx = {
+        focus_handle: () => ({}),
+        notify() {},
+        spawn: (work) => pending.push(work(cx)),
+        timer: { every: () => ({ cancel() {} }) },
+      };
+      const detail = new WickDetail({ project, overlay: "fixture", waystationService: host.config }, cx);
+      await Promise.all(pending);
+      return detail.answer;
+    }
+    assert.equal(await open("beta"), undefined);
+    assert.equal((await open("ap"))?.text, alpha.text);
+  });
 });
 
 test("the creation authority treats folders as record keys and does not inspect them", { timeout: 30000 }, async (t) => {

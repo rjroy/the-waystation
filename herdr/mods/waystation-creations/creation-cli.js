@@ -92,6 +92,11 @@ export function sameService(a, b) {
 export const scopedProject = (service, project) => projectSlug(project) &&
   (service.project === undefined || service.project === project);
 
+const selectorBinding = Symbol("verified selector binding");
+export const matchesServiceIssue = (result, id) => result?.id === id || result?.[selectorBinding]?.id === id;
+export const matchesServiceProject = (result, actual, project) => projectSlug(actual) &&
+  (actual === project || (result?.[selectorBinding]?.canonicalProject === actual && result[selectorBinding].project === project));
+
 export class ServiceRejection extends Error {
   constructor(operation, code) {
     super(`Waystation rejected ${operation}.`);
@@ -118,21 +123,49 @@ export function serviceRequest(service, current) {
         typeof reply.error.message === "string" && reply.error.message) {
       throw new ServiceRejection(operation, reply.error.code);
     }
-    if (output?.code === 0 && reply?.ok === true && Object.hasOwn(reply, "result")) return reply.result;
+    if (output?.code === 0 && reply?.ok === true && Object.hasOwn(reply, "result")) {
+      const { result, requestedProject, requestedIssueId } = reply;
+      const canonicalProject = result?.project ?? (operation === "observation.list" ? result?.observations?.[0]?.project : undefined);
+      if ((requestedProject !== undefined && (requestedProject !== params.project || !projectSlug(requestedProject) ||
+            !projectSlug(canonicalProject) || requestedProject === canonicalProject)) ||
+          (requestedIssueId !== undefined && (requestedIssueId !== params.id || !issueId(requestedIssueId) ||
+            !issueId(result?.id) || requestedIssueId === result.id))) {
+        throw new ServiceUnconfirmed(`Invalid selector binding for ${operation}.`);
+      }
+      if (requestedProject !== undefined || requestedIssueId !== undefined) Object.defineProperty(result, selectorBinding, {
+        value: { project: requestedProject, canonicalProject, id: requestedIssueId },
+      });
+      return result;
+    }
     throw new ServiceUnconfirmed(`No valid reply for ${operation}.`);
   };
 }
 
 export async function registeredProjects(service, ask) {
-  const { projects } = await ask("projects.list");
+  const { projects, configuredProject } = await ask("projects.list");
   if (!Array.isArray(projects) || !projects.every(projectSlug) || new Set(projects).size !== projects.length) {
     throw new Error("Invalid registered project list.");
   }
-  return projects.filter(project => scopedProject(service, project));
+  if (service.project === undefined) return projects;
+  // Legacy inventories may list other projects. They only prove an exact pin;
+  // a renamed pin requires a single result and the adapter's verified binding.
+  if (projects.includes(service.project)) return [service.project];
+  if (projects.length !== 1 || configuredProject !== service.project) throw new Error("Invalid scoped project list.");
+  return Object.defineProperty(projects, selectorBinding, { value: { project: configuredProject, canonicalProject: projects[0] } });
 }
+
+export function registeredProject(projects, project) {
+  if (projects?.includes(project)) return project;
+  const binding = projects?.[selectorBinding];
+  return binding && binding.project === project ? binding.canonicalProject : undefined;
+}
+
+export const allowsScopedProject = async (service, ask, project) => projectSlug(project) &&
+  (scopedProject(service, project) || (await registeredProjects(service, ask)).includes(project));
 
 export function creationClient(service, current) {
   const ask = serviceRequest(service, current);
+  const allowsProject = project => allowsScopedProject(service, ask, project);
   const target = (folder, { machine, systemId }) => {
     if (!safeId(systemId) || (machine !== null && !safeId(machine)) || !folderOn(folder, machine)) {
       throw new Error("Invalid checkout target.");
@@ -145,9 +178,13 @@ export function creationClient(service, current) {
       if (!Array.isArray(data?.checkouts)) throw new Error("Invalid checkout list.");
       const rows = new Map();
       const exact = new Set();
+      let registered;
       for (const value of data.checkouts) {
         const row = checkout(value);
-        if (!scopedProject(service, row.project)) throw new Error("Invalid checkout scope.");
+        if (!scopedProject(service, row.project)) {
+          registered ??= await registeredProjects(service, ask);
+          if (!registered.includes(row.project)) throw new Error("Invalid checkout scope.");
+        }
         const literal = JSON.stringify([row.project, row.systemId, row.folder]);
         if (exact.has(literal)) throw new Error("Duplicate checkout.");
         exact.add(literal);
@@ -158,7 +195,7 @@ export function creationClient(service, current) {
     },
     async remember(folder, route) {
       const row = checkout(await ask("creation.remember", target(folder, route), { timeout: 45_000, write: true }));
-      if (!current() || !scopedProject(service, row.project) || row.systemId !== route.systemId ||
+      if (!current() || !await allowsProject(row.project) || row.systemId !== route.systemId ||
           !folderOn(row.folder, route.machine) || storedFolderKey(row.folder) !== storedFolderKey(folder)) {
         throw new Error("Incorrect remembered directory.");
       }
@@ -166,20 +203,22 @@ export function creationClient(service, current) {
     },
     async resolve(linked) {
       const { project, systemId, folder } = linked;
-      if (!scopedProject(service, project) || !safeId(systemId) || !absoluteFolder(folder)) {
+      if (!safeId(systemId) || !absoluteFolder(folder) ||
+          (!scopedProject(service, project) && !await allowsProject(project))) {
         throw new Error("Invalid checkout target.");
       }
       const data = await ask("creation.resolve", { project, systemId, folder }, { timeout: 45_000 });
       const row = checkout(data);
-      if (checkoutKey(row) !== checkoutKey(linked) ||
+      if (!matchesServiceProject(data, row.project, project) ||
+          checkoutKey(row) !== checkoutKey({ ...linked, project: row.project }) ||
           (data.machine !== null && !safeId(data.machine)) || !folderOn(row.folder, data.machine)) {
         throw new Error("Checkout changed.");
       }
-      return { ...linked, machine: data.machine };
+      return { ...linked, project: row.project, machine: data.machine };
     },
     async identify(folder, route, timeout = 2_000) {
       const { project } = await ask("creation.identify", target(folder, route), { timeout });
-      if (!scopedProject(service, project)) throw new Error("Invalid checkout identity.");
+      if (!await allowsProject(project)) throw new Error("Invalid checkout identity.");
       return project;
     },
   };

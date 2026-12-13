@@ -103,6 +103,7 @@ export function setupProjects(store) {
     // working-tree root to anchor AGENTS.md.
     const root = basename(record.common) === ".git" ? dirname(record.common) : record.common;
     const target = join(root, "AGENTS.md");
-    console.log(`${record.slug}: ${writeAgentsBlock(target)} ${target}`);
+    const label = record.name && record.name !== record.slug ? `${record.name} (${record.slug})` : record.slug;
+    console.log(`${label}: ${writeAgentsBlock(target)} ${target}`);
   }
 }

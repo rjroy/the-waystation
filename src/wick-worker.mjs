@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { readStoreEpoch } from "./store-init.mjs";
 import { projectRecords, readIssueRecordLocked, readIssues } from "./work-query.mjs";
+import { resolveIssueId } from "./project-records.mjs";
 import { workIssueDetail } from "./work-view.mjs";
 
 const intervalDefault = 15_000;
@@ -176,21 +177,31 @@ export function reconcileWickLocked(store, operation, request) {
   return status;
 }
 
-function linkedIds(text, findIssue, project) {
+function linkedIds(text, findIssue, project, projects) {
   const candidates = text.match(/(?<![a-z0-9_.-])[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*(?![a-z0-9_-]|\.[a-z0-9])/gi) ?? [];
-  return [...new Set(candidates)].filter((id) => belongs(findIssue(id), project));
+  return [...new Set(candidates.map((id) => resolveIssueId(projects, id)))].filter((id) => belongs(findIssue(id), project));
 }
 
 // Resolve links at read time so transfers and changes in authority never leave
 // behind a live link to a record which now belongs to another project.
 export function wickReadLocked(store, project, projects, { id, enabled, epoch, latestIssueCreatedAt, records }) {
   const state = readState(store, project, epoch);
+  // The canonical slug changes the work fingerprint, so an in-flight answer
+  // is discarded. The last completed answer can still resolve its links.
+  let completed = state.answer;
+  if (!completed) {
+    const aliases = projects.find(({ slug }) => slug === project)?.aliases ?? [];
+    for (const alias of [...aliases].reverse()) {
+      completed = readState(store, alias, epoch).answer;
+      if (completed) break;
+    }
+  }
   let answer = null;
-  if (state.answer) {
+  if (completed) {
     if (id !== undefined && !records) records = readIssues(store, projects);
     const slugs = new Set(projects.map(({ slug }) => slug));
     const findIssue = records ? (id) => records.get(id) : (id) => readIssueRecordLocked(store, id, slugs);
-    answer = { text: state.answer.text, issueIds: linkedIds(state.answer.text, findIssue, project) };
+    answer = { text: completed.text, issueIds: linkedIds(completed.text, findIssue, project, projects) };
   }
   if (id !== undefined) {
     if (!answer?.issueIds.includes(id)) return null;

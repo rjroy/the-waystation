@@ -228,7 +228,8 @@ function registerIssueTools(editor, execute) {
 function renderWork(work) {
   if (work.project === null) return "No linked Waystation project for this session.";
   const line = (item) => `- ${item.id}${item.priority ? ` ${item.priority}` : ""} ${item.name}${item.blocked ? " [Blocked]" : ""}`;
-  return `Project: ${work.project}\n\nIn progress:\n${work.inProgress.map(line).join("\n") || "(none)"}\n\nReady:\n${work.ready.map(line).join("\n") || "(none)"}`;
+  const project = work.projectName ? `${work.projectName} (${work.project})` : work.project;
+  return `Project: ${project}\n\nIn progress:\n${work.inProgress.map(line).join("\n") || "(none)"}\n\nReady:\n${work.ready.map(line).join("\n") || "(none)"}`;
 }
 
 async function sessionWork(ctx, options, { sessionID, signal }) {
@@ -332,8 +333,7 @@ export default Plugin.define({
       // A configured project may narrow this scope but cannot substitute for
       // the checkout's registered repository when issuing a Wick session.
       const { WAYSTATION_PROJECT: configuredProject, ...byRepository } = current;
-      const work = await serviceWork(byRepository, signal, repository);
-      if (configuredProject && configuredProject !== work.project) return null;
+      const work = await serviceWork(byRepository, signal, repository, { expectedProject: configuredProject });
       if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
           repositoryForLocation(directory) !== repository) return null;
       return work.project;

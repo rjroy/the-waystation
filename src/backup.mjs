@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { issueIdPattern, parseIssuedIds, validateControlRecords, withStoreLock } from "./store-init.mjs";
 import { resolveStore } from "./store-config.mjs";
+import { readProjects, resolveIssueId } from "./project-records.mjs";
 
 function fail(message) { throw new Error(message); }
 
@@ -37,10 +38,10 @@ function verifyCheckout(store) {
 }
 
 // The append-only ID invariant: every ID ever committed to the ledger on the
-// current branch must still be issued in the live ledger. Git history is the
+// current branch must still be issued under its canonical ID. Git history is the
 // evidence store, so this is a plain log walk; a rolled-back or reverted
 // checkpoint is detected the same way a private-ref ancestry walk detected it.
-export function assertAllocatorContinuity(store, issued) {
+export function assertAllocatorContinuity(store, issued, projects) {
   if (typeof store !== "string" || !isAbsolute(store)) fail("Store path must be absolute");
   if (basename(store) !== "data") return;
   // Only a checkout's top-level data directory can own a managed backup.
@@ -71,8 +72,12 @@ export function assertAllocatorContinuity(store, issued) {
     const text = result.stdout;
     if (seen.has(text)) continue;
     seen.add(text);
+    const mapped = new Set();
     for (const id of parseIssuedIds(text)) {
-      if (!issued.has(id)) fail(`Allocator ledger rollback: missing issued ID ${id}`);
+      const canonical = resolveIssueId(projects, id);
+      if (!issued.has(canonical)) fail(`Allocator ledger rollback: missing issued ID ${id}`);
+      if (mapped.has(canonical)) fail(`Allocator ledger conflict: distinct issued IDs map to ${canonical}`);
+      mapped.add(canonical);
     }
   }
 }
@@ -83,6 +88,10 @@ function checkpoint(store) {
   const cwd = verifyCheckout(store);
   validateControlRecords(store);
   const issued = new Set(parseIssuedIds(readFileSync(join(store, "issued-ids.md"), "utf8")));
+  const projects = readProjects(join(store, "projects"));
+  for (const id of issued) {
+    if (resolveIssueId(projects, id) !== id) fail(`Noncanonical issued ID in ledger: ${id}`);
+  }
   // Every issue file must carry its ledger reservation.
   const issues = join(store, "issues");
   try {
@@ -93,7 +102,7 @@ function checkpoint(store) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  assertAllocatorContinuity(store, issued);
+  assertAllocatorContinuity(store, issued, projects);
   git(["add", "--all", "--", "data"], { cwd });
   // An ignored data directory would make every checkpoint a silent no-op.
   const tracked = spawnSync("git", ["ls-files", "--error-unmatch", "--", "data/issued-ids.md"], { cwd, env: gitEnv });

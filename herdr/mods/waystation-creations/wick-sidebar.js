@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
 import { closeOverlay, layout, openOverlay, window } from "herdr";
-import { layoutService, sameService, scopedProject, supportedPlatform } from "./creation-cli.js";
+import { layoutService, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
 import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
@@ -214,7 +214,8 @@ export class WickDetail {
     this.scrollFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     const authority = layoutService();
-    if (!authority || !scopedProject(authority, this.project) || !sameService(authority, options.waystationService)) return;
+    // The client verifies the project (including an alias) before loading data.
+    if (!authority || !projectSlug(this.project) || !sameService(authority, options.waystationService)) return;
     this.authority = authority;
     this.cli = wickClient(authority, () => this.current());
     this.timer = cx.timer.every(1_000, cx => {

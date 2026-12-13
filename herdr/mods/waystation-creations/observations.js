@@ -1,6 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, setShared, shared } from "herdr";
+import { registeredProject } from "./creation-cli.js";
 import { ObservationConflict, ObservationRefusal, ObservationUnknown, observationTarget, singleLine } from "./observation-cli.js";
 
 const SAVE = "Save observation";
@@ -131,13 +132,17 @@ export class Observations {
       if (projects && this.target) {
         const { project, id } = this.target;
         this.target = null;
-        if (projects.includes(project)) this.selectProject(project, cx, id);
+        const canonical = registeredProject(projects, project);
+        if (canonical) this.selectProject(canonical, cx, id);
         else {
           this.targetError = "This observation’s Creation is no longer registered.";
           cx.notify();
         }
-      } else if (projects?.includes(defaultProject)) this.selectProject(defaultProject, cx);
-      else cx.notify();
+      } else {
+        const canonical = registeredProject(projects, defaultProject);
+        if (canonical) this.selectProject(canonical, cx);
+        else cx.notify();
+      }
     });
   }
 
@@ -211,6 +216,7 @@ export class Observations {
       try {
         const row = await this.cli.get(scope.project, id);
         if (!this.current(scope, detail)) return;
+        detail.id = row.id;
         detail.record = row;
         detail.conflict = false;
         detail.reviewed = keepDraft;

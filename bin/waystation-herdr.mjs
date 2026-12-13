@@ -43,27 +43,29 @@ function parseRequest(args) {
         (Object.hasOwn(params, "status") && !["open", "closed"].includes(params.status))))) {
     throw new Error("Invalid operation parameters.");
   }
-  if (project !== undefined && params.project !== undefined && project !== params.project) {
-    throw new Error("The requested project does not match the configured scope.");
-  }
   return request;
 }
 
-function serviceEnvironment({ url, project, params, operation }) {
+function serviceEnvironment({ url, project, operation, params }) {
   if (!nonempty(url) || (project !== undefined && !nonempty(project))) {
     throw new Error("An explicit HTTPS origin and, if provided, a project slug are required.");
   }
   // Do not inherit Waystation mode, transport, or project from the launching process.
-  const env = { WAYSTATION_URL: url, WAYSTATION_PROJECT: project };
-  if (operation.startsWith("observation.") && params.project !== undefined) {
-    env.WAYSTATION_PROJECT = params.project;
-  }
+  const env = { WAYSTATION_URL: url, WAYSTATION_PROJECT:
+    project ?? (operation.startsWith("observation.") ? params.project : undefined) };
   requireServiceConfig(env);
   return env;
 }
 
 async function dispatch(operation, params, env) {
-  if (operation === "projects.list") return serviceObservation("projects", params, env);
+  if (operation === "projects.list") {
+    const inventory = await serviceObservation("projects", params, env);
+    const configuredProject = env.WAYSTATION_PROJECT;
+    // The service client has verified that this canonical project belongs to
+    // the configured selector. Carry that binding across the adapter boundary.
+    return configuredProject && inventory.projects[0] !== configuredProject
+      ? { ...inventory, configuredProject } : inventory;
+  }
   const [resource, action] = operation.split(".");
   if (resource === "creation") return creationRequest(action, params, env);
   if (resource === "observation") return serviceObservation(action, params, env);
@@ -78,7 +80,15 @@ async function reply(args) {
   try { env = serviceEnvironment(request); }
   catch (error) { return failure("invalid_configuration", error.message); }
   try {
-    return { ok: true, result: await dispatch(request.operation, request.params, env) };
+    const result = await dispatch(request.operation, request.params, env);
+    // The service client verified these aliases against the authority. Carry
+    // the requested reference alongside a changed reply for the Herdr consumer.
+    const { id, project } = request.params;
+    const resolvedProject = result.project ?? (request.operation === "observation.list" ? result.observations[0]?.project : undefined);
+    return { ok: true, result,
+      ...(id && result.id !== id ? { requestedIssueId: id } : {}),
+      ...(project && resolvedProject && resolvedProject !== project ? { requestedProject: project } : {}),
+    };
   } catch (error) {
     switch (error?.code) {
       case "ECONNREFUSED":
@@ -90,6 +100,8 @@ async function reply(args) {
       case "project_unregistered":
       case "project_unavailable":
         return failure("unregistered", "No registered project is available for this request.");
+      case "scope_unverified":
+        return failure(error.code, "The observation write was not sent because its project scope could not be verified.");
       case "body_too_large":
         return failure("request_too_large", "The request exceeds the Waystation service size limit.");
       case "observation_unavailable":

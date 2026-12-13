@@ -280,7 +280,15 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
       else failure(reply, "service_error");
     }
 
-    failure(await invoke({ ...request, project: "beta" }, env));
+    // The authority must verify that the explicit and configured selectors
+    // refer to the same project. A valid HTTP 200 answer alone is not proof.
+    latestResponse = {
+      ...latest,
+      answer: { text: "Unverified fixture recommendation", issueIds: ["alpha-1"] },
+    };
+    const unverified = await invoke({ ...request, project: "beta" }, env);
+    failure(unverified, "service_error");
+    assert.doesNotMatch(JSON.stringify(unverified), /Unverified fixture recommendation|alpha-1/);
     failure(await invoke({ ...request, params: {} }, env));
     for (const invalidUrl of [undefined, url.replace("https:", "http:"), `${url}/path`, `${url}?q=1`,
       `${url}#fragment`, url.replace("://", "://user:pass@")]) {
@@ -295,6 +303,7 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
       readLatest,
       { method: "POST", path: "/v1/wick/issue", body: { project: "alpha", id: issue.id }, wickFields: undefined },
       ...timestampCases.map(() => readLatest),
+      { ...readLatest, body: { project: "alpha", expectedProject: "beta" } },
     ]);
   });
 
