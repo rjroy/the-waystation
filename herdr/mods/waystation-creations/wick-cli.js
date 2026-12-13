@@ -18,7 +18,7 @@ export function wickClient(service, current) {
       if (typeof text !== "string" || !text.trim() || !Array.isArray(issueIds) || !issueIds.every(issueId)) {
         throw new Error("Invalid Wick answer.");
       }
-      return { text, issueIds: [...new Set(issueIds)], latestIssueCreatedAt };
+      return { text, issueIds: [...new Set(issueIds)], latestIssueCreatedAt, project: result.project };
     },
     async issue(project, id) {
       if (!issueId(id) || !await allowsScopedProject(service, ask, project)) throw new Error("Invalid Wick target.");

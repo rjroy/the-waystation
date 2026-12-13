@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -595,15 +596,22 @@ function herdrClients(f) {
       spaces: { content: { mod: "waystation-creations", props: { part: "spaces", waystationService: config } } },
       sidebar: {}, wick: {},
     }),
+    layoutOptions: () => ({}),
     machines() { return []; },
     openOverlay() {},
+    shared: () => null,
+    setShared() { assert.fail("The client and detail overlay must not publish shared state"); },
     window() { return { platform: "linux" }; },
   };
   const stubs = new Map(Object.entries({
     herdr: api,
+    crypto: { createHash },
     "gpui-kit": { div() {} },
     "gpui-base": { Button: {}, h_flex() {}, ScrollHandle: { new: () => ({}) }, TextView: {}, v_flex() {} },
-    "./sidebar.js": { findNode: (root, id) => root[id], PANEL_HEADER: 26, sectionIcon() {}, sectionTitle() {}, SidebarPanelHeight: class {} },
+    "./sidebar.js": {
+      findNode: (root, id) => root[id], PANEL_HEADER: 26, previewArt() {}, previewArtSlot() {},
+      sectionIcon() {}, sectionTitle() {}, SidebarPanelHeight: class {},
+    },
     "./menus.js": { icon() {} },
     "./observations.js": { displayText: (text) => text },
   }));
@@ -617,7 +625,7 @@ function herdrClients(f) {
         for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
       }, { context });
     } else {
-      assert.match(name, /^\.\/(?:creation-cli|wick-cli|wick-sidebar|observation-cli)\.js$/);
+      assert.match(name, /^\.\/(?:cached-icons|creation-cli|wick-cli|wick-sidebar|observation-cli)\.js$/);
       const source = new URL(`../herdr/mods/waystation-creations/${name.slice(2)}`, import.meta.url);
       mod = new vm.SourceTextModule(readFileSync(source, "utf8"), { context, identifier: source.href });
     }

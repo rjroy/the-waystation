@@ -73,7 +73,7 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 
 function makeElement() {
   const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
-    boxSize: null,
+    boxSize: null, borderWidth: null, borderColor: null,
     tabStop: false, focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
@@ -92,6 +92,9 @@ function makeElement() {
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
         if (key === "size") target.boxSize = args[0];
+        if (key === "border") target.borderWidth = args[0];
+        if (key === "border_1") target.borderWidth = 1;
+        if (key === "border_color") target.borderColor = args[0];
         if (key === "selectable") target.isSelectable = args[0] ?? true;
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
@@ -201,11 +204,20 @@ async function host(state, target = mod) {
     theme: () => new Proxy({}, { get: (_, key) => String(key) }),
     checking: () => isCreations && !state.liveCreations,
     focused: () => state.focused ?? null,
-    shared: key => state.shared?.[key] ?? null,
+    // `shared` persists JSON values across mods. Each read crosses into the
+    // view's runtime by value, not by JS reference.
+    shared: key => JSON.parse(JSON.stringify(state.shared?.[key] ?? null)),
     window: () => state.window === undefined ? { platform: "linux", active: true, visible: true } : state.window,
     run: (command, args) => calls.push({ command, args }),
     setAgentOrder: order => state.onAgentOrder?.([...order]),
-    setShared: (key, value) => state.onSharedWrite?.(key, value) ?? null,
+    setShared: (key, value) => {
+      const published = JSON.parse(JSON.stringify(value ?? null));
+      (state.shared ??= {})[key] = published;
+      state.onSharedWrite?.(key, published);
+      // Tests explicitly render affected views after writes, as Herdr does
+      // when shared state changes.
+      return null;
+    },
     closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
@@ -1233,7 +1245,7 @@ test("Multiline core observation opens read-only and can be closed without rewri
 async function creationsHost({
   service = linuxService, checkouts = [], remote = [], known, resolveCheckout, rememberCheckout, identifyCheckout,
   window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [], projectNames,
-  layoutOptions = { space_marks: "letter" }, readTextFile, writeTextFile,
+  layoutOptions = { space_marks: "letter" }, shared, readTextFile, writeTextFile,
 } = {}) {
   const invocations = [];
   const configured = withService(service);
@@ -1261,7 +1273,7 @@ async function creationsHost({
     agents: [], terminals: [], panes: [],
     spaces: [nativeSpace("Ordinary shell", "/scratch"), ...initialSpaces],
     machines: [{ name: null, layout: "ready" }, ...remote.map(({ name }) => ({ name, layout: "ready" }))],
-    remote, window, now, storage, layoutOptions, readTextFile, writeTextFile,
+    remote, window, now, storage, layoutOptions, shared, readTextFile, writeTextFile,
     hc: args => {
       switch ([...args].filter(arg => arg !== "--json").join(" ")) {
         case "server status": return json({ core: { id: localId, name: "workstation" } });
@@ -2762,7 +2774,7 @@ const orchardIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="
 
 async function projectMarkHost(readIcon, spaceMarks, {
   failStage = () => false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
-  identifyError = () => null, remote, known, rememberCheckout, onMachineList,
+  identifyError = () => null, remote, known, rememberCheckout, onMachineList, shared = {},
 } = {}) {
   const reads = [];
   const writes = [];
@@ -2781,6 +2793,7 @@ async function projectMarkHost(readIcon, spaceMarks, {
     },
     initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, machine, { name: "Shell identity" })] : [],
     resolveCheckout: () => serviceResult({ ...checkout, machine }),
+    shared: Object.assign(shared, { "space.colors": { "marked-id": "ansi5" } }),
     layoutOptions: spaceMarks === undefined ? {} : { space_marks: spaceMarks },
     readTextFile(path, options) {
       if (path !== orchardIconPath) return files.get(path) ?? null;
@@ -2794,7 +2807,6 @@ async function projectMarkHost(readIcon, spaceMarks, {
       return null;
     },
   });
-  h.state.shared = { "space.colors": { "marked-id": "ansi5" } };
   return { ...h, reads, writes, files };
 }
 
@@ -2837,6 +2849,246 @@ function foldProjectMarks(h) {
   sidebar.size.px = sidebar.min;
   h.state.layout = rail;
 }
+
+const cachedProjects = [
+  { project: "orchard", observation: "Check the fallen branch", recommendation: "Inspect the young grafts." },
+  { project: "mill", observation: "Check the loose hinge", recommendation: "Compare the grain samples." },
+];
+const sharedDisplayName = "Fruit Archive";
+const activityProgramIcon = "icons/fixture-agent.svg";
+const cachedActivity = [
+  ["Blocked graft check", "blocked"],
+  ["Unread graft result", "done"],
+  ["Working on grafts", "working"],
+  ["Pinned graft follow-up", "idle"],
+];
+
+async function cachedIconViews() {
+  const shared = { layout: "waystation" };
+  const configured = withService(linuxService);
+  const wick = find(configured, "wick");
+  wick.size.px = wick.min + 100;
+  const agents = [
+    ...cachedActivity.map(([title, status], i) => ({
+      ...agent(`graft-${i}`, status, title, "Old pane label"),
+      space: "marked-id", pinned: status === "idle",
+    })),
+    { ...agent("another-pane", "done", "Same display name", "Shell identity"), space: "other-id" },
+    { ...agent("other-machine/pane", "done", "Same Space ID elsewhere", "Shell identity"), space: "marked-id" },
+  ].map(row => ({ ...row, program: { ...program, icon: activityProgramIcon } }));
+  const io = [];
+  const invocations = [];
+  let source = orchardIcon;
+  let creation;
+  const panels = await Promise.all(["observations", "wick", "agents"].map(async id => {
+    const { mod, props } = find(configured, id).content;
+    const state = {
+      shared, layout: structuredClone(configured), liveCreations: true, creationProps: props,
+      agents, terminals: [],
+      spaces: [
+        nativeSpace("marked-id", repo.folder, null, { name: "Shell identity" }),
+        nativeSpace("other-id", "/scratch", null, { name: "Shell identity" }),
+        nativeSpace("marked-id", repo.folder, "other-machine", { name: "Shell identity" }),
+      ],
+      machines: [{ name: null, layout: "ready" }, { name: "other-machine", layout: "ready" }],
+      hc(args) { io.push([id, "hc", [...args]]); },
+      readTextFile(path) {
+        io.push([id, "read", path]);
+        return creation?.files.get(path) ?? null;
+      },
+      writeTextFile(path) { io.push([id, "write", path]); },
+      exec(file, args, options) {
+        const service = find(state.layout, "spaces").content.props.waystationService;
+        return serviceExec(service, invocations, ({ operation, params }) => {
+          const projectNames = Object.fromEntries(cachedProjects.map(({ project }) => [project, sharedDisplayName]));
+          if (id === "observations" && operation === "observation.overview") {
+            return serviceResult({ total: cachedProjects.length, projectNames, observations: cachedProjects.map(
+              ({ project, observation }, i) => ({ id: `${project}-${i + 1}`, project, name: observation,
+                status: "observation", revision: "rev:fixture" }),
+            ) });
+          }
+          if (operation === "projects.list" && id !== "agents") {
+            return serviceResult({ projects: Object.keys(projectNames), projectNames });
+          }
+          if (id === "wick" && operation === "wick.latest") {
+            const row = cachedProjects.find(({ project }) => project === params.project);
+            assert.ok(row, "Wick reads a registered project");
+            return serviceResult({ project: row.project, answer: { text: row.recommendation, issueIds: [] } });
+          }
+          io.push([id, "unexpected operation", operation]);
+          return serviceError("unexpected", `Unexpected ${operation} from ${id}`);
+        })(file, args, options);
+      },
+    };
+    return { ...await host(state, mod), state };
+  }));
+  await Promise.all(panels.map(h => visit(h, 2)));
+
+  return {
+    panels, shared,
+    async learn() {
+      creation = await projectMarkHost(() => source, undefined, { shared });
+      const mark = stagedMark(creation, orchardRow(await visit(creation, 2)));
+      assert.ok(creation.reads.length, "Creations must discover the icon");
+      return mark.path;
+    },
+    async removeSource() {
+      source = null;
+      await creation.tick(60_000);
+      assert.equal(markImages(orchardRow(await visit(creation, 2))).length, 0, "Creations drops the missing icon");
+    },
+    assertCacheOnly() {
+      assert.deepEqual(io, [], "consumer views do not discover, read, or stage project icons");
+      assert.deepEqual(new Set(invocations.map(call => call.operation)),
+        new Set(["observation.overview", "projects.list", "wick.latest"]),
+        "only the existing preview requests run");
+    },
+  };
+}
+
+function cachedIconRows(panels) {
+  const [observations, wick, activity] = panels.map(h => h.view.render());
+  const row = (tree, name) => {
+    const item = clickable(tree, name);
+    assert.ok(item, `expected an accessible row for ${name}`);
+    return item;
+  };
+  return {
+    observations: cachedProjects.map(({ observation }) => row(observations, observation)),
+    wick: cachedProjects.map(({ recommendation }) => row(wick, recommendation)),
+    activity: cachedActivity.map(([title]) => row(activity, title)),
+    mismatches: ["Same display name", "Same Space ID elsewhere"].map(title => row(activity, title)),
+  };
+}
+
+const iconPaths = row => markImages(row).map(node => node.imagePath);
+
+function assertPreviewIcons(rows, path) {
+  for (const previews of [rows.observations, rows.wick]) {
+    assert.deepEqual(iconPaths(previews[0]), path ? [path] : []);
+    assert.deepEqual(iconPaths(previews[1]), [], "two projects with the same display name do not share an icon");
+  }
+}
+
+function assertActivityIcon(row, path, status) {
+  assert.deepEqual(iconPaths(row), [path], `${status}: replace the regular rail symbol as well as the separate marker`);
+  const indicators = elements(row, node => node.fill === status || node.borderColor === status);
+  assert.equal(indicators.length, 1, `${status}: render only one status indicator`);
+  assert.equal(indicators[0].borderColor, status, `${status}: use the status color as an outline, not a fill`);
+  assert.notEqual(indicators[0].fill, status, `${status}: preserve the artwork's transparent areas`);
+  assert.ok(indicators[0].borderWidth > 0, `${status}: the outline must be visible`);
+  assert.deepEqual(iconPaths(indicators[0]), [path], `${status}: the outline surrounds the cached icon`);
+}
+
+function assertActivityFallback(row, status, rail) {
+  assert.deepEqual(iconPaths(row), rail ? [activityProgramIcon] : []);
+  assert.equal(elements(row, node => node.fill === status || node.borderColor === status).length, 1,
+    `${status}: keep the original status marker without a cached icon`);
+}
+
+test("Cached project icons are reused across sidebar views without additional discovery or reads", async () => {
+  const h = await cachedIconViews();
+  const cold = cachedIconRows(h.panels);
+  assertPreviewIcons(cold, null);
+  cold.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], false));
+  const path = await h.learn();
+  for (const rail of [false, true]) {
+    if (rail) h.panels.forEach(foldProjectMarks);
+    const rows = cachedIconRows(h.panels);
+    assertPreviewIcons(rows, path);
+    rows.activity.forEach((row, i) => assertActivityIcon(row, path, cachedActivity[i][1]));
+    rows.mismatches.forEach(row => assertActivityFallback(row, "done", rail));
+    if (rail) {
+      assert.ok(elements(rows.observations[1], node => typeof node.svgPath === "string" &&
+        node.svgPath.endsWith("/file-text.svg")).length, "Observations keeps its rail glyph without a match");
+      for (const row of [rows.observations[1], rows.wick[1]]) {
+        assert.match(text(row), /\bF\b/, "the shared project display name supplies the rail fallback letter");
+      }
+    }
+  }
+  h.assertCacheOnly();
+});
+
+test("Cached project icons stay unused in Color and Letter and clear after Creations loses the source", async () => {
+  const h = await cachedIconViews();
+  const path = await h.learn();
+  h.panels.forEach(foldProjectMarks);
+  for (const mode of ["color", "letter", "icon"]) {
+    h.panels.forEach(({ state }) => { state.layoutOptions = { space_marks: mode }; });
+    const rows = cachedIconRows(h.panels);
+    assertPreviewIcons(rows, mode === "icon" ? path : null);
+    rows.activity.forEach((row, i) => {
+      const status = cachedActivity[i][1];
+      if (mode === "icon") assertActivityIcon(row, path, status);
+      else assertActivityFallback(row, status, true);
+    });
+  }
+  await h.removeSource();
+  const removed = cachedIconRows(h.panels);
+  assertPreviewIcons(removed, null);
+  removed.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], true));
+  h.assertCacheOnly();
+});
+
+test("Cached project icons do not cross layout or service scope changes", async t => {
+  for (const scope of ["layout", "service"]) {
+    await t.test(scope, async () => {
+      const h = await cachedIconViews();
+      const path = await h.learn();
+      const warm = cachedIconRows(h.panels);
+      assertPreviewIcons(warm, path);
+      assertActivityIcon(warm.activity[0], path, "blocked");
+
+      // Leave the producer untouched: consumer views cannot trust the old
+      // published values even if Creations hasn't rerendered or polled yet.
+      if (scope === "layout") h.shared.layout = "another-layout";
+      else for (const { state } of h.panels) {
+        find(state.layout, "spaces").content.props.waystationService = {
+          ...linuxService, url: "https://other-waystation.example.test",
+        };
+      }
+      const activity = h.panels[2].view.render();
+      assertActivityFallback(clickable(activity, cachedActivity[0][0]), "blocked", false);
+      await Promise.all(h.panels.slice(0, 2).map(panel => visit(panel, 2)));
+      const changed = cachedIconRows(h.panels);
+      assertPreviewIcons(changed, null);
+      changed.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], false));
+      h.assertCacheOnly();
+    });
+  }
+});
+
+test("Cached project icons rescope without replaying an unconfirmed Creations write on the same service", async () => {
+  const h = await cachedIconViews();
+  const pendingFolder = "/checkout/pending";
+  const creation = await projectMarkHost(() => orchardIcon, "icon", {
+    shared: h.shared,
+    rememberCheckout: ({ folder }) => folder === pendingFolder
+      ? serviceError("write_outcome_unknown", "The checkout write was dispatched but not confirmed.")
+      : undefined,
+  });
+  const { path } = stagedMark(creation, orchardRow(await visit(creation, 2)));
+  assertPreviewIcons(cachedIconRows(h.panels), path);
+
+  creation.state.spaces.push(nativeSpace("pending-id", pendingFolder, null, { name: "Pending checkout" }));
+  await visit(creation);
+  const original = [{ folder: pendingFolder, machine: null, systemId: repo.systemId }];
+  assert.deepEqual(remembers(creation, pendingFolder), original, "the open Space already had one unconfirmed write");
+
+  h.shared.layout = "another-layout";
+  creation.state.layout = structuredClone(creation.state.layout);
+  const rescoped = cachedIconRows(h.panels);
+  assertPreviewIcons(rescoped, null);
+  assertActivityFallback(rescoped.activity[0], "blocked", false);
+
+  // Let inventory and discovery run again without changing the service,
+  // checkout directory or native Space.
+  await creation.tick(31_000);
+  const tree = await visit(creation);
+  assert.ok(actionableRows(tree, "Pending checkout").some(row => row.down.right), "the unchanged native Space remains available");
+  assert.deepEqual(remembers(creation, pendingFolder), original, "rescoping artwork must not retry an unconfirmed write");
+  h.assertCacheOnly();
+});
 
 test("Space marks uses the repository SVG by default in open, closed, and folded rows", async () => {
   const h = await projectMarkHost(() => orchardIcon);
@@ -3113,7 +3365,7 @@ test("Space marks retains the Open icon through uncertain discovery without gran
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
 });
 
-test("Space marks retains an Open icon during a machine catalog failure until a mismatch is confirmed", async () => {
+test("Cached project icons stay on the verified Open Space and Activity during an inconclusive machine catalog read", async () => {
   const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
   const checkout = { ...repo, systemId: remote.id };
   let catalogUnavailable = false;
@@ -3130,6 +3382,23 @@ test("Space marks retains an Open icon during a machine catalog failure until a 
     },
   });
   const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const title = "Remote graft check";
+  const address = `${remote.name}/graft`;
+  const consumerIO = [];
+  const activity = await host({
+    shared: h.state.shared, layout: h.state.layout, spaces: h.state.spaces, machines: h.state.machines, terminals: [],
+    agents: [{ ...agent(address, "blocked", title), space: "marked-id" }],
+    hc(args) { consumerIO.push(["hc", args]); },
+    exec(file) { consumerIO.push(["exec", file]); },
+    readTextFile(path) { consumerIO.push(["read", path]); },
+    writeTextFile(path) { consumerIO.push(["write", path]); },
+  });
+  const activityRow = () => {
+    const row = clickable(activity.view.render(), title);
+    assert.ok(row, "the same remote agent remains actionable while Herdr still reports its machine ready");
+    return row;
+  };
+  assertActivityIcon(activityRow(), original.path, "blocked");
 
   catalogUnavailable = true;
   await h.tick(60_000);
@@ -3140,6 +3409,11 @@ test("Space marks retains an Open icon during a machine catalog failure until a 
   await h.click("Shell identity");
   assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the visual cache does not authorize a linked action");
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+  const duringFailureActivity = activityRow();
+  assertActivityIcon(duringFailureActivity, original.path, "blocked");
+  await clickRow(activity, duringFailureActivity);
+  assert.deepEqual(activity.calls.map(({ command, args }) => [command, args?.terminal]),
+    [["pane.focus", address]], "the icon does not give Activity anything beyond its native pane action");
 
   catalogUnavailable = false;
   file = orchardIcon.replace("#d16c31", "#30834f");
@@ -3147,12 +3421,15 @@ test("Space marks retains an Open icon during a machine catalog failure until a 
   const recovered = stagedMark(h, markedOpenRow(await visit(h, 2)));
   assert.notEqual(recovered.path, original.path);
   assert.ok(recovered.content.includes(file), "a recovered catalog allows artwork to be verified and refreshed");
+  assertActivityIcon(activityRow(), recovered.path, "blocked");
 
   project = "mill";
   await h.tick(60_000);
   const mismatched = await visit(h, 2);
   assert.equal(markImages(markedOpenRow(mismatched)).length, 0, "the Open Space cannot display a different project's icon");
   assert.equal(markImages(closedProjectRow(mismatched, checkout)).length, 0, "the historical Closed row loses the icon too");
+  assertActivityFallback(activityRow(), "blocked", false);
+  assert.deepEqual(consumerIO, [], "Activity never accesses the machine catalog, the checkout, or the icon file");
 });
 
 test("Space marks retains the icon on a surviving Space that joined a verified directory", async () => {

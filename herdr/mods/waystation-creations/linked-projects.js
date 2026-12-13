@@ -1,6 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, h_flex } from "gpui-base";
 import { focused, machines, panes, run, spaces, window } from "herdr";
+import { projectIconDigest, spaceIconKey, writeCachedIcons } from "./cached-icons.js";
 import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, projectName, ready, routeFor, routeForAlias,
   ServiceRejection } from "./creation-cli.js";
 import { icon } from "./menus.js";
@@ -35,6 +36,7 @@ export function focusedCheckout() {
 const directoryKey = (folder, machineKey) => JSON.stringify([machineKey, folderKey(folder)]);
 const disprovesIconIdentity = error => error instanceof ServiceRejection &&
   (error.code === "unregistered" || error.code === "checkout_changed");
+const collectIcon = (map, key, digest) => map.set(key, !map.has(key) || map.get(key) === digest ? digest : null);
 
 export async function verifyObservationCheckout(cli, choice, pending) {
   const signature = JSON.stringify(choice);
@@ -84,9 +86,11 @@ function readClosedFolds() {
 }
 
 export class LinkedProjects {
-  constructor(cli, current, cx) {
+  constructor(cli, current, currentIconScope, cx) {
     this.cli = cli;
     this.current = current;
+    this.currentIconScope = currentIconScope;
+    this.iconScope = currentIconScope();
     this.checkouts = null;
     this.projectNames = new Map();
     this.launches = new Map();
@@ -114,6 +118,52 @@ export class LinkedProjects {
     this.discoveryTimer.cancel();
     this.refreshTimer.cancel();
     this.iconTimer.cancel();
+    this.clearIconSnapshot();
+  }
+
+  clearIconSnapshot() {
+    writeCachedIcons(this.iconScope, new Map(), new Map());
+  }
+
+  spaceCandidates(row, allSpaces) {
+    const route = routeFor(this.routes ?? this.visualCatalog?.routes, row.systemId);
+    const candidates = (this.routes ? ready(route) : route?.connected) ? matchingSpaces(allSpaces, row, route)
+      .filter(({ match }) => match === "exact").map(({ space }) =>
+        ({ space, state: this.discovery.get(directoryKey(space.folder, route.machine)) })) : [];
+    return { route, candidates };
+  }
+
+  visualSpaces(row, route, candidates) {
+    // An inconclusive catalog read may preserve earlier artwork for these
+    // exact Spaces. This proof must not be used for linked actions.
+    const loss = this.visualCatalog?.loss ?? this.routeLoss;
+    return candidates.flatMap(({ space, state }) => {
+      const previous = this.currentProof(state, route, state?.visualIdentity, loss);
+      return previous?.project === row.project && previous.spaces.has(space.id) ? [space] : [];
+    });
+  }
+
+  publishIcons() {
+    if (!this.current()) return;
+    // A layout change retags the artwork only. The discovery and action
+    // state belongs to the service, including unconfirmed write guards.
+    const scope = this.currentIconScope();
+    const projects = new Map();
+    const live = new Map();
+    const allSpaces = spaces();
+    for (const [key, row] of this.checkouts ?? []) {
+      const digest = projectIconDigest(this.verifiedIconPath(row, key));
+      if (!digest) continue;
+      // Distinct verified artwork for the same project is ambiguous for
+      // project-only previews, even though each live Space can keep its own.
+      collectIcon(projects, row.project, digest);
+      const { route, candidates } = this.spaceCandidates(row, allSpaces);
+      for (const space of this.visualSpaces(row, route, candidates)) {
+        collectIcon(live, spaceIconKey(space), digest);
+      }
+    }
+    writeCachedIcons(scope, projects, live, this.iconScope);
+    this.iconScope = scope;
   }
 
   async refreshIcons(cx) {
@@ -177,11 +227,15 @@ export class LinkedProjects {
     } finally {
       this.iconReads.clear();
       this.refreshingIcons = false;
+      this.publishIcons();
     }
   }
 
   iconPath(row, key) {
-    if (!projectIconsOn()) return null;
+    return projectIconsOn() ? this.verifiedIconPath(row, key) : null;
+  }
+
+  verifiedIconPath(row, key) {
     const entry = this.icons.get(key);
     if (entry?.row !== row) return null;
     // A missed catalog read does not contradict the last bound core. Successful
@@ -454,7 +508,7 @@ export class LinkedProjects {
         // Include Spaces seen while the directory is still verified, not
         // Spaces first seen during an uncertain or expired proof.
         if (proof?.project && visual?.project === proof.project && now - proof.at < IDENTIFY_INTERVAL) {
-          visual.spaces = target.spaces;
+          visual.spaces = state.spaces;
         }
       }
       if (now >= state.retryAt && this.discoveryAction(target, route, state)) due.push([key, state]);
@@ -690,25 +744,14 @@ export class LinkedProjects {
 
     const groups = new Map();
     const visuals = new Map();
-    const visualRoutes = this.routes ?? this.visualCatalog?.routes;
-    const visualLoss = this.visualCatalog?.loss ?? this.routeLoss;
-    const matches = [...this.checkouts.values()].map(row => {
-      const route = routeFor(visualRoutes, row.systemId);
-      const candidates = (this.routes ? ready(route) : route?.connected) ? matchingSpaces(allSpaces, row, route)
-        .filter(({ match }) => match === "exact").map(({ space }) =>
-          ({ space, state: this.discovery.get(directoryKey(space.folder, route.machine)) })) : [];
+    let marksChanged = false;
+    for (const row of this.checkouts.values()) {
+      const { route, candidates } = this.spaceCandidates(row, allSpaces);
       const verified = this.routes ? candidates.filter(({ space, state }) =>
         state?.spaces.has(space.id) && this.identity(state, route)?.project === row.project) : [];
-      return { row, route, candidates, verified };
-    });
-    let marksChanged = false;
-    for (const { row, route, candidates, verified } of matches) {
       const iconPath = this.iconPath(row, checkoutKey(row));
       if (iconPath) {
-        for (const { space, state } of candidates) {
-          const previous = this.currentProof(state, route, state?.visualIdentity, visualLoss);
-          if (previous?.project === row.project && previous.spaces.has(space.id)) visuals.set(space.id, iconPath);
-        }
+        for (const space of this.visualSpaces(row, route, candidates)) visuals.set(space.id, iconPath);
       }
       if (!verified.length) {
         if (!groups.has(row.systemId)) groups.set(row.systemId, []);

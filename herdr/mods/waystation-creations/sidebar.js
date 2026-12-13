@@ -1,4 +1,5 @@
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
+import { h_flex } from "gpui-base";
 import { layout, layoutOptions, run, setShared, shared, window } from "herdr";
 
 export const SIDEBAR = { id: "sidebar" };
@@ -41,6 +42,10 @@ export const sectionIcon = (name, color, size = 16) =>
 
 export const sectionTitle = (t, title) => div().flex_1().min_w(0).truncate()
   .text_size(14).font_bold().text_color(t.foreground).child(title);
+
+export const previewArt = path => image(path).size(16).flex_none();
+export const previewArtSlot = path => h_flex().size(18).flex_none()
+  .items_center().justify_center().child(previewArt(path));
 
 export const PANEL_HEADER = 32;
 

@@ -36,11 +36,11 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");
 process.exit(99);\n`, 0o700);
   }
   const mods = {
-    "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
+    "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
     "waystation-chrome": ["approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
       "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
       "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf"],
-    "waystation-creations": ["LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js",
+    "waystation-creations": ["LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js",
       "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
       "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg"],
   };

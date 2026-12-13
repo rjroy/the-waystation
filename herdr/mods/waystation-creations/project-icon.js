@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import { projectIconAsset } from "./cached-icons.js";
 import { appHome, readTextFile, writeTextFile } from "herdr";
 
 // Accept static SVG artwork, not the full SVG document language. In particular
@@ -233,7 +234,7 @@ export async function loadProjectIcon(folder, machine, current) {
   // GPUI loads only profile-relative assets and caches by path. Never hand it
   // a checkout path that could change after validation.
   const digest = createHash("sha256").update(artwork).digest("hex");
-  const path = `data/waystation-project-icons/v1-${digest}.svg`;
+  const path = projectIconAsset(digest);
   const target = `${appHome().replace(/[\\/]+$/, "")}/${path}`;
   const staged = await readTextFile(target);
   if (!current()) return { path: null };

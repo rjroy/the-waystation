@@ -64,6 +64,7 @@ export function activityRows(agents, terminals, spaces, machines, selectedAgent,
     const harness = word(agent.program?.name) || word(agent.app);
     rows.set(agent.address, {
       address: agent.address, pane, machine, title, reason, spaceName, harness,
+      ownerSpace: owner.space, ownerMachine: machineOf(owner.address),
       status, pinned,
       focused: Boolean(agent.focused || selectedAgent === agent.address),
       program: agent.program, since: agent.since, seq: agent.seq,
