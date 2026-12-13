@@ -455,7 +455,7 @@ function transfer(store, state, operation, request) {
 
 // The caller owns the canonical lock. Allocation prefix and current issue
 // owner are independent: a transfer changes the owner but never the ID.
-export function renameProjectLocked(store, oldId, newId) {
+export function renameProjectLocked(store, oldId, newId, name) {
   const state = readState(store);
   const source = resolveProjectId(state.projects, oldId);
   if (!source) invalid(`unregistered project ID ${oldId}`);
@@ -464,7 +464,7 @@ export function renameProjectLocked(store, oldId, newId) {
   }
   assertAllocatorContinuity(store, state.issued, state.projects);
   const prior = state.projects.find(({ slug }) => slug === source);
-  const updated = { ...prior, slug: newId, name: prior.name ?? source, aliases: [...(prior.aliases ?? []), source] };
+  const updated = { ...prior, slug: newId, name: name ?? prior.name ?? source, aliases: [...(prior.aliases ?? []), source] };
   const oldPath = `projects/${source}.md`;
   const entries = [
     { path: oldPath, before: hash(readFileSync(join(store, oldPath))), bytes: null },
@@ -496,7 +496,7 @@ export function renameProjectLocked(store, oldId, newId) {
       bytes: Buffer.from(state.ledgerText.replace(/^- (.+)$/gm, (_, id) => `- ${rewrite(id)}`)) });
   }
   log("committing project rename from=%s to=%s files=%d", source, newId, entries.length);
-  commitProjectRename(store, source, newId, entries);
+  commitProjectRename(store, source, newId, entries, name);
   log("committed project rename from=%s to=%s files=%d", source, newId, entries.length);
   console.log(`Renamed ${source} to ${newId} (${updated.name})`);
 }

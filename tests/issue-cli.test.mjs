@@ -15,6 +15,7 @@ import { startHttpsFixture } from "./https-fixture.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "bin", "waystation.mjs");
 const backup = join(root, "bin", "waystation-backup.mjs");
+const plugin = new URL("../src/server.mjs", import.meta.url).href;
 const exec = promisify(execFile);
 
 function stdout(result) {
@@ -54,9 +55,9 @@ function fixture(t, { checkpointed = false } = {}) {
   }
 
   const admin = (args, cwd) => run(process.execPath, [cli, ...args], cwd);
-  function interruptRename() {
+  function interruptRename(...options) {
     const marker = "project-rename-after-first-write";
-    const result = spawnSync(process.execPath, [cli, "rename-project", "alpha", "ap"], {
+    const result = spawnSync(process.execPath, [cli, "rename-project", "alpha", "ap", ...options], {
       cwd: directory, env: { ...env, WAYSTATION_TEST_PAUSE_AT: marker }, encoding: "utf8",
       timeout: 2000, killSignal: "SIGKILL",
     });
@@ -103,7 +104,26 @@ async function endpoint(authority, client, options) {
   const list = (flags, cwd = client.alpha) => exec(process.execPath, [cli, "issue", "list", ...flags], {
     cwd, env: { ...env, WAYSTATION_URL: url, NODE_EXTRA_CA_CERTS: caFile }, timeout: 10000,
   });
-  return { list, close, url, ca };
+  async function work(project) {
+    const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", `
+      import plugin from ${JSON.stringify(plugin)};
+      let work;
+      await plugin.setup({
+        options: { project: process.argv[1] },
+        rpc: { async register() {} },
+        session: { async hook() {} },
+        tool: { async transform(register) {
+          register({ add(tool) { if (tool.name === "waystation_work") work = tool; } });
+        } },
+      });
+      const { content } = await work.execute({}, {});
+      process.stdout.write(content);
+    `, "--", project], {
+      cwd: client.directory, env: { ...env, WAYSTATION_URL: url, NODE_EXTRA_CA_CERTS: caFile }, timeout: 10000,
+    });
+    return stdout;
+  }
+  return { list, work, close, url, ca };
 }
 
 function postIssue({ url, ca }, operation, body) {
@@ -129,6 +149,13 @@ function frontmatter(path) {
   const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(readFileSync(path, "utf8"));
   assert.ok(match, `Missing frontmatter in ${path}`);
   return parse(match[1]);
+}
+
+function storeImage(path, except) {
+  return Object.fromEntries(readdirSync(path, { withFileTypes: true }).flatMap((entry) => {
+    const child = join(path, entry.name);
+    return child === except ? [] : [[entry.name, entry.isDirectory() ? storeImage(child, except) : readFileSync(child)]];
+  }));
 }
 
 function fields({ id, priority, status, name }) {
@@ -337,4 +364,79 @@ test("430-R3 project ID rename recovery retains the incomplete journal and leave
   assert.deepEqual(snapshot(), before, "an incomplete journal must not publish any further records");
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stderr, /journal|rename|recovery|reference|blocker/i);
+});
+
+test("set-project-name changes only the project display name through either the ID or an alias", { timeout: 30000 }, async (t) => {
+  const f = fixture(t);
+  const issue = f.create("Keep this issue unchanged");
+  stdout(f.admin(["rename-project", "alpha", "ap"]));
+  const projectFile = join(f.store, "projects", "ap.md");
+  const before = frontmatter(projectFile);
+  assert.deepEqual(before.aliases, ["alpha"]);
+  const otherRecords = storeImage(f.store, projectFile);
+  const api = await endpoint(f, f);
+
+  for (const [id, name] of [["ap", "Platform: Core"], ["alpha", 'Équipe "Core"']]) {
+    stdout(f.admin(["set-project-name", id, name]));
+    assert.deepEqual(frontmatter(projectFile), { ...before, name });
+    assert.deepEqual(storeImage(f.store, projectFile), otherRecords, "all other files must remain byte-for-byte unchanged");
+    const work = await api.work(id);
+    assert.equal(work.split("\n")[0], `Project: ${name} (ap)`);
+    assert.ok(work.includes(`ap${issue.id.slice("alpha".length)} ${issue.name}`), work);
+  }
+});
+
+for (const recover of [false, true]) {
+  test(`rename-project commits the project display name with the new ID${recover ? " after recovery" : ""}`, { timeout: 30000 }, async (t) => {
+    const f = fixture(t);
+    const name = "Platform: New Name";
+    const original = f.create("Renamed blocker");
+    const dependent = f.issue("create", {
+      project: "beta", type: "task", name: "Depends on the renamed issue", blocked_by: [original.id],
+    });
+    const prior = frontmatter(join(f.store, "projects", "alpha.md"));
+    const journal = join(f.directory, ".store.waystation-journal");
+    if (recover) {
+      f.interruptRename("--name", name);
+      assert.equal(existsSync(journal), true, "the interrupted command must leave a recoverable transaction");
+    } else {
+      const before = storeImage(f.store);
+      const collision = f.admin(["rename-project", "alpha", "beta", "--name", name]);
+      assert.equal(collision.status, 1, "a name cannot be committed when the target ID is already registered");
+      assert.deepEqual(storeImage(f.store), before);
+      assert.equal(existsSync(journal), false);
+      stdout(f.admin(["rename-project", "alpha", "ap", "--name", name]));
+    }
+
+    // Starting a reader takes the store lock and replays the interrupted transaction.
+    const api = await endpoint(f, f);
+    const work = await api.work("alpha");
+    const renamed = `ap${original.id.slice("alpha".length)}`;
+    assert.equal(work.split("\n")[0], `Project: ${name} (ap)`);
+    assert.ok(work.includes(`${renamed} ${original.name}`), work);
+    assert.equal(existsSync(journal), false, "the committed transaction must leave no journal");
+    assert.deepEqual(readdirSync(join(f.store, "projects")).sort(), ["ap.md", "beta.md"]);
+    assert.deepEqual(frontmatter(join(f.store, "projects", "ap.md")), { ...prior, slug: "ap", name, aliases: ["alpha"] });
+    assert.deepEqual(readdirSync(join(f.store, "issues")).sort(), [`${renamed}.md`, `${dependent.id}.md`].sort());
+    assert.deepEqual(frontmatter(join(f.store, "issues", `${dependent.id}.md`)).blocked_by, [renamed]);
+    assert.deepEqual(readFileSync(join(f.store, "issued-ids.md"), "utf8").split("\n").filter((line) => line.startsWith("- ")).sort(),
+      [`- ${renamed}`, `- ${dependent.id}`].sort());
+  });
+}
+
+test("invalid project display names do not publish a name change or a partial rename", (t) => {
+  const f = fixture(t);
+  f.create("Keep the allocator ledger intact");
+  stdout(f.admin(["rename-project", "alpha", "ap"]));
+  const before = storeImage(f.store);
+  const journal = join(f.directory, ".store.waystation-journal");
+  for (const name of ["", "   ", "Two\nLines", "é".repeat(129)]) {
+    for (const args of [["set-project-name", "alpha", name], ["rename-project", "ap", "new", "--name", name]]) {
+      const result = f.admin(args);
+      assert.equal(result.status, 1, `${args[0]} accepted invalid display name ${JSON.stringify(name)}`);
+      assert.match(result.stderr, /display name/i);
+      assert.deepEqual(storeImage(f.store), before, `${args[0]} changed the dataset after rejecting a name`);
+      assert.equal(existsSync(journal), false, `${args[0]} left a journal after rejecting invalid input`);
+    }
+  }
 });

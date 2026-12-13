@@ -110,11 +110,15 @@ function journalEntries(store, journal) {
   const transfer = journal?.version === 2 && journal.kind === "issue-transfer";
   const reservation = journal?.version === 1 && journal.kind === undefined;
   const repository = journal?.version === 3 && journal.kind === "repository-refresh";
-  const rename = journal?.version === 4 && journal.kind === "project-rename";
-  if (!(transfer || reservation || repository || rename) || !Array.isArray(journal.entries) ||
-      (reservation ? journal.entries.length !== 2 : repository ? journal.entries.length !== 1 : journal.entries.length === 0)) fail("Invalid transaction journal");
+  const namedRename = journal?.version === 5 && journal.kind === "project-rename";
+  const rename = namedRename || (journal?.version === 4 && journal.kind === "project-rename");
+  const nameChange = journal?.version === 5 && journal.kind === "project-name";
+  const projectUpdate = repository || nameChange;
+  if (!(transfer || reservation || projectUpdate || rename) || !Array.isArray(journal.entries) ||
+      (reservation ? journal.entries.length !== 2 : projectUpdate ? journal.entries.length !== 1 : journal.entries.length === 0) ||
+      (rename && (namedRename ? !validProjectName(journal.name) : journal.name !== undefined))) fail("Invalid transaction journal");
   directory(store);
-  directory(join(store, repository || rename ? "projects" : "issues"));
+  directory(join(store, projectUpdate || rename ? "projects" : "issues"));
   if (!reservation && journal.epoch !== readStoreEpoch(store)) fail("Transaction epoch conflict; operator recovery required");
   const paths = new Set();
   const entries = journal.entries.map((entry) => {
@@ -127,7 +131,7 @@ function journalEntries(store, journal) {
       issueIdPattern.test(entry.path.slice("issues/".length, -".md".length));
     const project = /^projects\/([a-z0-9]+)\.md$/.exec(entry.path);
     const validPath = rename ? issue || ledger || (project && project[1] !== "global")
-      : repository ? project && project[1] !== "global" : issue || (reservation && ledger);
+      : projectUpdate ? project && project[1] !== "global" : issue || (reservation && ledger);
     const validBefore = rename && !ledger ? entry.before === null || isDigest(entry.before)
       : reservation && !ledger ? entry.before === null : isDigest(entry.before);
     if (!validPath || !validBefore || (ledger && !isDigest(entry.after))) {
@@ -141,11 +145,13 @@ function journalEntries(store, journal) {
     }
     if (rename && project && bytes !== null) parseProject(bytes, `${project[1]}.md`);
     if (rename && ledger) parseIssuedIds(bytes.toString("utf8"));
-    if (repository) {
+    if (projectUpdate) {
       const record = parseProject(bytes, `${project[1]}.md`);
-      if (!record.github) fail("Invalid repository refresh journal");
+      const field = repository ? "github" : "name";
       const existing = readProject(join(store, entry.path), `${project[1]}.md`);
-      if (!encodeProject({ ...existing, github: record.github }).equals(bytes)) fail("Invalid repository refresh journal");
+      if (record[field] === undefined || !encodeProject({ ...existing, [field]: record[field] }).equals(bytes)) {
+        fail(`Invalid ${repository ? "repository refresh" : "project name change"} journal`);
+      }
     }
     return { ...entry, bytes, full: join(store, entry.path) };
   });
@@ -157,13 +163,14 @@ function journalEntries(store, journal) {
     const removed = projects.find(({ path, after }) => path === oldPath && after === null);
     const added = projects.find(({ path, before }) => path === newPath && before === null);
     const next = added && parseProject(added.bytes, `${journal.newId}.md`);
-    if (projects.length !== 2 || !removed || !next || next.aliases?.at(-1) !== journal.oldId) {
+    if (projects.length !== 2 || !removed || !next || next.aliases?.at(-1) !== journal.oldId ||
+        (namedRename && next.name !== journal.name)) {
       fail("Invalid project rename journal");
     }
     const previous = currentBytes(removed.full);
     if (previous !== null) {
       const prior = parseProject(previous, `${journal.oldId}.md`);
-      if (!encodeProject({ ...prior, slug: journal.newId, name: prior.name ?? prior.slug,
+      if (!encodeProject({ ...prior, slug: journal.newId, name: journal.name ?? prior.name ?? prior.slug,
         aliases: [...(prior.aliases ?? []), prior.slug] }).equals(added.bytes)) fail("Invalid project rename registration");
     }
     const changed = new Map(entries.filter(({ path }) => path.startsWith("issues/")).map((entry) => [entry.path, entry]));
@@ -335,13 +342,16 @@ export function commitIssueTransfer(store, epoch, changes) {
   commitStoreJournal(store, { version: 2, kind: "issue-transfer", epoch, entries }, "transfer-after-first-write");
 }
 
-export function commitProjectRename(store, oldId, newId, changes) {
+export function commitProjectRename(store, oldId, newId, changes, name) {
   const entries = changes.map(({ path, before, bytes }) => journalEntry(path, before, bytes));
   for (const entry of entries) {
     const current = currentBytes(join(store, entry.path));
     if ((current === null ? null : digest(current)) !== entry.before) fail(`Project rename conflict at ${entry.path}`);
   }
-  commitStoreJournal(store, { version: 4, kind: "project-rename", epoch: readStoreEpoch(store), oldId, newId, entries },
+  // Older recoverers must fail closed rather than replay a changed-name
+  // transaction with the previous rename format's name preservation rules.
+  commitStoreJournal(store, { version: name === undefined ? 4 : 5, kind: "project-rename",
+    epoch: readStoreEpoch(store), oldId, newId, entries, ...(name === undefined ? {} : { name }) },
     "project-rename-after-first-write");
 }
 
@@ -401,7 +411,7 @@ function recoverRegistrationTemps(store) {
 function register(store, slugInput, repo, name) {
   validateControlRecords(store);
   const slug = normalizeSlug(slugInput);
-  if (name !== undefined && !validProjectName(name)) fail("Invalid project display name; use 1 to 256 bytes of nonblank text without control characters");
+  if (name !== undefined) assertProjectName(name);
   const projects = join(store, "projects");
   const records = readProjects(projects);
   if (resolveProjectId(records, slug)) fail(`Project ID already registered or reserved: ${slug}`);
@@ -423,6 +433,29 @@ function register(store, slugInput, repo, name) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   console.log(`Registered ${slug}${name && name !== slug ? ` (${name})` : ""}: ${common}`);
+}
+
+function assertProjectName(name) {
+  if (!validProjectName(name)) fail("Invalid project display name; use 1 to 256 bytes of nonblank text without control characters");
+}
+
+function setProjectName(store, slugInput, name) {
+  assertProjectName(name);
+  validateControlRecords(store);
+  const projects = join(store, "projects");
+  const slug = resolveProjectId(readProjects(projects), normalizeSlug(slugInput));
+  if (!slug) fail(`Project is not registered: ${slugInput}`);
+  const path = `projects/${slug}.md`;
+  const before = currentBytes(join(store, path));
+  if (before === null) fail(`Project record missing: ${slug}`);
+  const record = parseProject(before, `${slug}.md`);
+  if (record.name !== name) {
+    const entry = journalEntry(path, digest(before), encodeProject({ ...record, name }));
+    commitStoreJournal(store, { version: 5, kind: "project-name", epoch: readStoreEpoch(store), entries: [entry] },
+      "project-name-after-first-write");
+    log("updated project display name id=%s", slug);
+  }
+  console.log(`Project ${slug} display name: ${name}`);
 }
 
 function refreshRepository(store, slugInput) {
@@ -449,7 +482,8 @@ function refreshRepository(store, slugInput) {
 import { setupProjects } from "./agents-setup.mjs";
 
 export const adminUsage = "Usage: waystation init | waystation register <id> <repository> [--name <display-name>] | " +
-  "waystation rename-project <old-id> <new-id> | waystation refresh-repository <id> | waystation setup";
+  "waystation set-project-name <id> <display-name> | waystation rename-project <old-id> <new-id> [--name <display-name>] | " +
+  "waystation refresh-repository <id> | waystation setup";
 
 function parseArgs(args) {
   const configured = process.env.WAYSTATION_STORE;
@@ -459,8 +493,8 @@ function parseArgs(args) {
   const store = join(parent, basename(requested));
   const [command, ...rest] = args;
   if (!((command === "init" && rest.length === 0) ||
-      (command === "register" && (rest.length === 2 || (rest.length === 4 && rest[2] === "--name"))) ||
-      (command === "rename-project" && rest.length === 2) ||
+      (["register", "rename-project"].includes(command) && (rest.length === 2 || (rest.length === 4 && rest[2] === "--name"))) ||
+      (command === "set-project-name" && rest.length === 2) ||
       (command === "setup" && rest.length === 0) || (command === "refresh-repository" && rest.length === 1))) {
     fail(adminUsage);
   }
@@ -472,7 +506,12 @@ export function runLocked(args) {
   if (command === "init") init(store);
   else if (command === "setup") setupProjects(store);
   else if (command === "refresh-repository") refreshRepository(store, rest[0]);
-  else if (command === "rename-project") renameProjectLocked(store, normalizeSlug(rest[0]), normalizeSlug(rest[1]));
+  else if (command === "set-project-name") setProjectName(store, rest[0], rest[1]);
+  else if (command === "rename-project") {
+    const name = rest[3];
+    if (name !== undefined) assertProjectName(name);
+    renameProjectLocked(store, normalizeSlug(rest[0]), normalizeSlug(rest[1]), name);
+  }
   else register(store, rest[0], rest[1], rest[3]);
 }
 
