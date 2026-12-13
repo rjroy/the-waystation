@@ -5,15 +5,15 @@ import { cleanAbsolute, PlanError, validClientService } from "./waystation-insta
 
 const layoutPath = "layouts/waystation.json";
 const modFiles = {
-  "waystation-activity": ["activity.js", "icons/inbox.svg", "icons/play.svg"],
+  "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
     "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
     "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
     "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf",
   ],
   "waystation-creations": [
-    "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js", "menus.js",
-    "observation-cli.js", "observation-sidebar.js", "observations.js", "sidebar.js", "spaces.js",
+    "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
+    "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
 };
@@ -206,6 +206,15 @@ export function planHerdr({ artifact, herdrHome, waystationService }) {
   const layout = before ? parseLayout(before, path, targetError) : packaged;
   const anchors = before ? layoutAnchors(layout, path, targetError, false) : packagedAnchors;
   let edited = configureClient(anchors.spaces.content.props, waystationService, path);
+  const spaceMarks = packaged.options?.space_marks;
+  if (spaceMarks && !isDeepStrictEqual(layout.options?.space_marks, spaceMarks)) {
+    // The layout declares choices and defaults; explicit choices live in settings.json.
+    if (layout.options !== undefined && (!layout.options || typeof layout.options !== "object" || Array.isArray(layout.options))) {
+      fail(targetError, path, "Expected layout options to be an object.");
+    }
+    layout.options = { ...layout.options, space_marks: spaceMarks };
+    edited = true;
+  }
   if (!anchors.wick) {
     anchors.list.children.splice(anchors.insertAt, 0, packagedAnchors.wick);
     edited = true;

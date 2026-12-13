@@ -4,7 +4,7 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 
@@ -68,7 +68,12 @@ export const DEFAULT_COLOR = PALETTE[0][0];
 // A colored square with the space's first letter, or its leading emoji. Theme colors can be
 // too pale under a letter, so color names map to one strong color per hue, light and dark alike.
 const STRONG = { ansi6: "#1b8a7e", ansi3: "#c8653a", ansi4: "#3f74d9", ansi5: "#7461e0", ansi2: "#2f8f55", ansi1: "#c24f84" };
-const lettersOn = () => layoutOptions().space_marks === "letter";
+function markMode() {
+  const mode = layoutOptions().space_marks;
+  return mode === "color" || mode === "letter" ? mode : "icon";
+}
+export const projectIconsOn = () => markMode() === "icon";
+const lettersOn = () => markMode() !== "color";
 // The color a space shows: the swatches in its menu use the same one.
 export const markFill = (t, color) => lettersOn() && STRONG[color ?? DEFAULT_COLOR] || colorFill(t, color);
 const luminance = hex => {
@@ -81,6 +86,9 @@ const letterMark = (glyph, fill, size, text) => h_flex().size(size).flex_none().
   // White on the strong colors; on a custom color, whichever of white or near-black reads better.
   .text_color(/^#[0-9a-f]{6}$/i.test(fill) && !Object.values(STRONG).includes(fill) && luminance(fill) > 0.18 ? "#1b1b1b" : "#ffffff")
   .child(glyph);
+const iconOrLetter = (path, glyph, fill) => projectIconsOn() && path
+  ? image(path).size(18).flex_none()
+  : letterMark(glyph, fill, 18, 10.5);
 
 const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)
   ? color : t[color ?? DEFAULT_COLOR] ?? t[DEFAULT_COLOR];
@@ -95,9 +103,9 @@ export const validMarkColor = color => typeof color === "string" &&
   (PALETTE.some(([token]) => token === color) || /^#[0-9a-f]{6}$/i.test(color));
 export const spaceAppearance = (name, color) => ({ glyph: glyphFor(name), color: validMarkColor(color) ? color : DEFAULT_COLOR });
 
-export function closedSpaceMark(t, { glyph, color }) {
+export function closedSpaceMark(t, { glyph, color }, iconPath) {
   const fill = markFill(t, color);
-  return lettersOn() ? letterMark(glyph, fill, 18, 10.5) : EMOJI.test(glyph) ? div().text_size(13).child(glyph)
+  return lettersOn() ? iconOrLetter(iconPath, glyph, fill) : EMOJI.test(glyph) ? div().text_size(13).child(glyph)
     : div().size(10).rounded(3).bg(fill);
 }
 
@@ -546,6 +554,7 @@ export class SpaceList {
     const name = project ?? (emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name);
     const label = project && project !== w.name ? `${project} · ${w.name}` : w.name;
     const letters = lettersOn();
+    const treeIcon = tree && projectIconsOn() && creation?.iconPath;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -592,8 +601,10 @@ export class SpaceList {
         h_flex()
           .gap(9)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(glyphFor(mark), fill, 18, 10.5)))
+          .when(Boolean(tree), el => el.pl(22).child(treeIcon
+            ? image(treeIcon).size(13).flex_none()
+            : svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
+           .when(!tree && letters, el => el.child(iconOrLetter(creation?.iconPath, glyphFor(mark), fill)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(markEmoji ? div().text_size(13).child(markEmoji) : div().size(9).rounded(3).bg(fill))))
            .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_semibold().text_color(t.foreground).child(name))
@@ -626,7 +637,7 @@ export class SpaceList {
       .tooltip(label)
       .when(Boolean(project), (el) => el.accessibility_label(label))
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(glyphFor(mark), fill, 18, 10.5)
+       .child(lettersOn() ? iconOrLetter(creation?.iconPath, glyphFor(mark), fill)
         : emoji ? div().text_size(14).child(emoji)
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));

@@ -67,7 +67,7 @@ async function dispatch(operation, params, env) {
       ? { ...inventory, configuredProject } : inventory;
   }
   const [resource, action] = operation.split(".");
-  if (resource === "creation") return creationRequest(action, params, env);
+  if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
   return serviceWick(action, params, env);
 }
@@ -90,6 +90,10 @@ async function reply(args) {
       ...(project && resolvedProject && resolvedProject !== project ? { requestedProject: project } : {}),
     };
   } catch (error) {
+    if (request.operation === "creation.identify" &&
+        ["checkout_changed", "repository_ambiguous"].includes(error?.code)) {
+      return failure("checkout_changed", "The checkout project or its Herdr machine no longer matches.");
+    }
     switch (error?.code) {
       case "ECONNREFUSED":
         return failure("service_unreachable", "The Waystation service refused the connection.");

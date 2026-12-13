@@ -324,6 +324,7 @@ function stageFixture(t) {
   mkdirSync(releaseDir, { mode: 0o700 });
   const activity = join(f.artifact, "herdr/mods/waystation-activity/activity.js");
   write(activity, "export const fixtureActivity = 'first';\n");
+  write(join(dirname(activity), "cached-icons.js"), "Fixture file: cached-icons.js\n");
   for (const name of ["inbox", "play"]) {
     write(join(dirname(activity), "icons", `${name}.svg`), `<svg id="${name}"/>\n`);
   }
@@ -335,9 +336,9 @@ function stageFixture(t) {
   ]) write(join(chrome, "fonts", name), Buffer.from([0, 0xff, 0x7f]));
   const creations = join(f.artifact, "herdr/mods/waystation-creations");
   for (const name of [
-    "LICENSE", "PROVENANCE.md", "agents.js", "creation-cli.js", "linked-projects.js",
+    "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js",
     "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js",
-    "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
+    "project-icon.js", "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
   ]) write(join(creations, name), `Fixture file: ${name}\n`);
   for (const name of ["cube", "binoculars", "compass-star"]) {
     write(join(creations, "icons", `${name}.svg`), `<svg id="${name}"/>\n`);

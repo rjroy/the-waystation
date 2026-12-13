@@ -1,12 +1,13 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { layout, openOverlay, shared, window } from "herdr";
+import { cachedProjectIcons } from "./cached-icons.js";
 import { creationClient, layoutService, projectName, sameService, supportedPlatform } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
 import { observationClient } from "./observation-cli.js";
 import { displayText, OBSERVATIONS_CHANGED } from "./observations.js";
-import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
+import { findNode, PANEL_HEADER, previewArt, previewArtSlot, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 
 const BLOCK = "observations";
 const DEFAULT_HEIGHT = 168;
@@ -139,7 +140,7 @@ export class ObservationSidebar {
     if (visible(root)) this.height.toggle(findNode(root, BLOCK));
   }
 
-  row(t, scope, row, narrow) {
+  row(t, scope, row, narrow, art) {
     const { title, project, projectName, id } = row;
     const creation = projectName ?? project;
     const label = `${title} · ${creation}`;
@@ -151,10 +152,12 @@ export class ObservationSidebar {
       openOverlay({ mod: "waystation-creations", kind: "popup", width: 216, height: 41,
         props: { menu: "observation", id: row.id } });
     });
-    if (narrow) return item.w(36).h(28).justify_center().gap(4)
-      .child(icon("file-text", 13))
-      .child(div().text_size(10.5).child([...creation][0].toUpperCase()));
+    if (narrow) return item.w(36).h(28).justify_center()
+      .when(Boolean(art), el => el.child(previewArt(art)))
+      .when(!art, el => el.gap(4).child(icon("file-text", 13))
+        .child(div().text_size(10.5).child([...creation][0].toUpperCase())));
     return item.h(ROW_HEIGHT).w_full().px(7).justify_start()
+      .when(Boolean(art), el => el.gap(6).child(previewArtSlot(art)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(13).line_height("16px").text_color(t.foreground).child(title))
         .child(div().truncate().text_size(11.5).line_height("14px").text_color(t.muted).child(creation)));
@@ -208,9 +211,10 @@ export class ObservationSidebar {
         if (!narrow) list.child(message("Loading observations…"));
       } else if (scope.result.total === 0 && !narrow) list.child(message("No unresolved observations."));
       if (scope.result) {
+        const projectIcon = cachedProjectIcons(scope.authority);
         for (const [index, row] of scope.result.rows.entries()) {
           if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
-          list.child(this.row(t, scope, row, narrow));
+          list.child(this.row(t, scope, row, narrow, projectIcon(row.project)));
         }
       }
     }

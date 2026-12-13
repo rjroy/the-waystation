@@ -3,6 +3,7 @@ import { View, div, image } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, machines, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
+import { iconScope } from "./cached-icons.js";
 import { creationClient, layoutService, sameService } from "./creation-cli.js";
 import { LinkedProjects } from "./linked-projects.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
@@ -62,14 +63,20 @@ export default class SheetSide extends View {
   visitCreations(cx) {
     const service = layoutService();
     const previous = this.creationScope;
-    if (previous ? previous.current() : !service) return;
+    if (previous?.current()) {
+      previous.projects.publishIcons();
+      return;
+    }
+    if (!previous && !service) return;
     previous?.projects.cancel();
     this.creationScope = null;
     if (service) {
       const scope = {};
-      scope.current = () => this.creationScope === scope && !scope.invalid && sameService(service, layoutService());
+      scope.current = () => this.creationScope === scope && !scope.invalid &&
+        sameService(service, layoutService());
       this.creationScope = scope;
-      scope.projects = new LinkedProjects(creationClient(service, scope.current), scope.current, cx);
+      scope.projects = new LinkedProjects(creationClient(service, scope.current), scope.current, () => iconScope(service), cx);
+      scope.projects.clearIconSnapshot();
     }
     cx.notify();
   }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -97,8 +98,9 @@ if (args[0] === "server" && args[1] === "status") {
   fs.appendFileSync(process.env.FIXTURE_HERDR_PROBES, JSON.stringify({ alias, cwd, folder: folderArgs[0] }) + "\\n");
   const proof = { root, systemId: state.reachedId ?? state.remoteId, origin: state.remoteOrigin };
   if (state.swapAfterProbe) fs.writeFileSync(stateFile, JSON.stringify({ ...state, remoteId: "replacement-core" }));
-  console.log(JSON.stringify({ stdout: Buffer.from(JSON.stringify(proof) + "\\n").toString("base64"),
-    stderr: "", code: 0, timed_out: false, truncated: false }));
+  console.log(JSON.stringify({
+    stdout: state.probeTimedOut ? "" : Buffer.from(JSON.stringify(proof) + "\\n").toString("base64"),
+    stderr: "", code: state.probeTimedOut ? 124 : 0, timed_out: state.probeTimedOut === true, truncated: false }));
 } else process.exitCode = 2;
 `, { mode: 0o755 });
 }
@@ -447,7 +449,11 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
   const identify = { folder: f.childFolder, machine: null, systemId: "linux-core" };
   const identifyArgs = ["identify", "--folder", identify.folder, "--system-id", identify.systemId];
   assert.deepEqual(await json(f.command(identifyArgs)), { project: "alpha" });
-  ok(await f.invoke("creation.identify", identify), { project: "alpha" });
+  const beforeIdentify = f.requests.length;
+  ok(await f.invoke("creation.identify", identify), { project: "alpha", root: f.alphaRow.folder });
+  assert.deepEqual(f.requests.slice(beforeIdentify).map(({ method, path, body }) => ({ method, path, body })), [
+    { method: "POST", path: "/v1/creation/identify", body: { repository: alphaOrigin } },
+  ], "the Git root is local adapter output, not part of the authority request");
   denied(await f.invoke("creation.identify", identify, "beta"));
   await clientError(f.command(identifyArgs, "beta"));
 
@@ -590,15 +596,22 @@ function herdrClients(f) {
       spaces: { content: { mod: "waystation-creations", props: { part: "spaces", waystationService: config } } },
       sidebar: {}, wick: {},
     }),
+    layoutOptions: () => ({}),
     machines() { return []; },
     openOverlay() {},
+    shared: () => null,
+    setShared() { assert.fail("The client and detail overlay must not publish shared state"); },
     window() { return { platform: "linux" }; },
   };
   const stubs = new Map(Object.entries({
     herdr: api,
+    crypto: { createHash },
     "gpui-kit": { div() {} },
     "gpui-base": { Button: {}, h_flex() {}, ScrollHandle: { new: () => ({}) }, TextView: {}, v_flex() {} },
-    "./sidebar.js": { findNode: (root, id) => root[id], PANEL_HEADER: 26, sectionIcon() {}, sectionTitle() {}, SidebarPanelHeight: class {} },
+    "./sidebar.js": {
+      findNode: (root, id) => root[id], PANEL_HEADER: 26, previewArt() {}, previewArtSlot() {},
+      sectionIcon() {}, sectionTitle() {}, SidebarPanelHeight: class {},
+    },
     "./menus.js": { icon() {} },
     "./observations.js": { displayText: (text) => text },
   }));
@@ -612,7 +625,7 @@ function herdrClients(f) {
         for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
       }, { context });
     } else {
-      assert.match(name, /^\.\/(?:creation-cli|wick-cli|wick-sidebar|observation-cli)\.js$/);
+      assert.match(name, /^\.\/(?:cached-icons|creation-cli|wick-cli|wick-sidebar|observation-cli)\.js$/);
       const source = new URL(`../herdr/mods/waystation-creations/${name.slice(2)}`, import.meta.url);
       mod = new vm.SourceTextModule(readFileSync(source, "utf8"), { context, identifier: source.href });
     }
@@ -822,7 +835,7 @@ test("remember preserves observed directories across clients and resolves using 
   const localRow = { ...f.alphaRow, folder: local.folder };
   const remoteRow = { ...f.remoteRow, folder: remote.folder };
   ok(await f.other("creation.list", {}), { checkouts: [] });
-  ok(await f.invoke("creation.identify", local), { project: "alpha" });
+  ok(await f.invoke("creation.identify", local), { project: "alpha", root: f.alphaRow.folder });
   ok(await f.other("creation.list", {}), { checkouts: [] });
 
   denied(await f.invoke("creation.remember", local, "beta"));
@@ -940,7 +953,7 @@ test("the service merges Windows drive and separator variants across clients wit
 test("remote verification passes the observed folder as data, not as the probe working directory", { timeout: 30000 }, async (t) => {
   const f = await fixture(t);
   ok(await f.invoke("creation.identify", { folder: windowsChild, machine: "workstation", systemId: "windows-core" }),
-    { project: "alpha" });
+    { project: "alpha", root: windowsRoot });
   ok(await f.other("creation.resolve", { project: "alpha", systemId: "windows-core", folder: windowsRoot }),
     { ...f.remoteRow, machine: "windows-at-desk" });
   const probes = f.remoteProbes();
@@ -965,7 +978,8 @@ test("remember requires application writes while creation reads remain available
   assert.deepEqual(response, { status: 403, body: { error: "write_disabled" } });
   const rejected = await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha");
   denied(rejected);
-  ok(await f.invoke("creation.identify", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"), { project: "alpha" });
+  ok(await f.invoke("creation.identify", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"),
+    { project: "alpha", root: f.alphaRow.folder });
   ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }), { ...f.alphaRow, machine: null });
   f.noSideEffects();
   denied(rejected, "writes_disabled");
@@ -1077,7 +1091,7 @@ test("the adapter does not retry a committed remember when confirmation is repla
 test("the adapter reports a refused connection as unreachable, not as an uncertain remember write", { timeout: 30000 }, async (t) => {
   const f = await fixture(t, { seedMappings: false });
   const params = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
-  ok(await f.invoke("creation.identify", params, "alpha"), { project: "alpha" });
+  ok(await f.invoke("creation.identify", params, "alpha"), { project: "alpha", root: windowsRoot });
   const probeCount = f.remoteProbes().length;
   const requests = [...f.requests];
   const { hostname, port } = new URL(f.tls.url);
@@ -1109,7 +1123,7 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
     { folder: `${windowsRoot}\\src`, machine: "workstation", systemId: "windows-core" }, "alpha");
   ok(await resolveLocal(), { ...f.alphaRow, machine: null });
   ok(await resolveRemote(), { ...f.remoteRow, machine: "workstation" });
-  ok(await identifyRemote(), { project: "alpha" });
+  ok(await identifyRemote(), { project: "alpha", root: windowsRoot });
   denied(await identifyLocal("other-core"));
 
   const betaRecord = join(f.store, "projects", "beta.md");
@@ -1118,12 +1132,12 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
   assert.notEqual(duplicate, original, "fixture must produce a second pinned registration for the same Git identity");
   writeFileSync(betaRecord, duplicate);
   const collision = await post(f.tls, "identify", { project: "alpha", repository: alphaOrigin });
-  assert.ok(collision.status >= 400 && collision.status < 500, JSON.stringify(collision));
-  denied(await identifyLocal());
+  assert.deepEqual(collision, { status: 409, body: { error: "repository_ambiguous" } });
+  denied(await identifyLocal(), "checkout_changed");
   denied(await f.invoke("creation.remember", { folder: f.childFolder, machine: null, systemId: "linux-core" }, "alpha"));
   denied(await resolveLocal());
   writeFileSync(betaRecord, original);
-  ok(await identifyLocal(), { project: "alpha" });
+  ok(await identifyLocal(), { project: "alpha", root: f.alphaRow.folder });
 
   const alphaRecord = join(f.store, "projects", "alpha.md");
   const registered = readFileSync(alphaRecord, "utf8");
@@ -1148,6 +1162,9 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
   denied(await resolveRemote());
   f.state({ reachedId: "different-core" });
   denied(await resolveRemote());
+  const authorityRequestsBeforeWrongCore = f.requests.length;
+  denied(await identifyRemote(), "checkout_changed");
+  assert.equal(f.requests.length, authorityRequestsBeforeWrongCore, "a probe on the wrong core cannot reach the authority");
   f.state({ temporary: true });
   denied(await resolveRemote());
   f.state({ swapAfterProbe: true });
@@ -1161,7 +1178,37 @@ test("creation clients fail closed on stale paths, conflicting origins, and chan
     changedInFlight = true;
     f.state({ remoteId: "replacement-core" });
   });
-  denied(await identifyRemote());
+  denied(await identifyRemote(), "checkout_changed");
   assert.equal(changedInFlight, true, "fixture must swap the route while HTTPS identification is in flight");
+  f.noSideEffects();
+});
+
+test("creation identify leaves a registration snapshot race uncertain", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const params = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  let intercepted = false;
+  f.beforeReply((path, status) => {
+    if (path !== "/v1/creation/identify") return;
+    assert.equal(status, 200, "the actual checkout and registered project still match");
+    intercepted = true;
+    return { status: 409, body: { error: "project_changed" } };
+  });
+  denied(await f.invoke("creation.identify", params, "alpha"), "service_error");
+  assert.equal(intercepted, true, "exercise the authority's snapshot-conflict wire response");
+  f.noSideEffects();
+});
+
+test("creation identify distinguishes a readable non-GitHub origin from a timed-out probe", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const local = { folder: f.childFolder, machine: null, systemId: "linux-core" };
+  const remote = { folder: windowsChild, machine: "workstation", systemId: "windows-core" };
+  ok(await f.invoke("creation.identify", local, "alpha"), { project: "alpha", root: f.alphaRow.folder });
+  await f.run("git", ["-C", f.alphaRow.folder, "remote", "set-url", "origin", "https://git.example.invalid/team/alpha.git"]);
+  const before = f.requests.length;
+
+  denied(await f.invoke("creation.identify", local, "alpha"), "checkout_changed");
+  f.state({ probeTimedOut: true });
+  denied(await f.invoke("creation.identify", remote, "alpha"), "verification_failed");
+  assert.equal(f.requests.length, before, "neither probe result sends an unverified origin to the authority");
   f.noSideEffects();
 });

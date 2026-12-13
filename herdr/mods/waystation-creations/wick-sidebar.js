@@ -1,10 +1,11 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
 import { closeOverlay, layout, openOverlay, window } from "herdr";
+import { cachedProjectIcons } from "./cached-icons.js";
 import { displayProjectName, layoutService, projectName, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
-import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
+import { findNode, PANEL_HEADER, previewArt, previewArtSlot, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
 import { wickClient } from "./wick-cli.js";
 
 const BLOCK = "wick";
@@ -121,7 +122,7 @@ export class WickSidebar {
           results.forEach((result, index) => {
             if (result.status === "rejected") failed = true;
             else if (result.value) rows.push({
-              project: batch[index], projectName: projectName(projectNames, batch[index]),
+              project: batch[index], iconProject: result.value.project, projectName: projectName(projectNames, batch[index]),
               title: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
             });
           });
@@ -190,13 +191,17 @@ export class WickSidebar {
     const list = v_flex().id("wick-previews").flex_1().min_h(0)
       .px(narrow ? 0 : 8).pb(LIST_BOTTOM).overflow_y_scrollbar().mode("hover");
     if (narrow) list.items_center();
+    const projectIcon = cachedProjectIcons(scope?.authority);
     for (const [index, row] of (scope?.rows ?? []).entries()) {
       const project = row.projectName ?? row.project;
+      const art = projectIcon(row.iconProject);
       const label = `${project}: ${row.title}`;
       const item = button(t, `wick-preview-${row.project}`, label, () => this.open(scope, row)).tooltip(label);
       if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
-      list.child(narrow ? item.w(36).justify_center().child([...project][0].toUpperCase()) :
-        item.w_full().h(PREVIEW_HEIGHT).px(7).child(v_flex().min_w(0).flex_1()
+      list.child(narrow ? item.w(36).justify_center().child(art ? previewArt(art) : [...project][0].toUpperCase()) :
+        item.w_full().h(PREVIEW_HEIGHT).px(7)
+          .when(Boolean(art), el => el.gap(6).child(previewArtSlot(art)))
+          .child(v_flex().min_w(0).flex_1()
           .child(text(t, project).text_size(13).font_semibold().truncate())
           .child(text(t, row.title, t.muted).truncate())));
     }

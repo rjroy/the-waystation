@@ -2,12 +2,14 @@
 // This is a description-level mod host, not a replacement for a native render.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const profile = "/fixture/herdr-profile";
 const layout = JSON.parse(await readFile(resolve(root, "layouts/waystation.json"), "utf8"));
 function find(node, id) {
   return node.id === id ? node : node.children?.map(n => find(n, id)).find(Boolean);
@@ -42,6 +44,14 @@ test("the Waystation layout binds its own header and activity mods", () => {
   assert.equal(find(layout, "sidebar-footer")?.content?.mod, "sheet-side");
 });
 
+test("Space marks defaults to Icon and keeps Color and Letter choices", () => {
+  const marks = layout.options.space_marks;
+  assert.equal(marks.kind, "choice");
+  assert.equal(marks.default, "icon");
+  assert.deepEqual(Object.fromEntries(marks.choices.map(({ value, label }) => [value, label])),
+    { color: "Color", letter: "Letter", icon: "Icon" });
+});
+
 test("the dividers above Observations and What's next? resize their fixed panels", () => {
   for (const id of ["observations", "wick"]) {
     const parent = findParent(layout, id);
@@ -62,7 +72,8 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 });
 
 function makeElement() {
-  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null,
+  const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
+    boxSize: null, borderWidth: null, borderColor: null,
     tabStop: false, focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
@@ -80,6 +91,10 @@ function makeElement() {
         if (key === "accessibility_label") target.label = args[0];
         if (key === "tooltip") target.tip = args[0];
         if (key === "bg") target.fill = args[0];
+        if (key === "size") target.boxSize = args[0];
+        if (key === "border") target.borderWidth = args[0];
+        if (key === "border_1") target.borderWidth = 1;
+        if (key === "border_color") target.borderColor = args[0];
         if (key === "selectable") target.isSelectable = args[0] ?? true;
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
@@ -189,21 +204,33 @@ async function host(state, target = mod) {
     theme: () => new Proxy({}, { get: (_, key) => String(key) }),
     checking: () => isCreations && !state.liveCreations,
     focused: () => state.focused ?? null,
-    shared: key => state.shared?.[key] ?? null,
+    // `shared` persists JSON values across mods. Each read crosses into the
+    // view's runtime by value, not by JS reference.
+    shared: key => JSON.parse(JSON.stringify(state.shared?.[key] ?? null)),
     window: () => state.window === undefined ? { platform: "linux", active: true, visible: true } : state.window,
     run: (command, args) => calls.push({ command, args }),
     setAgentOrder: order => state.onAgentOrder?.([...order]),
-    setShared: (key, value) => state.onSharedWrite?.(key, value) ?? null,
+    setShared: (key, value) => {
+      const published = JSON.parse(JSON.stringify(value ?? null));
+      (state.shared ??= {})[key] = published;
+      state.onSharedWrite?.(key, published);
+      // Tests explicitly render affected views after writes, as Herdr does
+      // when shared state changes.
+      return null;
+    },
     closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
+    appHome: () => profile,
+    readTextFile: async (path, options) => state.readTextFile?.(path, options) ?? null,
+    writeTextFile: async (path, value, expected) => state.writeTextFile(path, value, expected),
     hc: args => state.hc?.(args) ?? null,
     keys: () => [],
     updates: () => ({ app: {}, mode: "" }),
     watchFolder: () => null,
   };
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
-    v_flex: makeElement, image: makeElement,
+    v_flex: makeElement, image: path => { const element = makeElement(); element.imagePath = path; return element; },
     svg: path => { const element = makeElement(); element.svgPath = path; return element; },
     Button: { new: makeElement },
     TextView: {
@@ -233,7 +260,7 @@ async function host(state, target = mod) {
     }
     return sources.get(path);
   }
-  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui }).map(([name, exports]) =>
+  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui, crypto: { createHash } }).map(([name, exports]) =>
     [name, new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context, identifier: name })]));
@@ -892,7 +919,7 @@ function remembers(h, folder) {
 function identifyLocalOrchard(openFolder = repo.folder) {
   return ({ folder, machine, systemId }) =>
     folder === openFolder && machine === null && systemId === repo.systemId
-      ? serviceResult({ project: repo.project })
+      ? serviceResult({ project: repo.project, root: repo.folder })
       : serviceError("unregistered", "The live directory is not this registered repository.");
 }
 
@@ -1218,6 +1245,7 @@ test("Multiline core observation opens read-only and can be closed without rewri
 async function creationsHost({
   service = linuxService, checkouts = [], remote = [], known, resolveCheckout, rememberCheckout, identifyCheckout,
   window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [], projectNames,
+  layoutOptions = { space_marks: "letter" }, shared, readTextFile, writeTextFile,
 } = {}) {
   const invocations = [];
   const configured = withService(service);
@@ -1245,7 +1273,7 @@ async function creationsHost({
     agents: [], terminals: [], panes: [],
     spaces: [nativeSpace("Ordinary shell", "/scratch"), ...initialSpaces],
     machines: [{ name: null, layout: "ready" }, ...remote.map(({ name }) => ({ name, layout: "ready" }))],
-    remote, window, now, storage,
+    remote, window, now, storage, layoutOptions, shared, readTextFile, writeTextFile,
     hc: args => {
       switch ([...args].filter(arg => arg !== "--json").join(" ")) {
         case "server status": return json({ core: { id: localId, name: "workstation" } });
@@ -1907,7 +1935,7 @@ async function observationWithFocusedCheckout({ checkouts, inspection, service =
     checkouts, service,
     identifyCheckout: () => {
       if (inspection === "unavailable") return serviceError("unavailable", "Checkout inspection failed");
-      return serviceResult({ project: inspection === "replacement" ? "mill" : repo.project });
+       return serviceResult({ project: inspection === "replacement" ? "mill" : repo.project, root: repo.folder });
     },
   });
   const pane = { tab: "tab-focus", pane: "pane-focus", terminal: "t1", cwd: repo.folder, focused: true };
@@ -2114,7 +2142,7 @@ test("Creations re-identifies a live Windows directory before using its saved pr
   const h = await creationsHost({
     checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     initialSpaces: [nativeSpace("windows-current", windowsRepo.folder, alias, { name: "Windows shell" })],
-    identifyCheckout: () => serviceResult({ project: current.project }),
+    identifyCheckout: () => serviceResult({ project: current.project, root: current.folder }),
     rememberCheckout: params => {
       assert.deepEqual(params, target);
       if (!checkouts.some(row => row.project === current.project)) checkouts.push(current);
@@ -2143,7 +2171,7 @@ test("Creations re-identifies an open Space when an authority refresh removes it
     initialSpaces: [nativeSpace("refreshing-checkout", repo.folder, null, { name: "Continuously open checkout" })],
     identifyCheckout: params => {
       assert.deepEqual(params, target);
-      return serviceResult({ project });
+      return serviceResult({ project, root: repo.folder });
     },
     rememberCheckout: params => {
       assert.deepEqual(params, target);
@@ -2187,7 +2215,7 @@ test("Creations deduplicates Windows drive-letter and separator spellings withou
       nativeSpace("windows-equivalent", equivalent, alias),
       nativeSpace("windows-different", different, alias),
     ],
-    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    identifyCheckout: ({ folder }) => serviceResult({ project: windowsRepo.project, root: folder }),
     rememberCheckout: ({ folder, systemId }) => {
       // The service persists exact spellings; deduplication belongs to discovery.
       const row = { project: windowsRepo.project, folder, systemId };
@@ -2221,7 +2249,7 @@ test("Creations accepts the authority's first Windows spelling for a live direct
   const h = await creationsHost({
     checkouts, remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     initialSpaces: [nativeSpace("windows-primary", folder, alias, { name: "Windows checkout" })],
-    identifyCheckout: () => serviceResult({ project: windowsRepo.project }),
+    identifyCheckout: ({ folder }) => serviceResult({ project: windowsRepo.project, root: folder }),
     rememberCheckout: params => {
       assert.ok([folder, variant].includes(params.folder));
       assert.equal(params.machine, alias);
@@ -2736,6 +2764,851 @@ test("Creations retains the native letter and color when a checkout closes and t
   remounted.state.layout = rail;
   const folded = actionableRows(remounted.view.render(), repo.project)[0];
   assert.equal(glyphFill(folded, "S"), "#7461e0", "the same persisted mark identifies the folded reopen action");
+});
+
+const orchardIconPath = `${repo.folder}/.waystation/icon.svg`;
+const orchardIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12" viewBox="0 0 24 12">
+  <rect x="1" y="1" width="10" height="10" fill="#d16c31"/>
+  <circle cx="18" cy="6" r="5" fill="#227e96" opacity=".6"/>
+</svg>`;
+
+async function projectMarkHost(readIcon, spaceMarks, {
+  failStage = () => false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
+  identifyError = () => null, remote, known, rememberCheckout, onMachineList, shared = {},
+} = {}) {
+  const reads = [];
+  const writes = [];
+  const files = new Map();
+  const machine = remote?.name ?? null;
+  const h = await creationsHost({
+    checkouts: [checkout], known, rememberCheckout, onMachineList,
+    remote: remote ? [remote] : [],
+    identifyCheckout: ({ folder, machine: on, systemId }) => {
+      if (folder !== checkout.folder || on !== machine || systemId !== checkout.systemId) {
+        return serviceError("unregistered", "The live directory is not this registered repository.");
+      }
+      const code = identifyError();
+      return code ? serviceError(code, "Could not identify the checkout.")
+        : serviceResult({ project: currentProject(), root: repo.folder });
+    },
+    initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, machine, { name: "Shell identity" })] : [],
+    resolveCheckout: () => serviceResult({ ...checkout, machine }),
+    shared: Object.assign(shared, { "space.colors": { "marked-id": "ansi5" } }),
+    layoutOptions: spaceMarks === undefined ? {} : { space_marks: spaceMarks },
+    readTextFile(path, options) {
+      if (path !== orchardIconPath) return files.get(path) ?? null;
+      reads.push(options?.on ?? null);
+      return readIcon();
+    },
+    writeTextFile(path, value, expected) {
+      writes.push(path);
+      if (failStage() || (files.get(path) ?? null) !== expected) throw new Error("Could not stage the icon");
+      files.set(path, value);
+      return null;
+    },
+  });
+  return { ...h, reads, writes, files };
+}
+
+function orchardRow(tree) {
+  const rows = actionableRows(tree, repo.project);
+  assert.equal(rows.length, 1, "expected exactly one actionable orchard row");
+  return rows[0];
+}
+
+function closedProjectRow(tree, checkout) {
+  const rows = elements(tree, row => row.click && row.label?.startsWith(`Open ${checkout.project} on `) &&
+    row.label.endsWith(` in ${checkout.folder}`));
+  assert.equal(rows.length, 1, "expected exactly one Closed action for the saved checkout");
+  return rows[0];
+}
+
+function markedOpenRow(tree) {
+  const rows = actionableRows(tree, "Shell identity").filter(row => row.down.right);
+  assert.equal(rows.length, 1, "expected exactly one Open row for the native Space");
+  return rows[0];
+}
+
+const markImages = row => elements(row, node => typeof node.imagePath === "string");
+
+function stagedMark(h, row) {
+  const images = markImages(row);
+  assert.equal(images.length, 1, "use a full-color image, not a theme-tinted SVG mask");
+  const [{ imagePath: path, boxSize }] = images;
+  assert.equal(boxSize, 18, "the icon fits the existing mark dimensions");
+  assert.ok(!path.startsWith("/") && !path.includes(":") && !path.split("/").includes(".."),
+    "the native image source is a profile-relative asset");
+  const content = h.files.get(`${profile}/${path}`);
+  assert.ok(content, "the rendered asset contains the bytes staged in the profile");
+  return { path, content };
+}
+
+function foldProjectMarks(h) {
+  const rail = structuredClone(h.state.layout);
+  const sidebar = find(rail, "sidebar");
+  sidebar.size.px = sidebar.min;
+  h.state.layout = rail;
+}
+
+const cachedProjects = [
+  { project: "orchard", observation: "Check the fallen branch", recommendation: "Inspect the young grafts." },
+  { project: "mill", observation: "Check the loose hinge", recommendation: "Compare the grain samples." },
+];
+const sharedDisplayName = "Fruit Archive";
+const activityProgramIcon = "icons/fixture-agent.svg";
+const cachedActivity = [
+  ["Blocked graft check", "blocked"],
+  ["Unread graft result", "done"],
+  ["Working on grafts", "working"],
+  ["Pinned graft follow-up", "idle"],
+];
+
+async function cachedIconViews() {
+  const shared = { layout: "waystation" };
+  const configured = withService(linuxService);
+  const wick = find(configured, "wick");
+  wick.size.px = wick.min + 100;
+  const agents = [
+    ...cachedActivity.map(([title, status], i) => ({
+      ...agent(`graft-${i}`, status, title, "Old pane label"),
+      space: "marked-id", pinned: status === "idle",
+    })),
+    { ...agent("another-pane", "done", "Same display name", "Shell identity"), space: "other-id" },
+    { ...agent("other-machine/pane", "done", "Same Space ID elsewhere", "Shell identity"), space: "marked-id" },
+  ].map(row => ({ ...row, program: { ...program, icon: activityProgramIcon } }));
+  const io = [];
+  const invocations = [];
+  let source = orchardIcon;
+  let creation;
+  const panels = await Promise.all(["observations", "wick", "agents"].map(async id => {
+    const { mod, props } = find(configured, id).content;
+    const state = {
+      shared, layout: structuredClone(configured), liveCreations: true, creationProps: props,
+      agents, terminals: [],
+      spaces: [
+        nativeSpace("marked-id", repo.folder, null, { name: "Shell identity" }),
+        nativeSpace("other-id", "/scratch", null, { name: "Shell identity" }),
+        nativeSpace("marked-id", repo.folder, "other-machine", { name: "Shell identity" }),
+      ],
+      machines: [{ name: null, layout: "ready" }, { name: "other-machine", layout: "ready" }],
+      hc(args) { io.push([id, "hc", [...args]]); },
+      readTextFile(path) {
+        io.push([id, "read", path]);
+        return creation?.files.get(path) ?? null;
+      },
+      writeTextFile(path) { io.push([id, "write", path]); },
+      exec(file, args, options) {
+        const service = find(state.layout, "spaces").content.props.waystationService;
+        return serviceExec(service, invocations, ({ operation, params }) => {
+          const projectNames = Object.fromEntries(cachedProjects.map(({ project }) => [project, sharedDisplayName]));
+          if (id === "observations" && operation === "observation.overview") {
+            return serviceResult({ total: cachedProjects.length, projectNames, observations: cachedProjects.map(
+              ({ project, observation }, i) => ({ id: `${project}-${i + 1}`, project, name: observation,
+                status: "observation", revision: "rev:fixture" }),
+            ) });
+          }
+          if (operation === "projects.list" && id !== "agents") {
+            return serviceResult({ projects: Object.keys(projectNames), projectNames });
+          }
+          if (id === "wick" && operation === "wick.latest") {
+            const row = cachedProjects.find(({ project }) => project === params.project);
+            assert.ok(row, "Wick reads a registered project");
+            return serviceResult({ project: row.project, answer: { text: row.recommendation, issueIds: [] } });
+          }
+          io.push([id, "unexpected operation", operation]);
+          return serviceError("unexpected", `Unexpected ${operation} from ${id}`);
+        })(file, args, options);
+      },
+    };
+    return { ...await host(state, mod), state };
+  }));
+  await Promise.all(panels.map(h => visit(h, 2)));
+
+  return {
+    panels, shared,
+    async learn() {
+      creation = await projectMarkHost(() => source, undefined, { shared });
+      const mark = stagedMark(creation, orchardRow(await visit(creation, 2)));
+      assert.ok(creation.reads.length, "Creations must discover the icon");
+      return mark.path;
+    },
+    async removeSource() {
+      source = null;
+      await creation.tick(60_000);
+      assert.equal(markImages(orchardRow(await visit(creation, 2))).length, 0, "Creations drops the missing icon");
+    },
+    assertCacheOnly() {
+      assert.deepEqual(io, [], "consumer views do not discover, read, or stage project icons");
+      assert.deepEqual(new Set(invocations.map(call => call.operation)),
+        new Set(["observation.overview", "projects.list", "wick.latest"]),
+        "only the existing preview requests run");
+    },
+  };
+}
+
+function cachedIconRows(panels) {
+  const [observations, wick, activity] = panels.map(h => h.view.render());
+  const row = (tree, name) => {
+    const item = clickable(tree, name);
+    assert.ok(item, `expected an accessible row for ${name}`);
+    return item;
+  };
+  return {
+    observations: cachedProjects.map(({ observation }) => row(observations, observation)),
+    wick: cachedProjects.map(({ recommendation }) => row(wick, recommendation)),
+    activity: cachedActivity.map(([title]) => row(activity, title)),
+    mismatches: ["Same display name", "Same Space ID elsewhere"].map(title => row(activity, title)),
+  };
+}
+
+const iconPaths = row => markImages(row).map(node => node.imagePath);
+
+function assertPreviewIcons(rows, path) {
+  for (const previews of [rows.observations, rows.wick]) {
+    assert.deepEqual(iconPaths(previews[0]), path ? [path] : []);
+    assert.deepEqual(iconPaths(previews[1]), [], "two projects with the same display name do not share an icon");
+  }
+}
+
+function assertActivityIcon(row, path, status) {
+  assert.deepEqual(iconPaths(row), [path], `${status}: replace the regular rail symbol as well as the separate marker`);
+  const indicators = elements(row, node => node.fill === status || node.borderColor === status);
+  assert.equal(indicators.length, 1, `${status}: render only one status indicator`);
+  assert.equal(indicators[0].borderColor, status, `${status}: use the status color as an outline, not a fill`);
+  assert.notEqual(indicators[0].fill, status, `${status}: preserve the artwork's transparent areas`);
+  assert.ok(indicators[0].borderWidth > 0, `${status}: the outline must be visible`);
+  assert.deepEqual(iconPaths(indicators[0]), [path], `${status}: the outline surrounds the cached icon`);
+}
+
+function assertActivityFallback(row, status, rail) {
+  assert.deepEqual(iconPaths(row), rail ? [activityProgramIcon] : []);
+  assert.equal(elements(row, node => node.fill === status || node.borderColor === status).length, 1,
+    `${status}: keep the original status marker without a cached icon`);
+}
+
+test("Cached project icons are reused across sidebar views without additional discovery or reads", async () => {
+  const h = await cachedIconViews();
+  const cold = cachedIconRows(h.panels);
+  assertPreviewIcons(cold, null);
+  cold.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], false));
+  const path = await h.learn();
+  for (const rail of [false, true]) {
+    if (rail) h.panels.forEach(foldProjectMarks);
+    const rows = cachedIconRows(h.panels);
+    assertPreviewIcons(rows, path);
+    rows.activity.forEach((row, i) => assertActivityIcon(row, path, cachedActivity[i][1]));
+    rows.mismatches.forEach(row => assertActivityFallback(row, "done", rail));
+    if (rail) {
+      assert.ok(elements(rows.observations[1], node => typeof node.svgPath === "string" &&
+        node.svgPath.endsWith("/file-text.svg")).length, "Observations keeps its rail glyph without a match");
+      for (const row of [rows.observations[1], rows.wick[1]]) {
+        assert.match(text(row), /\bF\b/, "the shared project display name supplies the rail fallback letter");
+      }
+    }
+  }
+  h.assertCacheOnly();
+});
+
+test("Cached project icons stay unused in Color and Letter and clear after Creations loses the source", async () => {
+  const h = await cachedIconViews();
+  const path = await h.learn();
+  h.panels.forEach(foldProjectMarks);
+  for (const mode of ["color", "letter", "icon"]) {
+    h.panels.forEach(({ state }) => { state.layoutOptions = { space_marks: mode }; });
+    const rows = cachedIconRows(h.panels);
+    assertPreviewIcons(rows, mode === "icon" ? path : null);
+    rows.activity.forEach((row, i) => {
+      const status = cachedActivity[i][1];
+      if (mode === "icon") assertActivityIcon(row, path, status);
+      else assertActivityFallback(row, status, true);
+    });
+  }
+  await h.removeSource();
+  const removed = cachedIconRows(h.panels);
+  assertPreviewIcons(removed, null);
+  removed.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], true));
+  h.assertCacheOnly();
+});
+
+test("Cached project icons do not cross layout or service scope changes", async t => {
+  for (const scope of ["layout", "service"]) {
+    await t.test(scope, async () => {
+      const h = await cachedIconViews();
+      const path = await h.learn();
+      const warm = cachedIconRows(h.panels);
+      assertPreviewIcons(warm, path);
+      assertActivityIcon(warm.activity[0], path, "blocked");
+
+      // Leave the producer untouched: consumer views cannot trust the old
+      // published values even if Creations hasn't rerendered or polled yet.
+      if (scope === "layout") h.shared.layout = "another-layout";
+      else for (const { state } of h.panels) {
+        find(state.layout, "spaces").content.props.waystationService = {
+          ...linuxService, url: "https://other-waystation.example.test",
+        };
+      }
+      const activity = h.panels[2].view.render();
+      assertActivityFallback(clickable(activity, cachedActivity[0][0]), "blocked", false);
+      await Promise.all(h.panels.slice(0, 2).map(panel => visit(panel, 2)));
+      const changed = cachedIconRows(h.panels);
+      assertPreviewIcons(changed, null);
+      changed.activity.forEach((row, i) => assertActivityFallback(row, cachedActivity[i][1], false));
+      h.assertCacheOnly();
+    });
+  }
+});
+
+test("Cached project icons rescope without replaying an unconfirmed Creations write on the same service", async () => {
+  const h = await cachedIconViews();
+  const pendingFolder = "/checkout/pending";
+  const creation = await projectMarkHost(() => orchardIcon, "icon", {
+    shared: h.shared,
+    rememberCheckout: ({ folder }) => folder === pendingFolder
+      ? serviceError("write_outcome_unknown", "The checkout write was dispatched but not confirmed.")
+      : undefined,
+  });
+  const { path } = stagedMark(creation, orchardRow(await visit(creation, 2)));
+  assertPreviewIcons(cachedIconRows(h.panels), path);
+
+  creation.state.spaces.push(nativeSpace("pending-id", pendingFolder, null, { name: "Pending checkout" }));
+  await visit(creation);
+  const original = [{ folder: pendingFolder, machine: null, systemId: repo.systemId }];
+  assert.deepEqual(remembers(creation, pendingFolder), original, "the open Space already had one unconfirmed write");
+
+  h.shared.layout = "another-layout";
+  creation.state.layout = structuredClone(creation.state.layout);
+  const rescoped = cachedIconRows(h.panels);
+  assertPreviewIcons(rescoped, null);
+  assertActivityFallback(rescoped.activity[0], "blocked", false);
+
+  // Let inventory and discovery run again without changing the service,
+  // checkout directory or native Space.
+  await creation.tick(31_000);
+  const tree = await visit(creation);
+  assert.ok(actionableRows(tree, "Pending checkout").some(row => row.down.right), "the unchanged native Space remains available");
+  assert.deepEqual(remembers(creation, pendingFolder), original, "rescoping artwork must not retry an unconfirmed write");
+  h.assertCacheOnly();
+});
+
+test("Space marks uses the repository SVG by default in open, closed, and folded rows", async () => {
+  const h = await projectMarkHost(() => orchardIcon);
+  const live = orchardRow(await visit(h, 2));
+  assert.ok(h.reads.length > 0 && h.reads.every(on => on === null), "read the icon from the checkout's machine");
+  assert.match(text(live), /orchard/);
+  const { path, content } = stagedMark(h, live);
+  const viewport = /^<svg\b[^>]*>/.exec(content)?.[0];
+  assert.match(viewport ?? "", /\bwidth="(\d+(?:\.\d+)?)"[^>]*\bheight="\1"/, "the native image viewport is square");
+  assert.match(viewport, /\bviewBox="0 0 24 12"/);
+  assert.match(viewport, /\bpreserveAspectRatio="xMidYMid meet"/, "the wide artwork is contained, not stretched");
+  assert.ok(content.includes(orchardIcon), "retain both source colors, opacity, and the transparent margins");
+  assert.equal(glyphFill(live, "S"), null);
+
+  foldProjectMarks(h);
+  const liveRail = orchardRow(h.view.render());
+  assert.equal(stagedMark(h, liveRail).path, path);
+  assert.doesNotMatch(text(liveRail), /orchard/, "the folded row keeps its label accessible without displaying it");
+  await h.click(repo.project);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+
+  h.state.spaces = [];
+  const closedRail = orchardRow(await visit(h, 2));
+  assert.equal(stagedMark(h, closedRail).path, path);
+  assert.doesNotMatch(text(closedRail), /orchard/);
+  await h.click(repo.project);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.folder ?? args?.id]),
+    [["space.select", "marked-id"], ["space.new", repo.folder]], "the folded icon still opens the exact checkout");
+});
+
+test("Space marks respects explicit Color and Letter even when a repository icon exists", async t => {
+  for (const mode of ["color", "letter"]) {
+    await t.test(mode, async () => {
+      const h = await projectMarkHost(() => orchardIcon, mode);
+      const expanded = orchardRow(await visit(h, 2));
+      foldProjectMarks(h);
+      const folded = orchardRow(h.view.render());
+      for (const [row, dotSize] of [[expanded, 9], [folded, 12]]) {
+        assert.equal(markImages(row).length, 0);
+        assert.equal(glyphFill(row, "S"), mode === "letter" ? "#7461e0" : null);
+        if (mode === "color") {
+          assert.equal(elements(row, node => node.boxSize === dotSize && node.fill === "ansi5").length, 1,
+            "explicit Color keeps the existing theme-colored dot");
+        }
+      }
+    });
+  }
+});
+
+test("Space marks uses the verified worktree root for Open and Closed without changing the reopen folder", async t => {
+  const checkout = { ...repo, folder: `${repo.folder}/src` };
+  for (const startsOpen of [true, false]) {
+    await t.test(startsOpen ? "Open Space" : "Closed checkout", async () => {
+      const h = await projectMarkHost(() => orchardIcon, "icon", { checkout, startsOpen });
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(operationCalls(h, "creation.identify").some(({ params }) =>
+        params.folder === checkout.folder && params.systemId === checkout.systemId));
+      assert.ok(stagedMark(h, row).content.includes(orchardIcon));
+      await h.click(repo.project);
+      assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.folder ?? args?.id]),
+        [startsOpen ? ["space.select", "marked-id"] : ["space.new", checkout.folder]]);
+    });
+  }
+});
+
+test("Space marks clears a Closed icon when the saved folder belongs to a different project", async () => {
+  let project = repo.project;
+  const h = await projectMarkHost(() => project === repo.project ? orchardIcon
+    : orchardIcon.replace("#d16c31", "#121212"), "icon", { startsOpen: false, currentProject: () => project });
+  stagedMark(h, orchardRow(await visit(h, 2)));
+
+  project = "mill";
+  await h.tick(60_000);
+  const row = orchardRow(await visit(h, 2));
+  assert.equal(markImages(row).length, 0, "history cannot lend its project label to the new repository's artwork");
+  assert.equal(h.writes.length, 1, "the now-unmatched repository artwork was not staged");
+  assert.ok(glyphFill(row, "O"), "the historical row retains a Letter fallback");
+});
+
+const svgWith = content => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">${content}</svg>`;
+
+test("Space marks falls back to Letter for missing, unreadable, or unsafe repository SVG", async t => {
+  for (const [name, readIcon] of [
+    ["absent", () => null],
+    ["read failure", () => { throw new Error("Icon file is unreadable"); }],
+    ["malformed XML", () => orchardIcon.replace("</svg>", "</wrong>")],
+    ["not SVG", () => "not an SVG image"],
+    ["invalid path geometry", () => svgWith('<path d="invalid"/>')],
+    ["invalid rectangle geometry", () => svgWith('<rect width="oops" height="10"/>')],
+    ["invalid polygon geometry", () => svgWith('<polygon points="oops"/>')],
+    ["invalid polyline geometry", () => svgWith('<polyline points="invalid"/>')],
+    ["invalid line geometry", () => svgWith('<line x2="oops" stroke="black"/>')],
+    ["shape illegally nested in a gradient", () => svgWith('<linearGradient><rect width="12" height="12"/></linearGradient>')],
+    ["script", () => svgWith("<script>void 0</script>")],
+    ["event handler on an accessible root", () => svgWith('<title id="a5-title">Orchard</title><rect width="24" height="12"/>')
+      .replace("<svg ", '<svg role="img" aria-labelledby="a5-title" onclick="void 0" ')],
+    ["external resource", () => svgWith('<image href="https://image.example.invalid/icon.png" width="24" height="12"/>')],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(readIcon, "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(h.reads.length > 0, "exercise the icon lookup rather than a path that skips it");
+      assert.equal(h.writes.length, 0, "do not stage untrusted or missing content");
+      assert.equal(markImages(row).length, 0);
+      assert.equal(glyphFill(row, "S"), "#7461e0");
+    });
+  }
+});
+
+test("Space marks accepts an accessible SVG root with a title and description", async t => {
+  const metadata = '<title id="a5-title">Orchard</title><desc id="a5-description">A two-color orchard mark.</desc>';
+  for (const [name, aria] of [
+    ["title and description references", 'aria-labelledby="a5-title a5-description"'],
+    ["plain label and description reference", 'aria-label="Orchard &amp; grafting tools" aria-describedby="a5-description"'],
+  ]) {
+    await t.test(name, async () => {
+      const source = svgWith(metadata + '<rect width="24" height="12" fill="#d16c31"/>')
+        .replace("<svg ", `<svg role="img" ${aria} `);
+      const h = await projectMarkHost(() => source, "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(stagedMark(h, row).content.includes(source), "retain the safe accessibility metadata and artwork");
+      assert.equal(glyphFill(row, "S"), null);
+    });
+  }
+});
+
+test("Space marks accepts a gradient in defs referenced by a visible shape", async () => {
+  const gradient = '<defs><linearGradient id="mark"><stop offset="0" stop-color="#d16c31"/>' +
+    '<stop offset="1" stop-color="#227e96"/></linearGradient></defs>';
+  const shape = '<rect width="24" height="12" fill="url(#mark)"/>';
+  const h = await projectMarkHost(() => svgWith(gradient + shape), "icon");
+  const row = orchardRow(await visit(h, 2));
+  assert.ok(stagedMark(h, row).content.includes(gradient + shape), "the local gradient and its consumer survive staging");
+  assert.equal(glyphFill(row, "S"), null);
+});
+
+test("Space marks accepts valid polygon, polyline, and line artwork", async t => {
+  for (const [name, shape] of [
+    ["polygon", '<polygon points="1,10 12,1 23,10" fill="#d16c31"/>'],
+    ["polyline", '<polyline points="1 10 12 1 23 10" fill="none" stroke="#227e96"/>'],
+    ["line", '<line x2="23" y2="10" stroke="black"/>'],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(() => svgWith(shape), "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(stagedMark(h, row).content.includes(shape), "valid geometry survives staging");
+      assert.equal(glyphFill(row, "S"), null);
+    });
+  }
+});
+
+test("Space marks looks up every eligible checkout even when earlier entries are due for refresh", async () => {
+  const checkouts = Array.from({ length: 181 }, (_, n) => ({ ...repo, folder: `${repo.folder}-${n}` }));
+  const folders = new Set(checkouts.map(row => row.folder));
+  const reads = new Map();
+  const h = await creationsHost({
+    checkouts,
+    layoutOptions: { space_marks: "icon" },
+    identifyCheckout: ({ folder }) => folders.has(folder)
+      ? serviceResult({ project: repo.project, root: folder })
+      : serviceError("unregistered", "The live directory is not this registered repository."),
+    readTextFile(path) {
+      const folder = path.slice(0, -"/.waystation/icon.svg".length);
+      if (folders.has(folder)) reads.set(folder, (reads.get(folder) ?? 0) + 1);
+      return null;
+    },
+  });
+  for (let turn = 0; turn < 75; turn++) await h.tick(1_000);
+  assert.ok(reads.get(checkouts[0].folder) > 1, "the clock reached a refresh of previously checked entries");
+  assert.deepEqual(checkouts.filter(({ folder }) => !reads.has(folder)), [],
+    "the expiration of early entries must not starve a first lookup for the tail");
+});
+
+test("Space marks falls back to Letter when a valid icon cannot be staged", async () => {
+  const h = await projectMarkHost(() => orchardIcon, "icon", { failStage: () => true });
+  const row = orchardRow(await visit(h, 2));
+  assert.ok(h.writes.length > 0, "exercise staging rather than a path that skips it");
+  assert.equal(h.files.size, 0);
+  assert.equal(markImages(row).length, 0);
+  assert.equal(glyphFill(row, "S"), "#7461e0");
+});
+
+test("Space marks retains a verified icon across transient refresh failures and recovers", async t => {
+  for (const [step, rejection] of [
+    ["identify", "service_unreachable"],
+    ["identify", "service_error"],
+    ["identify", "verification_failed"],
+    ["read", null],
+    ["stage", null],
+  ]) {
+    await t.test(rejection ?? step, async () => {
+      let failing = false;
+      let file = orchardIcon;
+      const h = await projectMarkHost(() => {
+        if (failing && step === "read") throw new Error("Temporary read failure");
+        return file;
+      }, "icon", {
+        startsOpen: false,
+        identifyError: () => failing ? rejection : null,
+        failStage: () => failing && step === "stage",
+      });
+      const readRow = async () => orchardRow(await visit(h, 2));
+      const attempts = () => {
+        if (step === "identify") return operationCalls(h, "creation.identify")
+          .filter(({ params }) => params.folder === repo.folder).length;
+        return step === "read" ? h.reads.length : h.writes.length;
+      };
+      const original = stagedMark(h, await readRow());
+
+      const before = attempts();
+      file = orchardIcon.replace("#d16c31", "#30834f");
+      failing = true;
+      await h.tick(60_000);
+      const failedRefresh = await readRow();
+      assert.ok(attempts() > before, `exercise the ${step} failure before checking the retained mark`);
+      assert.deepEqual(markImages(failedRefresh).map(image => image.imagePath), [original.path],
+        "keep displaying the last verified artwork, not a Letter or unverified replacement");
+      assert.equal(h.files.size, 1);
+
+      failing = false;
+      await h.tick(60_000);
+      const replacement = stagedMark(h, await readRow());
+      assert.notEqual(replacement.path, original.path);
+      assert.ok(replacement.content.includes(file));
+    });
+  }
+});
+
+test("Space marks clears a verified cached icon on a definitive refresh result", async t => {
+  for (const [cause, rejection] of [
+    ["unregistered checkout", "unregistered"],
+    ["confirmed checkout change", "checkout_changed"],
+    ["unsafe replacement", null],
+  ]) {
+    await t.test(cause, async () => {
+      let changed = false;
+      const h = await projectMarkHost(() => changed && cause === "unsafe replacement"
+        ? svgWith('<script>void 0</script><rect width="24" height="12"/>') : orchardIcon, "icon", {
+        startsOpen: false,
+        identifyError: () => changed ? rejection : null,
+      });
+      stagedMark(h, orchardRow(await visit(h, 2)));
+
+      changed = true;
+      await h.tick(60_000);
+      const row = orchardRow(await visit(h, 2));
+      assert.equal(markImages(row).length, 0, "revoked identity or invalid artwork must not keep a cached mark");
+      assert.equal(h.writes.length, 1, "nothing new was staged");
+      assert.ok(glyphFill(row, "O"));
+    });
+  }
+});
+
+test("Space marks retains the Open icon through uncertain discovery without granting linked action proof", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let uncertain = false;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    checkout, remote,
+    identifyError: () => uncertain ? "service_error" : null,
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const identifies = () => operationCalls(h, "creation.identify").filter(({ params }) => params.folder === repo.folder).length;
+  const before = identifies();
+
+  uncertain = true;
+  await h.tick(60_000);
+  const row = markedOpenRow(await visit(h, 2));
+  assert.ok(identifies() > before, "the failed discovery is exercised before the Open row is checked");
+  assert.deepEqual(markImages(row).map(image => image.imagePath), [original.path],
+    "the mark stays with the actual Open Space, not merely its historical Closed row");
+  await h.click("Shell identity");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the cached artwork does not give the native row a linked action");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+});
+
+test("Cached project icons stay on the verified Open Space and Activity during an inconclusive machine catalog read", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let catalogUnavailable = false;
+  let failures = 0;
+  let file = orchardIcon;
+  let project = checkout.project;
+  const h = await projectMarkHost(() => file, "icon", {
+    checkout, remote, currentProject: () => project,
+    rememberCheckout: () => serviceError("writes_disabled", "This fixture does not remember new checkouts."),
+    onMachineList() {
+      if (!catalogUnavailable) return;
+      failures++;
+      throw new Error("Temporary machine catalog failure");
+    },
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const title = "Remote graft check";
+  const address = `${remote.name}/graft`;
+  const consumerIO = [];
+  const activity = await host({
+    shared: h.state.shared, layout: h.state.layout, spaces: h.state.spaces, machines: h.state.machines, terminals: [],
+    agents: [{ ...agent(address, "blocked", title), space: "marked-id" }],
+    hc(args) { consumerIO.push(["hc", args]); },
+    exec(file) { consumerIO.push(["exec", file]); },
+    readTextFile(path) { consumerIO.push(["read", path]); },
+    writeTextFile(path) { consumerIO.push(["write", path]); },
+  });
+  const activityRow = () => {
+    const row = clickable(activity.view.render(), title);
+    assert.ok(row, "the same remote agent remains actionable while Herdr still reports its machine ready");
+    return row;
+  };
+  assertActivityIcon(activityRow(), original.path, "blocked");
+
+  catalogUnavailable = true;
+  await h.tick(60_000);
+  const duringFailure = markedOpenRow(await visit(h, 2));
+  assert.ok(failures > 0, "exercise the host's machine catalog failure");
+  assert.deepEqual(markImages(duringFailure).map(image => image.imagePath), [original.path],
+    "the last verified icon remains with the same native Open Space");
+  await h.click("Shell identity");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the visual cache does not authorize a linked action");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "marked-id"]]);
+  const duringFailureActivity = activityRow();
+  assertActivityIcon(duringFailureActivity, original.path, "blocked");
+  await clickRow(activity, duringFailureActivity);
+  assert.deepEqual(activity.calls.map(({ command, args }) => [command, args?.terminal]),
+    [["pane.focus", address]], "the icon does not give Activity anything beyond its native pane action");
+
+  catalogUnavailable = false;
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const recovered = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  assert.notEqual(recovered.path, original.path);
+  assert.ok(recovered.content.includes(file), "a recovered catalog allows artwork to be verified and refreshed");
+  assertActivityIcon(activityRow(), recovered.path, "blocked");
+
+  project = "mill";
+  await h.tick(60_000);
+  const mismatched = await visit(h, 2);
+  assert.equal(markImages(markedOpenRow(mismatched)).length, 0, "the Open Space cannot display a different project's icon");
+  assert.equal(markImages(closedProjectRow(mismatched, checkout)).length, 0, "the historical Closed row loses the icon too");
+  assertActivityFallback(activityRow(), "blocked", false);
+  assert.deepEqual(consumerIO, [], "Activity never accesses the machine catalog, the checkout, or the icon file");
+});
+
+test("Space marks retains the icon on a surviving Space that joined a verified directory", async () => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let uncertain = false;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    checkout, remote,
+    identifyError: () => uncertain ? "service_error" : null,
+  });
+  const original = stagedMark(h, markedOpenRow(await visit(h, 2)));
+  const secondOpen = tree => {
+    const rows = actionableRows(tree, "Second shell").filter(row => row.down.right);
+    assert.equal(rows.length, 1, "expected one native row for the second Space");
+    return rows[0];
+  };
+
+  h.state.spaces.push(nativeSpace("second-id", checkout.folder, remote.name, { name: "Second shell" }));
+  assert.equal(stagedMark(h, secondOpen(await visit(h, 2))).path, original.path,
+    "the second Space already displayed the directory's verified mark");
+
+  h.state.spaces = h.state.spaces.filter(space => space.id !== "marked-id");
+  const identifies = () => operationCalls(h, "creation.identify").filter(({ params }) => params.folder === repo.folder).length;
+  const before = identifies();
+  uncertain = true;
+  await h.tick(60_000);
+  const survivor = secondOpen(await visit(h, 2));
+  assert.ok(identifies() > before, "exercise the transient re-identification after the original Space closes");
+  assert.deepEqual(markImages(survivor).map(image => image.imagePath), [original.path]);
+
+  await h.click("Second shell");
+  assert.deepEqual(operationCalls(h, "creation.resolve"), [], "the surviving Space retains no linked action proof");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "second-id"]]);
+});
+
+test("Space marks discards cached and in-flight artwork when discovery verifies a different project", async () => {
+  const replacement = { ...repo, project: "mill" };
+  const known = [repo];
+  let project = repo.project;
+  let blockRead = false;
+  const oldRead = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const h = await projectMarkHost(() => {
+    if (!blockRead) return project === repo.project ? orchardIcon : null;
+    blockRead = false;
+    entered.resolve();
+    return oldRead.promise;
+  }, "icon", {
+    known: () => known,
+    currentProject: () => project,
+    rememberCheckout: () => {
+      if (!known.includes(replacement)) known.push(replacement);
+      return serviceResult(replacement);
+    },
+  });
+  stagedMark(h, markedOpenRow(await visit(h, 2)));
+
+  // Separate the inventory poll from the icon refresh that will be held open.
+  await h.tick(28_000);
+  blockRead = true;
+  const inFlight = h.tick(1_000);
+  try {
+    await Promise.race([entered.promise, inFlight]);
+    assert.equal(blockRead, false, "the old project's icon read is in flight");
+    project = replacement.project;
+    await h.tick(31_000);
+    const tree = await visit(h, 2);
+    assert.match(markedOpenRow(tree).label ?? "", /mill/, "discovery confirmed the replacement project");
+    assert.equal(markImages(closedProjectRow(tree, repo)).length, 0, "the old Closed row immediately loses its cached mark");
+    assert.equal(markImages(markedOpenRow(tree)).length, 0, "the new Open project must not inherit the old mark");
+  } finally {
+    oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
+    await inFlight;
+  }
+  const tree = h.view.render();
+  assert.equal(markImages(closedProjectRow(tree, repo)).length, 0, "the old result cannot restore the revoked Closed mark");
+  assert.equal(markImages(markedOpenRow(tree)).length, 0, "the old result cannot become artwork for the new project");
+});
+
+test("Space marks retains a Closed icon during a known core outage but not after alias reassignment", async () => {
+  const remote = { id: "orchard-core", name: "orchard-remote", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => file, "icon", { checkout, remote, startsOpen: false });
+  const closedCheckout = tree => closedProjectRow(tree, checkout);
+  const original = stagedMark(h, closedCheckout(await visit(h, 2)));
+  assert.ok(h.reads.every(on => on === remote.name), "read from the verified remote, not the local homonymous path");
+  const readsBeforeOutage = h.reads.length;
+
+  h.state.remote = [{ ...remote, state: "asleep" }];
+  h.state.machines = h.state.machines.filter(slot => slot.name !== remote.name);
+  await h.tick(60_000);
+  const offline = closedCheckout(await visit(h, 2));
+  assert.match(offline.label, /Unavailable/, "artwork does not make the route usable");
+  assert.deepEqual(markImages(offline).map(image => image.imagePath), [original.path]);
+  assert.equal(h.reads.length, readsBeforeOutage, "no icon file reads through an unavailable route");
+
+  h.state.remote = [remote];
+  h.state.machines.push({ name: remote.name, layout: "ready" });
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const recovered = stagedMark(h, closedCheckout(await visit(h, 2)));
+  assert.notEqual(recovered.path, original.path);
+  assert.ok(recovered.content.includes(file));
+
+  h.state.remote = [{ ...remote, id: "replacement-core" }];
+  const readsBeforeReassignment = h.reads.length;
+  await h.tick(60_000);
+  const reassigned = closedCheckout(await visit(h, 2));
+  assert.equal(markImages(reassigned).length, 0, "a reused alias cannot carry the old core's mark");
+  assert.equal(h.reads.length, readsBeforeReassignment, "never load through the same alias on a different core");
+});
+
+test("Space marks ignores an in-flight icon read from before a route outage", async () => {
+  const remote = { id: "orchard-core", name: "orchard-remote", state: "connected", temporary: false };
+  const checkout = { ...repo, systemId: remote.id };
+  const oldRead = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let blockRead = false;
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => {
+    if (!blockRead) return file;
+    blockRead = false;
+    entered.resolve();
+    return oldRead.promise;
+  }, "icon", { checkout, remote, startsOpen: false });
+  const row = tree => closedProjectRow(tree, checkout);
+  const original = stagedMark(h, row(await visit(h, 2)));
+
+  // Let the inventory poll finish at 30s from mount. The icon was first
+  // loaded one tick later, so only its read should be in flight at the outage.
+  await h.tick(28_000);
+  blockRead = true;
+  const inFlight = h.tick(1_000);
+  try {
+    await Promise.race([entered.promise, inFlight]);
+    assert.equal(blockRead, false, "the remote icon read has begun");
+    h.state.remote = [{ ...remote, state: "asleep" }];
+    h.state.machines = h.state.machines.filter(slot => slot.name !== remote.name);
+    assert.match(row(h.view.render()).label, /Unavailable/);
+
+    h.state.remote = [remote];
+    h.state.machines.push({ name: remote.name, layout: "ready" });
+    await h.tick(60_000);
+    assert.doesNotMatch(row(h.view.render()).label, /Unavailable/, "the same core is back before the old read finishes");
+  } finally {
+    oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
+    await inFlight;
+  }
+  assert.equal(stagedMark(h, row(h.view.render())).path, original.path,
+    "a response started on the old route cannot replace the verified cached icon");
+
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  assert.ok(stagedMark(h, row(await visit(h, 2))).content.includes(file));
+});
+
+test("Space marks refreshes an unchanged, replaced, and removed repository icon", async () => {
+  let file = orchardIcon;
+  const h = await projectMarkHost(() => file, "icon");
+  const original = stagedMark(h, orchardRow(await visit(h, 2)));
+  const previousReads = h.reads.length;
+  await h.tick(60_000);
+  assert.equal(stagedMark(h, orchardRow(await visit(h, 2))).path, original.path);
+  assert.ok(h.reads.length > previousReads, "the still-mounted sidebar rechecks the repository file");
+  assert.equal(h.writes.length, 1, "unchanged content does not rewrite the staged image");
+
+  file = orchardIcon.replace("#d16c31", "#30834f");
+  await h.tick(60_000);
+  const replacement = stagedMark(h, orchardRow(await visit(h, 2)));
+  assert.notEqual(replacement.path, original.path, "changed content gets a new native image cache key");
+  assert.ok(replacement.content.includes(file), "the new key points to the replacement artwork");
+  assert.equal(h.writes.length, 2);
+
+  file = null;
+  await h.tick(60_000);
+  const row = orchardRow(await visit(h, 2));
+  assert.equal(markImages(row).length, 0);
+  assert.equal(glyphFill(row, "S"), "#7461e0");
 });
 
 test("Creations leaves a rejected discovery as an ordinary native Space", async t => {
