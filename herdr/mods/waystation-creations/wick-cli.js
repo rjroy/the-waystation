@@ -1,4 +1,4 @@
-import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, registeredProjects,
+import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, projectInventory, registeredProjects,
   serviceRequest } from "./creation-cli.js";
 
 export function wickClient(service, current) {
@@ -6,6 +6,7 @@ export function wickClient(service, current) {
   return {
     // A registered project can have a saved answer without a Creations checkout.
     projects: () => registeredProjects(service, ask),
+    projectInventory: () => projectInventory(service, ask),
     async latest(project) {
       if (!await allowsScopedProject(service, ask, project)) throw new Error("Invalid Wick project.");
       const result = await ask("wick.latest", { project });

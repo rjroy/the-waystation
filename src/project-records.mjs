@@ -55,6 +55,13 @@ export function resolveProjectId(projects, id) {
   return projects.find(({ slug, aliases }) => slug === id || aliases?.includes(id))?.slug;
 }
 
+export function projectNameFields(projects, visibleIds) {
+  const visible = new Set(visibleIds);
+  const entries = projects.filter(({ slug, name }) => visible.has(slug) && name !== undefined)
+    .map(({ slug, name }) => [slug, name]);
+  return entries.length ? { projectNames: Object.fromEntries(entries) } : {};
+}
+
 export function resolveIssueId(projects, id) {
   if (typeof id !== "string") return id;
   const dash = id.indexOf("-");

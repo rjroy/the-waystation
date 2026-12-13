@@ -212,13 +212,13 @@ export async function creationRequest(operation, params, env = process.env) {
   if (operation === "list") return serviceCreation(operation, scoped, env);
   if (operation === "resolve") {
     const { systemId } = params;
-    const { project, folder, repository } = await serviceCreation(operation, params, env);
+    const { project, folder, repository, projectName } = await serviceCreation(operation, params, env);
     const catalog = routes();
     const machine = routeFor(catalog, systemId);
     const route = { machine, systemId, local: catalog.local };
     if (inspect(folder, route) !== repository) throw new Error("Checkout GitHub origin changed");
     verifyRoute(route);
-    return { project, systemId, folder, machine };
+    return { project, systemId, folder, machine, ...(projectName === undefined ? {} : { projectName }) };
   }
 
   const { folder, machine = null, systemId } = params;

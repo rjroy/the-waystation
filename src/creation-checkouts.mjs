@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { canonicalGitHubRepository, isCanonicalGitHubRepository, repositoryForGitDirectory } from "./github-repository.mjs";
 import { withStoreLockTimeout } from "./store-init.mjs";
 import { projectRecords } from "./work-query.mjs";
-import { requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
+import { projectNameFields, requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
 
 const legacyFilename = "creation-checkouts.json";
 const historyFilename = "creation-checkouts-v2.json";
@@ -26,6 +26,9 @@ function folderKey(folder) {
 }
 const rowKey = ({ project, systemId, folder }) => JSON.stringify([project, systemId, folderKey(folder)]);
 const publicRow = ({ project, systemId, folder }) => ({ project, systemId, folder });
+const namedRow = (row, projectName) => ({
+  ...publicRow(row), ...(projectName === undefined ? {} : { projectName }),
+});
 const response = (status, body) => ({ status, body });
 const errorResponse = (status, error) => response(status, { error });
 
@@ -153,7 +156,10 @@ function creationOperationLocked(store, operation, request, records) {
     }
     const checkouts = mappings().filter((row) =>
       (project === undefined || row.project === project) && owners.get(row.github) === row.project);
-    return reply({ checkouts: checkouts.map(publicRow) });
+    return reply({
+      checkouts: checkouts.map(publicRow),
+      ...projectNameFields(records, checkouts.map((row) => row.project)),
+    });
   }
   if (operation === "resolve") {
     const key = folder === undefined ? undefined : folderKey(folder);
@@ -165,23 +171,24 @@ function creationOperationLocked(store, operation, request, records) {
     const scope = repositoryScope(records, registration.github, project);
     if (scope.status !== 200) return scope;
     if (current.length > 1) return errorResponse(409, "checkout_ambiguous");
-    return reply({ ...publicRow(current[0]), repository: registration.github });
+    return reply({ ...namedRow(current[0], registration.name), repository: registration.github });
   }
   const scope = repositoryScope(records, repository, project);
   if (scope.status !== 200) return scope;
   if (operation === "identify") return reply(scope.body);
 
+  const projectName = records.find(({ slug }) => slug === scope.body.project).name;
   const key = rowKey({ project: scope.body.project, systemId, folder });
   const rows = mappings();
   const previous = rows.findIndex((candidate) => rowKey(candidate) === key);
-  if (previous >= 0 && rows[previous].github === repository) return reply(publicRow(rows[previous]));
+  if (previous >= 0 && rows[previous].github === repository) return reply(namedRow(rows[previous], projectName));
   const row = { project: scope.body.project, systemId, folder: rows[previous]?.folder ?? folder, github: repository };
   if (previous < 0) rows.push(row);
   else rows[previous] = row;
   const contents = `${JSON.stringify({ version: historyVersion, checkouts: rows })}\n`;
   if (Buffer.byteLength(contents) > maxHistoryBytes) return errorResponse(413, "creation_history_capacity");
   writeMappings(store, contents);
-  return reply(publicRow(row));
+  return reply(namedRow(row, projectName));
 }
 
 // Pinned identities need no Git. Legacy lookups inspect only common directories

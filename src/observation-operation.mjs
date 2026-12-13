@@ -1,6 +1,6 @@
 import { IssueNotFoundError, readObservationOverviewLocked, runIssueOperationLocked } from "./issue-store.mjs";
 import { projectRecords } from "./work-query.mjs";
-import { requestedProjectAliases, resolveIssueId, resolveProjectId } from "./project-records.mjs";
+import { projectNameFields, requestedProjectAliases, resolveIssueId, resolveProjectId } from "./project-records.mjs";
 
 const maxListBytes = 1024 * 1024 - 1;
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -57,10 +57,14 @@ export function observationOperationLocked(store, operation, request) {
     return { status: 404, body: { error: "project_unavailable" } };
   }
   if (operation === "projects") {
-    return { status: 200, body: { projects: project === undefined ? projects.map(({ slug }) => slug).sort() : [project] }, aliases };
+    const ids = project === undefined ? projects.map(({ slug }) => slug).sort() : [project];
+    return { status: 200, body: { projects: ids, ...projectNameFields(projects, ids) }, aliases };
   }
   if (operation === "overview") {
-    return { status: 200, body: readObservationOverviewLocked(store, project), aliases };
+    const overview = readObservationOverviewLocked(store, project);
+    return { status: 200, body: {
+      ...overview, ...projectNameFields(projects, overview.observations.map((row) => row.project)),
+    }, aliases };
   }
   if (operation === "list") {
     const { issues } = runIssueOperationLocked(store, "find", { project });

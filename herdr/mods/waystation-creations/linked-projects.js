@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, h_flex } from "gpui-base";
 import { focused, machines, panes, run, spaces, window } from "herdr";
-import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, ready, routeFor, routeForAlias,
+import { checkoutKey, coreRoutes, folderKey, folderMatch, folderOn, projectName, ready, routeFor, routeForAlias,
   ServiceRejection } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { closedSpaceMark, spaceAppearance, validMarkColor } from "./spaces.js";
@@ -83,6 +83,7 @@ export class LinkedProjects {
     this.cli = cli;
     this.current = current;
     this.checkouts = null;
+    this.projectNames = new Map();
     this.launches = new Map();
     this.discovery = new Map();
     this.unconfirmedWrites = new Set();
@@ -147,7 +148,7 @@ export class LinkedProjects {
     // Inventory reads and discovery writes are serialized by loadingCheckouts,
     // busy and probing so a stale list cannot overwrite an in-flight remember.
     const previousRoutes = this.routes;
-    const checkouts = await this.cli.list();
+    const { rows: checkouts, projectNames } = await this.cli.listWithNames();
     // A missing core does not remove shared history. Don't supersede a
     // verification already in progress for a click with a background read.
     if (checkouts.size && !(this.loadingCheckouts && this.busy)) {
@@ -156,11 +157,15 @@ export class LinkedProjects {
     }
     if (!this.current()) return;
     this.reconcileHistory(checkouts, previousRoutes);
+    const names = new Map();
     for (const [key, row] of checkouts) {
       const previous = this.checkouts?.get(key);
       if (previous?.folder === row.folder) checkouts.set(key, previous);
+      const name = projectName(projectNames, row.project);
+      if (name) names.set(row.project, name);
     }
     this.checkouts = checkouts;
+    this.projectNames = names;
   }
 
   reconcileHistory(checkouts, previousRoutes) {
@@ -360,10 +365,11 @@ export class LinkedProjects {
     }
     const write = state.writes.get(route.systemId);
     try {
-      const row = await this.cli.remember(target.folder, route);
+      const { row, projectName } = await this.cli.rememberWithName(target.folder, route);
       if (!this.current()) return;
       const key = checkoutKey(row);
       if (!this.checkouts.has(key)) this.checkouts.set(key, row);
+      if (projectName) this.projectNames.set(row.project, projectName);
       repair?.attempted.add(key);
       write.backoff = 0;
       write.retryAt = 0;
@@ -413,10 +419,11 @@ export class LinkedProjects {
     const loss = this.routeLoss.get(route.machine);
     // The adapter checks the exact directory and permanent core after the
     // route read. Once it replies there is no more asynchronous work before acting.
-    const checkout = await this.cli.resolve(linked);
+    const { row: checkout, projectName } = await this.cli.resolveWithName(linked);
     this.invalidateUnavailableRoutes();
     if (!this.routeCurrent(route, loss) || route.machine !== checkout.machine ||
         this.checkouts?.get(checkoutKey(linked)) !== linked) throw new Notice(OFFLINE);
+    if (projectName) this.projectNames.set(checkout.project, projectName);
     act(checkout, route);
   }
 
@@ -441,7 +448,8 @@ export class LinkedProjects {
           if (typeof id !== "string" || !id) throw new Notice("Can’t verify this Space. Try again.");
           run("space.select", { id });
         } else {
-          run("space.new", { name: checkout.project, folder: checkout.folder, machine: route.machine ?? "" });
+          run("space.new", { name: this.projectNames.get(checkout.project) ?? checkout.project,
+            folder: checkout.folder, machine: route.machine ?? "" });
           // run only queues the command. Keep the guard until Herdr shows the Space or the wait expires.
           this.launches.set(key, { until: Date.now() + 3_000, folder: checkout.folder, machine: route.machine });
         }
@@ -497,14 +505,17 @@ export class LinkedProjects {
       if (collapsed) return [cell(head)];
       const entries = rows.sort((a, b) => a.project.localeCompare(b.project) || a.folder.localeCompare(b.folder)).map(row => {
         const { project, folder } = row;
+        const name = this.projectNames.get(project);
+        const title = name ?? project;
         const key = checkoutKey(row);
-        const mark = this.marks.get(key) ?? spaceAppearance(project);
-        return cell(action(t, `closed-creation-${key}`, `Open ${project} on ${system} in ${folder}`, !this.busy,
+        const nativeMark = this.marks.get(key);
+        const mark = !name && nativeMark ? nativeMark : spaceAppearance(title, nativeMark?.color);
+        return cell(action(t, `closed-creation-${key}`, `Open ${title} on ${system} in ${folder}`, !this.busy,
           (_e, cx) => this.open(row, cx))
-          .tooltip(`${project} · ${system} · ${folder}`).h(narrow ? 26 : 30)
+          .tooltip(`${title} · ${system} · ${folder}`).h(narrow ? 26 : 30)
           .when(narrow, el => el.w(32).px(0).justify_center())
           .child(closedSpaceMark(t, mark))
-          .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().font_semibold().child(project))));
+          .when(!narrow, el => el.px(8).gap(9).child(div().flex_1().min_w(0).truncate().font_semibold().child(title))));
       });
       return [cell(head), ...entries];
     });
@@ -562,9 +573,10 @@ export class LinkedProjects {
       }
       for (const { space } of verified) {
         if (live.has(space.id)) continue;
-        const title = verified.length === 1 ? row.project : null;
+        const name = verified.length === 1 ? this.projectNames.get(row.project) : undefined;
+        const title = verified.length === 1 ? name ?? row.project : null;
         const select = title && space.machine ? cx => this.selectRemote(row, space.id, cx) : null;
-        live.set(space.id, { title, select });
+        live.set(space.id, { title, name, select });
       }
     }
     if (marksChanged) {

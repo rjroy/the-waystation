@@ -1,4 +1,4 @@
-import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, projectSlug,
+import { allowsScopedProject, issueId, matchesServiceIssue, matchesServiceProject, projectInventory, projectSlug,
   registeredProjects, scopedProject, serviceRequest, ServiceRejection,
   ServiceUnconfirmed } from "./creation-cli.js";
 
@@ -64,23 +64,29 @@ export function observationClient(service, current) {
     }
   };
 
+  const overviewWithNames = async () => {
+    const { observations, total, projectNames } = await ask("observation.overview");
+    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(observations) ||
+        observations.length !== Math.min(total, 8)) throw new Error("Invalid observation overview.");
+    const registered = observations.some(row => !scopedProject(service, row?.project)) ? await registeredProjects(service, ask) : [];
+    const rows = observations.map(value => {
+      const target = observationTarget(value ?? {});
+      if (!target || (!scopedProject(service, target.project) && !registered.includes(target.project))) {
+        throw new Error("Invalid observation target.");
+      }
+      return { ...record(value, target.project), project: target.project };
+    });
+    if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Duplicate observations.");
+    return { rows, total, projectNames };
+  };
   return {
     async overview() {
-      const { observations, total } = await ask("observation.overview");
-      if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(observations) ||
-          observations.length !== Math.min(total, 8)) throw new Error("Invalid observation overview.");
-      const registered = observations.some(row => !scopedProject(service, row?.project)) ? await registeredProjects(service, ask) : [];
-      const rows = observations.map(value => {
-        const target = observationTarget(value ?? {});
-        if (!target || (!scopedProject(service, target.project) && !registered.includes(target.project))) {
-          throw new Error("Invalid observation target.");
-        }
-        return { ...record(value, target.project), project: target.project };
-      });
-      if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Duplicate observations.");
+      const { rows, total } = await overviewWithNames();
       return { rows, total };
     },
+    overviewWithNames,
     projects: () => registeredProjects(service, ask),
+    projectInventory: () => projectInventory(service, ask),
     async list(project) {
       if (!scopedProject(service, project)) await requireProject(project);
       const response = await ask("observation.list", { project });

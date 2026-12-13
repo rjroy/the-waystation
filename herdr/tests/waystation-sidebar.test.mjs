@@ -399,7 +399,9 @@ test("one Windows service powers both Wick and Observations with a shared option
 });
 
 // Observation integration uses the same description-level host as Creations.
-async function observationHost({ platform = "linux", options = { waystationService: linuxService } } = {}) {
+async function observationHost({
+  platform = "linux", options = { waystationService: linuxService }, projectNames,
+} = {}) {
   const invocations = [];
   const issue = { id: "obs-1", project: "orchard", name: "A fallen branch",
     status: "observation", revision: "rev:original" };
@@ -417,11 +419,17 @@ async function observationHost({ platform = "linux", options = { waystationServi
       if (operation === "creation.list") return serviceResult({ checkouts: [] });
       if (operation === "observation.overview") {
         const observations = [issue, second].filter(row => project === undefined || row.project === project);
-        return serviceResult({ observations, total: observations.length });
+        return serviceResult({ observations, total: observations.length, projectNames });
       }
-      if (operation === "projects.list") return serviceResult({ projects: project ? [project] : ["orchard", "mill"] });
+      if (operation === "projects.list") {
+        return serviceResult({ projects: project ? [project] : ["orchard", "mill"], projectNames });
+      }
       if (operation === "observation.list") return serviceResult({ observations: params.project === "mill" ? [second] : [issue] });
       if (operation === "observation.get") return serviceResult(params.id === "obs-2" ? second : issue);
+      if (operation === "observation.create") return serviceResult({
+        id: `${params.project}-new`, project: params.project, name: params.text,
+        status: "observation", revision: "rev:new",
+      });
       assert.fail(`Unexpected operation: ${operation}`);
     }),
   };
@@ -704,8 +712,8 @@ test("Unknown create outcome remains visible after the observation authority cha
   assert.ok(clickable(changedTree, "Done"), "the warning is visible before the user closes the dialog");
 });
 
-test("Observation dialog obtains registered projects and loads selected details through the adapter", async () => {
-  const h = await observationHost();
+test("Observation dialog shows Creation names but loads selected details by ID", async () => {
+  const h = await observationHost({ projectNames: { orchard: "Grafting Studio" } });
   const action = clickable(h.view.render(), "+ Observation");
   assert.ok(action, "expected Observation action");
   await action.click({}, h.cx);
@@ -719,12 +727,17 @@ test("Observation dialog obtains registered projects and loads selected details 
   dialog.view.render();
   await dialog.tick();
   assert.deepEqual(operationCalls(h, "projects.list")[0]?.params, {}, "project choices come from the adapter");
-  const project = clickable(dialog.view.render(), "orchard");
-  assert.ok(project, "a registered project must be selectable");
+  const choices = dialog.view.render();
+  assert.ok(clickable(choices, "mill"), "a project without a display name uses its ID");
+  assert.equal(clickable(choices, "orchard"), null, "the named project is not labelled by its ID");
+  const project = clickable(choices, "Grafting Studio");
+  assert.ok(project, "a registered project must be selectable by its display name");
   await project.click({}, dialog.cx);
   await dialog.settle();
   assert.deepEqual(operationCalls(h, "observation.list")[0]?.params, { project: "orchard" });
-  const row = clickable(dialog.view.render(), "A fallen branch");
+  const selected = dialog.view.render();
+  assert.match(text(selected), /Creation: Grafting Studio/);
+  const row = clickable(selected, "A fallen branch");
   assert.ok(row, "the selected Creation's observation is actionable");
   await row.click({}, dialog.cx);
   await dialog.settle();
@@ -733,16 +746,66 @@ test("Observation dialog obtains registered projects and loads selected details 
   assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), []);
 });
 
-test("Observation sidebar shows overview rows with Creation and opens a row directly without terminal effects", async () => {
-  const h = await observationHost();
+test("Observation capture distinguishes colliding Creation labels and still writes by ID", async t => {
+  for (const { title, label, projectNames } of [
+    { title: "same configured name", label: "Shared Studio", projectNames: { orchard: "Shared Studio", mill: "Shared Studio" } },
+    { title: "configured name matches a fallback ID", label: "mill", projectNames: { orchard: "mill" } },
+  ]) {
+    await t.test(title, async () => {
+      const h = await observationHost({ projectNames });
+      const dialog = await openObservationCapture(h.state, h);
+      await dialog.tick();
+
+      for (const project of ["orchard", "mill"]) {
+        const choices = elements(dialog.view.render(), node => node.click && text(node).includes(label));
+        assert.equal(choices.length, 2);
+        const orchard = choices.find(choice => /\borchard\b/.test(text(choice)));
+        assert.ok(orchard, "the named choice must identify orchard, not just show the colliding label");
+        const mill = choices.find(choice => choice !== orchard);
+        assert.match(text(mill), /\bmill\b/);
+        assert.notEqual(text(orchard), text(mill));
+        for (const choice of choices) {
+          assert.equal(choice.label, text(choice).trim());
+          assert.equal(choice.tip, choice.label, "the tooltip distinguishes the same choices as the visible label");
+        }
+
+        const choice = project === "orchard" ? orchard : mill;
+        await clickRow(dialog, choice);
+        assert.deepEqual(operationCalls(h, "observation.list").at(-1)?.params, { project });
+        const selected = dialog.view.render();
+        assert.ok(elements(selected, node => text(node).trim() === `Creation: ${choice.label}`).length,
+          "the header keeps the choice unambiguous");
+        const input = findInput(selected, "Observation text");
+        assert.ok(input);
+        input.type(`Note for ${project}`);
+        const save = clickable(dialog.view.render(), "Save observation");
+        assert.ok(save);
+        await clickRow(dialog, save);
+        assert.deepEqual(observationParams(h, "create"), { project, text: `Note for ${project}` });
+        const change = clickable(dialog.view.render(), "Change Creation");
+        assert.ok(change);
+        await clickRow(dialog, change);
+      }
+    });
+  }
+});
+
+test("Observation sidebar shows Creation labels from the overview and opens detail by ID", async () => {
+  const h = await observationHost({ projectNames: { mill: "Waterworks" } });
   await h.tick(1_000);
   assert.deepEqual(operationCalls(h, "observation.overview")[0]?.params, {},
     "sidebar reads a cross-project overview snapshot");
   const tree = h.view.render();
   assert.match(text(tree), /Observations/);
+  assert.equal(clickable(tree, "A fallen branch")?.tip, "A fallen branch · orchard",
+    "the tooltip falls back to the unnamed project's ID");
   const row = clickable(tree, "A loose hinge");
   assert.ok(row, "overview note is actionable");
-  assert.match(text(row), /mill/, "the row identifies its Creation");
+  assert.match(text(row), /Waterworks/, "the row uses its configured Creation name");
+  assert.doesNotMatch(text(row), /\bmill\b/);
+  assert.equal(row.tip, "A loose hinge · Waterworks");
+  assert.equal(row.label, row.tip, "the accessible label identifies the named Creation too");
+  assert.equal(operationCalls(h, "projects.list").length, 0, "overview labels need no extra inventory read");
   await row.click({}, h.cx);
   await h.settle();
   const overlay = h.calls.find(call => call.command === "overlay");
@@ -753,6 +816,7 @@ test("Observation sidebar shows overview rows with Creation and opens a row dire
   const dialog = await host({ ...h.state, creationProps: overlay.args.props }, overlay.args.mod);
   dialog.view.render();
   await dialog.tick();
+  assert.match(text(dialog.view.render()), /Creation: Waterworks/);
   assert.deepEqual(operationCalls(h, "observation.get")[0]?.params, { project: "mill", id: "obs-2" },
     "opening a sidebar row fetches its current detail");
   assert.deepEqual([...h.calls, ...dialog.calls].filter(call => call.command !== "overlay"), [],
@@ -1153,7 +1217,7 @@ test("Multiline core observation opens read-only and can be closed without rewri
 
 async function creationsHost({
   service = linuxService, checkouts = [], remote = [], known, resolveCheckout, rememberCheckout, identifyCheckout,
-  window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [],
+  window, now, onMachineList, storage, legacy = false, localId = repo.systemId, initialSpaces = [], projectNames,
 } = {}) {
   const invocations = [];
   const configured = withService(service);
@@ -1165,7 +1229,7 @@ async function creationsHost({
     if (operation === "observation.list") return serviceResult({ observations: [] });
     if (operation === "creation.list") {
       assert.deepEqual(params, {});
-      return serviceResult({ checkouts: known?.() ?? checkouts });
+      return serviceResult({ checkouts: known?.() ?? checkouts, projectNames });
     }
     if (operation === "creation.resolve" && resolveCheckout) return resolveCheckout(params);
     if (operation === "creation.remember") {
@@ -1255,7 +1319,7 @@ const unmappedWick = {
 };
 
 async function wickHost({
-  configured = true, includeUnmappedProject = false, legacy = false, latestIssueDates = new Map(),
+  configured = true, includeUnmappedProject = false, legacy = false, latestIssueDates = new Map(), projectNames,
 } = {}) {
   const configuredLayout = withService(configured ? linuxService : null);
   const spaces = find(configuredLayout, "spaces");
@@ -1311,7 +1375,10 @@ async function wickHost({
         const isOriginal = url === linuxService.url;
         if (operation === "projects.list") {
           assert.deepEqual(params, {});
-          return serviceResult({ projects: isOriginal ? [...registered].sort() : [repo.project] });
+          return serviceResult({
+            projects: isOriginal ? [...registered].sort() : [repo.project],
+            projectNames: isOriginal ? projectNames : undefined,
+          });
         }
         const { project } = params;
         assert.ok(registered.includes(project), "Wick reads use registered project scope");
@@ -1447,8 +1514,14 @@ test("What's next? orders saved previews by newest issue creation without additi
 });
 
 test("What's next? keeps its fold control and preview navigation on the sidebar rail", async () => {
-  const h = await wickHost();
+  const h = await wickHost({ projectNames: { orchard: "Grafting Studio" } });
   const { sidebar, state, heading, section } = h;
+  const wide = sidebar.view.render();
+  const named = actionableRows(wide, wickOpening)[0];
+  const unnamed = actionableRows(wide, wickProse)[0];
+  assert.match(text(named), /Grafting Studio/);
+  assert.doesNotMatch(text(named), /\borchard\b/);
+  assert.match(text(unnamed), /\bmill\b/, "unnamed projects show their IDs");
   const rail = find(state.layout, "sidebar");
   rail.size.px = rail.min;
 
@@ -1467,6 +1540,10 @@ test("What's next? keeps its fold control and preview navigation on the sidebar 
   await sidebar.settle();
   const preview = actionableRows(sidebar.view.render(), wickOpening)[0];
   assert.ok(preview?.tabStop && !preview.isDisabled, "the reopened rail preview is keyboard reachable");
+  assert.equal(text(preview).trim(), "G", "the compact project mark uses the display name");
+  assert.match(preview.tip ?? "", /^Grafting Studio: /);
+  assert.equal(preview.label, preview.tip, "the rail tooltip and accessible label identify the named project");
+  assert.match(actionableRows(sidebar.view.render(), wickProse)[0]?.tip ?? "", /^mill: /);
   await clickRow(sidebar, preview);
   const opened = sidebar.calls.at(-1);
   assert.equal(opened?.command, "overlay");
@@ -1973,7 +2050,8 @@ test("Creations shares exact directory history across clients and hides only the
 test("Creations opens a dormant target by permanent ID on its verified machine and exact root", async () => {
   const alias = "windows-renamed";
   const h = await creationsHost({
-    checkouts: [windowsRepo],
+    checkouts: [windowsRepo, { ...repo, project: "mill", folder: "/checkout/mill" }],
+    projectNames: { orchard: "Grafting Studio" },
     remote: [{ id: windowsRepo.systemId, name: alias, state: "connected", temporary: false }],
     resolveCheckout: ({ project, systemId, folder }) => serviceResult({ project, systemId, folder, machine: alias }),
   });
@@ -1981,11 +2059,19 @@ test("Creations opens a dormant target by permanent ID on its verified machine a
     nativeSpace("Same folder on wrong machine", windowsRepo.folder),
     nativeSpace("Nested Space", `${windowsRepo.folder}\\docs`, alias),
   );
-  await h.click(repo.project);
+  const tree = h.view.render();
+  const named = clickable(tree, "Grafting Studio");
+  assert.ok(named, "the dormant checkout is selectable by its display name");
+  assert.match(text(named), /Grafting Studio/);
+  assert.match(named.tip ?? "", /^Grafting Studio · /);
+  assert.match(named.label ?? "", /^Open Grafting Studio on /);
+  assert.match(text(clickable(tree, "mill")), /\bmill\b/, "unnamed checkouts show their project ID");
+  assert.equal(operationCalls(h, "projects.list").length, 0, "checkout labels need no extra inventory read");
+  await h.click("Grafting Studio");
   assert.equal(h.invocations.at(-1)?.operation, "creation.resolve");
   assert.deepEqual(h.invocations.at(-1)?.params, windowsRepo);
-  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
-    [["space.new", alias, windowsRepo.folder]]);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.name, args?.machine, args?.folder]),
+    [["space.new", "Grafting Studio", alias, windowsRepo.folder]]);
 });
 
 test("Creations on Windows reopens a verified local drive path using the unified adapter", async () => {
@@ -1997,8 +2083,8 @@ test("Creations on Windows reopens a verified local drive path using the unified
   await h.click(windowsRepo.project);
   assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params),
     [windowsRepo]);
-  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.machine, args?.folder]),
-    [["space.new", "", windowsRepo.folder]]);
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.name, args?.machine, args?.folder]),
+    [["space.new", windowsRepo.project, "", windowsRepo.folder]]);
 });
 
 test("Creations reopens a verified local checkout despite an unrelated unavailable remote", async t => {
@@ -2190,25 +2276,59 @@ test("Creations does not open a dormant checkout if verification fails or the co
 });
 
 test("Creations uses one native row while live and one reopen row when all Spaces close", async () => {
+  const displayName = "Grafting Studio";
   const h = await creationsHost({
     checkouts: [repo], resolveCheckout: () => serviceResult({ ...repo, machine: null }),
-    identifyCheckout: identifyLocalOrchard(),
+    identifyCheckout: identifyLocalOrchard(), projectNames: { orchard: displayName },
   });
-  h.state.spaces.push(nativeSpace("shared-space", repo.folder, null, { name: repo.project }));
+  const space = nativeSpace("shared-space", repo.folder, null, { name: "Personal workspace" });
+  h.state.spaces.push(space);
   const live = await visit(h, 2);
-  assert.equal(actionableRows(live, repo.project).length, 1, "do not duplicate the live native Space");
+  const rows = actionableRows(live, displayName);
+  assert.equal(rows.length, 1, "do not duplicate the live native Space");
+  assert.match(text(rows[0]), /Grafting Studio/);
+  assert.match(rows[0].tip ?? "", /Grafting Studio/);
+  assert.equal(space.name, "Personal workspace", "changing the project label must not rename the native Space");
   assert.doesNotMatch(text(live), /Linked projects|Link current Space/);
-  await h.click(repo.project, "right");
+  await h.click(displayName, "right");
   assert.equal(h.calls.pop()?.args?.props?.space, "shared-space");
-  await h.click(repo.project);
+  await h.click(displayName);
   assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.id]), [["space.select", "shared-space"]]);
   assert.deepEqual(operationCalls(h, "creation.resolve"), [], "native selection does not need a checkout lookup");
 
   h.state.spaces = [];
-  assert.equal(actionableRows(h.view.render(), repo.project).length, 1, "the Creation stays after the last Space closes");
-  await h.click(repo.project);
+  assert.equal(actionableRows(h.view.render(), displayName).length, 1, "the Creation stays after the last Space closes");
+  await h.click(displayName);
   const { command, args } = h.calls.at(-1);
-  assert.deepEqual([command, args?.name, args?.folder, args?.machine], ["space.new", repo.project, repo.folder, ""]);
+  assert.deepEqual([command, args?.name, args?.folder, args?.machine], ["space.new", displayName, repo.folder, ""]);
+});
+
+test("Creations uses names from first discovery and fresh resolve without an inventory request", async () => {
+  const space = nativeSpace("discovered-space", repo.folder, null, { name: "Personal workspace" });
+  let projectName = "Grafting Studio";
+  const h = await creationsHost({
+    initialSpaces: [space],
+    rememberCheckout: () => serviceResult({ ...repo, projectName }),
+    resolveCheckout: () => serviceResult({ ...repo, machine: null, projectName }),
+  });
+  const live = await visit(h, 2);
+  assert.equal(remembers(h, repo.folder).length, 1, "the authority first learned this checkout through remember");
+  const liveRow = actionableRows(live, "Grafting Studio")[0];
+  assert.match(text(liveRow), /Grafting Studio/, "the remember reply labels the live checkout immediately");
+  assert.match(liveRow?.tip ?? "", /Grafting Studio/);
+  assert.equal(space.name, "Personal workspace");
+  assert.deepEqual(h.calls, [], "discovery must not rename or replace the existing Space");
+  assert.deepEqual(operationCalls(h, "projects.list"), [], "discovery does not fetch inventory for a name");
+
+  h.state.spaces = [];
+  assert.ok(actionableRows(h.view.render(), "Grafting Studio").length, "the dormant row still has the cached name");
+  projectName = "Greenhouse Workshop";
+  const from = h.invocations.length;
+  await h.click("Grafting Studio");
+  assert.deepEqual(h.invocations.slice(from).map(({ operation, params }) => ({ operation, params })),
+    [{ operation: "creation.resolve", params: repo }], "verification is the only request made on open");
+  assert.deepEqual(h.calls.map(({ command, args }) => [command, args?.name, args?.folder, args?.machine]),
+    [["space.new", "Greenhouse Workshop", repo.folder, ""]]);
 });
 
 test("Creations leaves both same-root native Spaces explicitly reachable without picking one", async () => {

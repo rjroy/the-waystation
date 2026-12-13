@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
 import { closeOverlay, layout, openOverlay, window } from "herdr";
-import { layoutService, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
+import { displayProjectName, layoutService, projectName, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
 import { displayText } from "./observations.js";
 import { findNode, PANEL_HEADER, sectionIcon, sectionTitle, SidebarPanelHeight } from "./sidebar.js";
@@ -110,7 +110,7 @@ export class WickSidebar {
       const rows = [];
       let failed = false;
       try {
-        const projects = await scope.cli.projects();
+        const { projects, projectNames } = await scope.cli.projectInventory();
         for (let offset = 0; offset < projects.length; offset += READ_BATCH_SIZE) {
           if (!this.current(scope) || !active()) {
             scope.loading = false;
@@ -121,7 +121,8 @@ export class WickSidebar {
           results.forEach((result, index) => {
             if (result.status === "rejected") failed = true;
             else if (result.value) rows.push({
-              project: batch[index], title: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
+              project: batch[index], projectName: projectName(projectNames, batch[index]),
+              title: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
             });
           });
         }
@@ -150,8 +151,9 @@ export class WickSidebar {
 
   open(scope, row) {
     if (!this.current(scope) || !active() || !scope.rows?.includes(row)) return;
+    const { project, projectName } = row;
     openOverlay({ mod: "waystation-creations", kind: "dialog", width: 600, height: 480,
-      props: { wickDialog: true, waystationService: scope.authority, project: row.project } });
+      props: { wickDialog: true, waystationService: scope.authority, project, ...(projectName ? { projectName } : {}) } });
   }
 
   toggle(cx) {
@@ -189,12 +191,13 @@ export class WickSidebar {
       .px(narrow ? 0 : 8).pb(LIST_BOTTOM).overflow_y_scrollbar().mode("hover");
     if (narrow) list.items_center();
     for (const [index, row] of (scope?.rows ?? []).entries()) {
-      const item = button(t, `wick-preview-${row.project}`, `${row.project}: ${row.title}`,
-        () => this.open(scope, row)).tooltip(`${row.project}: ${row.title}`);
+      const project = row.projectName ?? row.project;
+      const label = `${project}: ${row.title}`;
+      const item = button(t, `wick-preview-${row.project}`, label, () => this.open(scope, row)).tooltip(label);
       if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
-      list.child(narrow ? item.w(36).justify_center().child(row.project[0].toUpperCase()) :
+      list.child(narrow ? item.w(36).justify_center().child([...project][0].toUpperCase()) :
         item.w_full().h(PREVIEW_HEIGHT).px(7).child(v_flex().min_w(0).flex_1()
-          .child(text(t, row.project).text_size(13).font_semibold().truncate())
+          .child(text(t, project).text_size(13).font_semibold().truncate())
           .child(text(t, row.title, t.muted).truncate())));
     }
     if (!narrow) {
@@ -217,6 +220,7 @@ export class WickDetail {
     // The client verifies the project (including an alias) before loading data.
     if (!authority || !projectSlug(this.project) || !sameService(authority, options.waystationService)) return;
     this.authority = authority;
+    this.projectLabel = displayProjectName(options.projectName) ?? this.project;
     this.cli = wickClient(authority, () => this.current());
     this.timer = cx.timer.every(1_000, cx => {
       if (this.current()) return;
@@ -315,9 +319,9 @@ export class WickDetail {
   render(t) {
     const current = this.current();
     const selected = current ? this.selected : null;
-    const title = selected?.id ?? TITLE;
+    const title = selected?.id ?? (current && this.answer ? `${TITLE} · ${this.projectLabel}` : TITLE);
     const header = h_flex().flex_none().items_center().justify_between()
-      .child(div().font_semibold().child(title));
+      .child(div().min_w(0).truncate().font_semibold().tooltip(title).child(title));
     if (typeof this.overlay === "string") {
       header.child(button(t, "wick-close", "Close", () => {
         this.cancelInitialFocus();

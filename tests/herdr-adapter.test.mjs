@@ -86,7 +86,7 @@ function failure(reply, code) {
   assert.deepEqual(reply, { ok: false, error: { code: code ?? reply.error.code, message: reply.error.message } });
 }
 
-async function seedObservations({ cwd, run, onCleanup }, { observationWrite = true } = {}) {
+async function seedObservations({ cwd, run, onCleanup }, { observationWrite = true, alphaName } = {}) {
   const { startService } = await import("../src/service-socket.mjs");
   const { runIssueOperationLocked } = await import("../src/issue-store.mjs");
   const { withStoreLockTimeout } = await import("../src/store-init.mjs");
@@ -98,7 +98,8 @@ async function seedObservations({ cwd, run, onCleanup }, { observationWrite = tr
   for (const project of ["alpha", "beta"]) {
     const repo = join(cwd, project);
     await run("git", ["init", "-q", repo]);
-    await run(process.execPath, [admin, "register", project, repo], env);
+    const name = project === "alpha" && alphaName ? ["--name", alphaName] : [];
+    await run(process.execPath, [admin, "register", project, repo, ...name], env);
     issues.push(withStoreLockTimeout(store, () => runIssueOperationLocked(store, "create", {
       project, type: "task", status: "observation", name: `Observation in ${project}`,
     }), 3));
@@ -144,22 +145,29 @@ test("the packaged Herdr adapter exposes the HTTPS service contract", async (t) 
 
   await t.test("inventory, overview, and revision-checked patches honor project limits", { timeout: 35_000 }, async (t) => {
     const fixture = scratch(t);
-    const { store, socket, issues: [alpha, beta] } = await seedObservations(fixture);
+    const alphaName = "Alpha Studio & Research";
+    const projectNames = { alpha: alphaName };
+    const { store, socket, issues: [alpha, beta] } = await seedObservations(fixture, { alphaName });
     const { url, caFile } = await fixture.https({ socket });
     const env = { NODE_EXTRA_CA_CERTS: caFile };
     const invoke = (operation, params = {}, project) => fixture.invoke({ url, project, operation, params }, env);
 
     const inventory = await invoke("projects.list");
     success({ ...inventory, result: { ...inventory.result, projects: inventory.result?.projects?.toSorted() } },
-      { projects: ["alpha", "beta"] });
-    success(await invoke("projects.list", {}, "alpha"), { projects: ["alpha"] });
+      { projects: ["alpha", "beta"], projectNames });
+    success(await invoke("projects.list", {}, "alpha"), { projects: ["alpha"], projectNames });
+    const unnamed = await invoke("projects.list", {}, "beta");
+    assert.equal(unnamed.ok, true, JSON.stringify(unnamed));
+    assert.deepEqual(unnamed.result.projects, ["beta"]);
+    assert.deepEqual(unnamed.result.projectNames ?? {}, {}, "scoped inventories must not expose other project names");
+    failure(await invoke("projects.list", {}, alphaName));
     failure(await invoke("projects.list", {}, "global"));
 
     const overview = await invoke("observation.overview");
     success({ ...overview, result: { ...overview.result, observations:
       overview.result?.observations?.toSorted((a, b) => a.project.localeCompare(b.project)) } },
-    { observations: [preview(alpha), preview(beta)], total: 2 });
-    success(await invoke("observation.overview", {}, "alpha"), { observations: [preview(alpha)], total: 1 });
+    { observations: [preview(alpha), preview(beta)], total: 2, projectNames });
+    success(await invoke("observation.overview", {}, "alpha"), { observations: [preview(alpha)], total: 1, projectNames });
 
     const patch = { project: "beta", id: beta.id, revision: beta.revision, text: "Edited through Herdr" };
     failure(await invoke("observation.patch", patch, "alpha"));

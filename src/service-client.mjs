@@ -189,6 +189,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
       if (signal?.aborted) throw new Error("Service request aborted");
       const options = { method: "POST", headers: { "content-type": "application/json" }, signal };
       if (path === "/v1/wick/latest") options.headers["Waystation-Wick-Fields"] = "latestIssueCreatedAt";
+      if (path === "/v1/creation/remember") options.headers["Waystation-Creation-Fields"] = "projectName";
       if (workReferences) options.headers["Waystation-Work-References"] = JSON.stringify(workReferences);
       if (host) options.agent = false;
       const onResponse = (res) => {
@@ -730,6 +731,14 @@ export async function serviceIssueList({ project, repository, ...filters }, env 
 const observationRowFields = ["id", "project", "name", "status", "revision"];
 const projectObservationRow = (item) => projectFields(item, observationRowFields);
 
+function visibleProjectNameFields(result, visibleIds) {
+  const { projectNames } = result;
+  if (!hasKeys(projectNames, [])) return {};
+  const visible = new Set(visibleIds);
+  const entries = Object.entries(projectNames).filter(([id, name]) => visible.has(id) && validProjectName(name));
+  return entries.length ? { projectNames: Object.fromEntries(entries) } : {};
+}
+
 export async function serviceObservation(operation, input, env = process.env) {
   const config = serviceConfig(env);
   const inventory = operation === "projects" || operation === "overview";
@@ -756,7 +765,7 @@ export async function serviceObservation(operation, input, env = process.env) {
         (project !== undefined && (result.projects.length !== 1 || result.projects[0] !== canonicalProject(result, project)))) {
       throw new Error("Invalid service observation projects response");
     }
-    return { projects: result.projects };
+    return { projects: result.projects, ...visibleProjectNameFields(result, result.projects) };
   }
   const write = operation === "create" || operation === "patch";
   if (write && expectedProject !== undefined) {
@@ -840,7 +849,10 @@ export async function serviceObservation(operation, input, env = process.env) {
   if (!valid || !matchesScope(result)) throw write ? unknownObservationWrite() : new Error("Invalid service observation response");
   if (write) return result;
   if (operation === "overview") {
-    return { observations: result.observations.map(projectObservationRow), total: result.total };
+    return {
+      observations: result.observations.map(projectObservationRow), total: result.total,
+      ...visibleProjectNameFields(result, result.observations.map((item) => item.project)),
+    };
   }
   if (!validOptionalClaim(result)) {
     throw new Error("Invalid service observation response");
@@ -898,16 +910,24 @@ export async function serviceCreation(operation, input, env = process.env) {
   } else if (operation === "identify") {
     valid = hasKeys(result, ["project"]) && inScope(result.project);
   } else {
-    valid = (remember ? exactKeys(result, detailFields) : hasKeys(result, detailFields)) &&
+    valid = hasKeys(result, detailFields) &&
+      (!remember || Object.keys(result).every((key) => detailFields.includes(key) || key === "projectName")) &&
       row(result) && result.systemId === input.systemId &&
       (input.folder === undefined || creationFolderKey(result.folder) === creationFolderKey(input.folder)) &&
       (!resolveCheckout || isCanonicalGitHubRepository(result.repository));
   }
   if (!valid) throw remember ? unknownCreationWrite() : new Error("Invalid creation service response");
-  if (remember) return result;
-  if (operation === "list") return { checkouts: result.checkouts.map((item) => projectFields(item, rowFields)) };
+  if (operation === "list") {
+    return {
+      checkouts: result.checkouts.map((item) => projectFields(item, rowFields)),
+      ...visibleProjectNameFields(result, result.checkouts.map((item) => item.project)),
+    };
+  }
   if (operation === "identify") return { project: result.project };
-  return projectFields(result, detailFields);
+  return {
+    ...projectFields(result, detailFields),
+    ...(validProjectName(result.projectName) ? { projectName: result.projectName } : {}),
+  };
 }
 
 export async function serviceWorkIssue(id, env = process.env, signal, repository, expectedProject) {

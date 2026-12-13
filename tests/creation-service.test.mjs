@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import { runIssueOperationLocked } from "../src/issue-store.mjs";
+import { encodeProject } from "../src/project-records.mjs";
 import { readStoreEpoch, withStoreLock } from "../src/store-init.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 
@@ -178,7 +179,10 @@ async function holdWorkerLocks(socket) {
   };
 }
 
-async function fixture(t, { applicationWrite = true, observationWrite = false, seedMappings = true, gateWorkerLocks = false } = {}) {
+async function fixture(t, {
+  applicationWrite = true, observationWrite = false, seedMappings = true, gateWorkerLocks = false, alphaName,
+  syntheticRepos = false,
+} = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-creation-service-");
   const store = join(dir, "authority-store");
   const caller = join(dir, "caller");
@@ -233,15 +237,23 @@ async function fixture(t, { applicationWrite = true, observationWrite = false, s
   }
   for (const [project, origin] of [["alpha", alphaOrigin], ["beta", betaOrigin]]) {
     const registered = join(dir, `registered-${project}`);
-    await repo(registered, origin);
-    await run(process.execPath, [cli, "register", project, registered], local);
+    const name = project === "alpha" ? alphaName : undefined;
+    if (syntheticRepos) {
+      writeFileSync(join(store, "projects", `${project}.md`),
+        encodeProject({ slug: project, common: join(registered, ".git"), github: origin, name }), { mode: 0o600 });
+    } else {
+      await repo(registered, origin);
+      await run(process.execPath, [cli, "register", project, registered, ...(name ? ["--name", name] : [])], local);
+    }
   }
   const alpha = join(caller, "alpha");
   const beta = join(caller, "beta");
   const childFolder = join(alpha, "src");
-  await repo(alpha, alphaOrigin);
-  await repo(beta, betaOrigin);
-  mkdirSync(childFolder);
+  if (!syntheticRepos) {
+    await repo(alpha, alphaOrigin);
+    await repo(beta, betaOrigin);
+    mkdirSync(childFolder);
+  }
   const alphaRow = { project: "alpha", systemId: "linux-core", folder: alpha };
   const betaRow = { project: "beta", systemId: "linux-core", folder: beta };
   const remoteRow = { project: "alpha", systemId: "windows-core", folder: windowsRoot };
@@ -314,7 +326,9 @@ process.exitCode = 2;
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const bytes = Buffer.concat(chunks);
-        requests.push({ method: req.method, path: req.url, body: JSON.parse(bytes.toString()) });
+        const rememberFields = req.url === "/v1/creation/remember" ? req.headers["waystation-creation-fields"] : undefined;
+        requests.push({ method: req.method, path: req.url, body: JSON.parse(bytes.toString()),
+          ...(rememberFields === undefined ? {} : { rememberFields }) });
         const upstream = httpRequest({
           socketPath: socket, path: req.url, method: req.method, headers: req.headers, agent: false,
           signal: AbortSignal.timeout(6000),
@@ -370,7 +384,8 @@ process.exitCode = 2;
   };
   return {
     store, tls, requests, command, invoke, state, run, childFolder, alphaRow, betaRow, remoteRow,
-    renameProject: (oldId, newId) => run(process.execPath, [cli, "rename-project", oldId, newId], local),
+    renameProject: (oldId, newId, name) => run(process.execPath,
+      [cli, "rename-project", oldId, newId, ...(name === undefined ? [] : ["--name", name])], local),
     savedFiles, noSideEffects, noProbesOrFallback,
     remoteProbes: () => readFileSync(remoteProbes, "utf8").trim().split("\n").map(JSON.parse),
     other: (operation, params, project) => invoke(operation, params, project, { ...client, FIXTURE_HERDR_STATE: otherStateFile }),
@@ -409,7 +424,8 @@ function clientError(result) {
 }
 
 test("creation CLI and adapter read the real HTTPS authority within the configured project", { timeout: 45000 }, async (t) => {
-  const f = await fixture(t);
+  const alphaName = "Alpha Studio & Research";
+  const f = await fixture(t, { alphaName });
   const sort = ({ checkouts }) => ({ checkouts: [...checkouts].sort((a, b) =>
     a.project.localeCompare(b.project) || a.systemId.localeCompare(b.systemId)) });
   const alpha = { checkouts: [f.alphaRow, f.remoteRow] };
@@ -417,10 +433,16 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
   assert.deepEqual(await json(f.command(["list"], "beta")), { checkouts: [f.betaRow] });
   const all = await f.invoke("creation.list", {});
   assert.equal(all.ok, true, JSON.stringify(all));
+  assert.deepEqual(all.result.projectNames, { alpha: alphaName }, "checkout labels are keyed by canonical project ID");
   ok({ ...all, result: sort(all.result) }, { checkouts: [f.alphaRow, f.remoteRow, f.betaRow] });
   const scoped = await f.invoke("creation.list", {}, "alpha");
   assert.equal(scoped.ok, true, JSON.stringify(scoped));
+  assert.deepEqual(scoped.result.projectNames, { alpha: alphaName });
   ok({ ...scoped, result: sort(scoped.result) }, alpha);
+  const unnamed = await f.invoke("creation.list", {}, "beta");
+  assert.equal(unnamed.ok, true, JSON.stringify(unnamed));
+  assert.deepEqual(unnamed.result.checkouts, [f.betaRow]);
+  assert.deepEqual(unnamed.result.projectNames ?? {}, {}, "the unnamed scope must not expose other project names");
 
   const identify = { folder: f.childFolder, machine: null, systemId: "linux-core" };
   const identifyArgs = ["identify", "--folder", identify.folder, "--system-id", identify.systemId];
@@ -430,10 +452,12 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
   await clientError(f.command(identifyArgs, "beta"));
 
   const local = { ...f.alphaRow, machine: null };
-  assert.deepEqual(await json(f.command(["resolve", "alpha", "linux-core"])), local);
-  ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }, "alpha"), local);
+  const { projectName: _name, ...cliCheckout } = await json(f.command(["resolve", "alpha", "linux-core"]));
+  assert.deepEqual(cliCheckout, local);
+  ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "linux-core" }, "alpha"),
+    { ...local, projectName: alphaName });
   ok(await f.invoke("creation.resolve", { project: "alpha", systemId: "windows-core" }),
-    { ...f.remoteRow, machine: "workstation" });
+    { ...f.remoteRow, machine: "workstation", projectName: alphaName });
   denied(await f.invoke("creation.resolve", { project: "beta", systemId: "linux-core" }, "alpha"));
   await clientError(f.command(["resolve", "beta", "linux-core"]));
 
@@ -446,6 +470,98 @@ test("creation CLI and adapter read the real HTTPS authority within the configur
   f.noSideEffects();
 });
 
+test("verified remember and resolve return the current Creation name without an inventory read", { timeout: 45000 }, async t => {
+  const f = await fixture(t, { seedMappings: false, alphaName: "First Studio" });
+  const target = { systemId: f.alphaRow.systemId, folder: f.alphaRow.folder, machine: null };
+  let from = f.requests.length;
+  ok(await f.invoke("creation.remember", target), { ...f.alphaRow, projectName: "First Studio" });
+  assert.deepEqual(f.requests.slice(from), [{
+    method: "POST", path: "/v1/creation/remember",
+    body: { repository: alphaOrigin, systemId: target.systemId, folder: target.folder },
+    rememberFields: "projectName",
+  }]);
+
+  await f.renameProject("alpha", "ap", "Renamed Studio");
+  from = f.requests.length;
+  const cached = { project: "alpha", systemId: target.systemId, folder: target.folder };
+  assert.deepEqual(await f.invoke("creation.resolve", cached, "alpha"), {
+    ok: true, requestedProject: "alpha",
+    result: { ...target, project: "ap", projectName: "Renamed Studio" },
+  });
+  assert.deepEqual(f.requests.slice(from), [{
+    method: "POST", path: "/v1/creation/resolve", body: cached,
+  }], "resolve uses the cached selector and needs no inventory request");
+  f.noProbesOrFallback();
+});
+
+test("named Creation remember keeps the exact legacy reply unless the adapter opts in", { timeout: 45000 }, async t => {
+  const projectName = "Workshop Studio";
+  const f = await fixture(t, { seedMappings: false, alphaName: projectName, syntheticRepos: true });
+  const { folder, systemId } = f.remoteRow;
+  const body = { repository: alphaOrigin, systemId, folder };
+  const before = f.savedFiles();
+  assert.deepEqual(await post(f.tls, "remember", body), { status: 200, body: f.remoteRow },
+    "legacy clients treat any fourth response field as an unknown write outcome");
+  const saved = f.savedFiles();
+  assert.notDeepEqual(saved, before, "the legacy write persisted the checkout");
+
+  ok(await f.invoke("creation.remember", { folder, systemId, machine: "workstation" }),
+    { ...f.remoteRow, projectName });
+  const request = { method: "POST", path: "/v1/creation/remember", body };
+  assert.deepEqual(f.requests, [request, { ...request, rememberFields: "projectName" }],
+    "the modern adapter opts in with a header, not a change to the write body or a follow-up read");
+  assert.deepEqual(f.savedFiles(), saved, "the identical modern remember does not change the saved checkout");
+  f.noProbesOrFallback();
+});
+
+test("large Creation inventory omits optional names without raising the client response limit", { timeout: 45000 }, async t => {
+  const f = await fixture(t, { seedMappings: false });
+  const limit = 1024 * 1024;
+  const records = Array.from({ length: 64 }, (_, index) => {
+    const slug = `bulk${index}`;
+    return { slug, common: join(f.store, "synthetic", slug), github: `github.com/example/${slug}`,
+      name: `${slug} `.padEnd(256, "N") };
+  });
+  const history = {
+    version: 2,
+    checkouts: Array.from({ length: 160 }, (_, index) => {
+      const { slug, github } = records[index % records.length];
+      return { project: slug, github, systemId: `core${index}`, folder: "/" };
+    }),
+  };
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  const fill = "é".repeat(Math.floor((limit - 256 - bytes(history)) / (2 * history.checkouts.length)));
+  for (const row of history.checkouts) row.folder += fill;
+  const checkouts = history.checkouts.map(({ project, systemId, folder }) => ({ project, systemId, folder }));
+  const projectNames = Object.fromEntries(records.map(({ slug, name }) => [slug, name]));
+  const oversized = { checkouts, projectNames };
+  assert.ok(bytes(history) < limit, "the seeded history fits its own storage limit");
+  assert.ok(bytes({ checkouts }) < limit, "the list without names fits the response limit");
+  assert.ok(bytes(oversized) > limit, "the optional names alone push the response over the cap");
+
+  // Registrations with pinned GitHub identities need no Git repositories or checkout paths.
+  withStoreLock(f.store, () => {
+    for (const record of records) {
+      writeFileSync(join(f.store, "projects", `${record.slug}.md`), encodeProject(record), { mode: 0o600 });
+    }
+    writeFileSync(join(f.store, "creation-checkouts-v2.json"), JSON.stringify(history), { mode: 0o600 });
+  });
+  const listed = await f.invoke("creation.list", {});
+  assert.equal(listed.ok, true, JSON.stringify(listed.error));
+  assert.deepEqual(listed.result.checkouts, checkouts);
+  assert.deepEqual(listed.result.projectNames ?? {}, {});
+
+  let oversizedSent = false;
+  f.beforeReply((path, status) => {
+    if (path !== "/v1/creation/list" || status !== 200) return;
+    oversizedSent = true;
+    return { status, body: oversized };
+  });
+  denied(await f.invoke("creation.list", {}), "service_error");
+  assert.equal(oversizedSent, true, "the client rejected an oversized successful response");
+  f.noProbesOrFallback();
+});
+
 test("430-R4 Herdr adapter resolves an explicit canonical checkout inside its old configured project", { timeout: 45000 }, async (t) => {
   const f = await fixture(t);
   await f.renameProject("alpha", "ap");
@@ -453,7 +569,8 @@ test("430-R4 Herdr adapter resolves an explicit canonical checkout inside its ol
   const beta = { ...f.betaRow, machine: null };
   ok(await resolve("beta", beta.systemId, "beta"), beta);
   denied(await resolve("beta", beta.systemId, "alpha"));
-  ok(await resolve("ap", f.alphaRow.systemId, "alpha"), { ...f.alphaRow, project: "ap", machine: null });
+  ok(await resolve("ap", f.alphaRow.systemId, "alpha"),
+    { ...f.alphaRow, project: "ap", machine: null, projectName: "alpha" });
 });
 
 function herdrClients(f) {

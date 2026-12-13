@@ -24,6 +24,7 @@ import { creationOperation, creationRequest, resolveWickCheckout } from "./creat
 import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 
 const maxBody = 16 * 1024;
+const maxResponseBytes = 1024 * 1024; // Match the service client's response body limit.
 const workerFile = fileURLToPath(import.meta.url);
 const log = debuglog("waystation");
 
@@ -60,10 +61,20 @@ function ensureAbsent(path) {
 }
 
 function reply(res, status, body, aliases) {
+  let serialized = JSON.stringify(body);
+  if (body && Object.hasOwn(body, "projectNames")) {
+    const bytes = Buffer.byteLength(serialized);
+    if (bytes > maxResponseBytes) {
+      // Keep the original inventory even when its optional labels don't fit.
+      const { projectNames: _projectNames, ...inventory } = body;
+      serialized = JSON.stringify(inventory);
+      log("Omitted optional project names from %d-byte service response", bytes);
+    }
+  }
   const headers = { "content-type": "application/json", "cache-control": "no-store" };
   if (aliases) headers["waystation-project-aliases"] = JSON.stringify(aliases);
   res.writeHead(status, headers);
-  res.end(JSON.stringify(body));
+  res.end(serialized);
 }
 
 function readBody(req, res, callback, limit = maxBody) {
@@ -196,7 +207,7 @@ function issueListRead(store, { scope, filters, after }) {
       const rowBytes = Buffer.byteLength(JSON.stringify(row)) + (rows.length ? 1 : 0);
       // Reserve the JSON member (and comma) for a cursor when more rows follow.
       const cursorBytes = i + 1 < issues.length ? Buffer.byteLength(JSON.stringify({ next: row.id })) - 1 : 0;
-      if (bytes + rowBytes + cursorBytes > 1024 * 1024) {
+      if (bytes + rowBytes + cursorBytes > maxResponseBytes) {
         if (!rows.length) return { status: 413, body: { error: "issue_row_too_large" } };
         return { status: 200, body: { project, issues: rows, next: rows.at(-1).id }, aliases };
       }
@@ -689,7 +700,14 @@ export async function startService({
           try {
             const result = await task.promise;
             log("Creation %s completed: %d %s", creationRoute, result.status, result.body.error ?? "ok");
-            if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
+            if (res.destroyed) return;
+            // Older remember clients treat extra response fields as an unknown write outcome.
+            if (write && result.status === 200 && req.headers["waystation-creation-fields"] !== "projectName") {
+              const { project, systemId, folder } = result.body;
+              reply(res, 200, { project, systemId, folder }, result.aliases);
+              return;
+            }
+            reply(res, result.status, result.body, result.aliases);
           } catch (error) {
             if (write && error instanceof WorkerCapacityError) {
               log("Creation remember refused before dispatch: worker pool full");

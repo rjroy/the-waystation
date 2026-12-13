@@ -32,6 +32,16 @@ export const projectSlug = value => typeof value === "string" && /^[a-z0-9]+$/.t
 export const issueId = value => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
 const argument = value => typeof value === "string" && !value.includes("\0");
 
+export function displayProjectName(value) {
+  return typeof value === "string" && value.trim() && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value)
+    ? value.trim() : undefined;
+}
+
+export function projectName(projectNames, project) {
+  if (projectNames && typeof projectNames === "object" && !Array.isArray(projectNames) &&
+      Object.hasOwn(projectNames, project)) return displayProjectName(projectNames[project]);
+}
+
 function ipv6(host) {
   if (!/^[0-9a-f:.]+$/i.test(host) || (host.match(/::/g) ?? []).length > 1) return false;
   const compressed = host.includes("::");
@@ -141,17 +151,22 @@ export function serviceRequest(service, current) {
   };
 }
 
-export async function registeredProjects(service, ask) {
-  const { projects, configuredProject } = await ask("projects.list");
+export async function projectInventory(service, ask) {
+  const { projects, configuredProject, projectNames } = await ask("projects.list");
   if (!Array.isArray(projects) || !projects.every(projectSlug) || new Set(projects).size !== projects.length) {
     throw new Error("Invalid registered project list.");
   }
-  if (service.project === undefined) return projects;
+  if (service.project === undefined) return { projects, projectNames };
   // Legacy inventories may list other projects. They only prove an exact pin;
   // a renamed pin requires a single result and the adapter's verified binding.
-  if (projects.includes(service.project)) return [service.project];
+  if (projects.includes(service.project)) return { projects: [service.project], projectNames };
   if (projects.length !== 1 || configuredProject !== service.project) throw new Error("Invalid scoped project list.");
-  return Object.defineProperty(projects, selectorBinding, { value: { project: configuredProject, canonicalProject: projects[0] } });
+  Object.defineProperty(projects, selectorBinding, { value: { project: configuredProject, canonicalProject: projects[0] } });
+  return { projects, projectNames };
+}
+
+export async function registeredProjects(service, ask) {
+  return (await projectInventory(service, ask)).projects;
 }
 
 export function registeredProject(projects, project) {
@@ -172,50 +187,60 @@ export function creationClient(service, current) {
     }
     return { folder, machine, systemId };
   };
+  const listWithNames = async () => {
+    const data = await ask("creation.list", {}, { timeout: 5_000 });
+    if (!Array.isArray(data?.checkouts)) throw new Error("Invalid checkout list.");
+    const rows = new Map();
+    const exact = new Set();
+    let registered;
+    for (const value of data.checkouts) {
+      const row = checkout(value);
+      if (!scopedProject(service, row.project)) {
+        registered ??= await registeredProjects(service, ask);
+        if (!registered.includes(row.project)) throw new Error("Invalid checkout scope.");
+      }
+      const literal = JSON.stringify([row.project, row.systemId, row.folder]);
+      if (exact.has(literal)) throw new Error("Duplicate checkout.");
+      exact.add(literal);
+      const key = checkoutKey(row);
+      if (!rows.has(key)) rows.set(key, row);
+    }
+    return { rows, projectNames: data.projectNames };
+  };
+  const rememberWithName = async (folder, route) => {
+    const data = await ask("creation.remember", target(folder, route), { timeout: 45_000, write: true });
+    const row = checkout(data);
+    if (!current() || !await allowsProject(row.project) || row.systemId !== route.systemId ||
+        !folderOn(row.folder, route.machine) || storedFolderKey(row.folder) !== storedFolderKey(folder)) {
+      throw new Error("Incorrect remembered directory.");
+    }
+    return { row, projectName: displayProjectName(data.projectName) };
+  };
+  const resolveWithName = async linked => {
+    const { project, systemId, folder } = linked;
+    if (!safeId(systemId) || !absoluteFolder(folder) ||
+        (!scopedProject(service, project) && !await allowsProject(project))) {
+      throw new Error("Invalid checkout target.");
+    }
+    const data = await ask("creation.resolve", { project, systemId, folder }, { timeout: 45_000 });
+    const row = checkout(data);
+    if (!matchesServiceProject(data, row.project, project) ||
+        checkoutKey(row) !== checkoutKey({ ...linked, project: row.project }) ||
+        (data.machine !== null && !safeId(data.machine)) || !folderOn(row.folder, data.machine)) {
+      throw new Error("Checkout changed.");
+    }
+    return {
+      row: { ...linked, project: row.project, machine: data.machine },
+      projectName: displayProjectName(data.projectName),
+    };
+  };
   return {
-    async list() {
-      const data = await ask("creation.list", {}, { timeout: 5_000 });
-      if (!Array.isArray(data?.checkouts)) throw new Error("Invalid checkout list.");
-      const rows = new Map();
-      const exact = new Set();
-      let registered;
-      for (const value of data.checkouts) {
-        const row = checkout(value);
-        if (!scopedProject(service, row.project)) {
-          registered ??= await registeredProjects(service, ask);
-          if (!registered.includes(row.project)) throw new Error("Invalid checkout scope.");
-        }
-        const literal = JSON.stringify([row.project, row.systemId, row.folder]);
-        if (exact.has(literal)) throw new Error("Duplicate checkout.");
-        exact.add(literal);
-        const key = checkoutKey(row);
-        if (!rows.has(key)) rows.set(key, row);
-      }
-      return rows;
-    },
-    async remember(folder, route) {
-      const row = checkout(await ask("creation.remember", target(folder, route), { timeout: 45_000, write: true }));
-      if (!current() || !await allowsProject(row.project) || row.systemId !== route.systemId ||
-          !folderOn(row.folder, route.machine) || storedFolderKey(row.folder) !== storedFolderKey(folder)) {
-        throw new Error("Incorrect remembered directory.");
-      }
-      return row;
-    },
-    async resolve(linked) {
-      const { project, systemId, folder } = linked;
-      if (!safeId(systemId) || !absoluteFolder(folder) ||
-          (!scopedProject(service, project) && !await allowsProject(project))) {
-        throw new Error("Invalid checkout target.");
-      }
-      const data = await ask("creation.resolve", { project, systemId, folder }, { timeout: 45_000 });
-      const row = checkout(data);
-      if (!matchesServiceProject(data, row.project, project) ||
-          checkoutKey(row) !== checkoutKey({ ...linked, project: row.project }) ||
-          (data.machine !== null && !safeId(data.machine)) || !folderOn(row.folder, data.machine)) {
-        throw new Error("Checkout changed.");
-      }
-      return { ...linked, project: row.project, machine: data.machine };
-    },
+    list: async () => (await listWithNames()).rows,
+    listWithNames,
+    remember: async (folder, route) => (await rememberWithName(folder, route)).row,
+    rememberWithName,
+    resolve: async linked => (await resolveWithName(linked)).row,
+    resolveWithName,
     async identify(folder, route, timeout = 2_000) {
       const { project } = await ask("creation.identify", target(folder, route), { timeout });
       if (!await allowsProject(project)) throw new Error("Invalid checkout identity.");

@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { layout, openOverlay, shared, window } from "herdr";
-import { creationClient, layoutService, sameService, supportedPlatform } from "./creation-cli.js";
+import { creationClient, layoutService, projectName, sameService, supportedPlatform } from "./creation-cli.js";
 import { focusedCheckout, verifyObservationCheckout } from "./linked-projects.js";
 import { icon } from "./menus.js";
 import { observationClient } from "./observation-cli.js";
@@ -74,7 +74,7 @@ export class ObservationSidebar {
     cx.notify();
     cx.spawn(async cx => {
       let result;
-      try { result = await scope.cli.overview(); } catch {}
+      try { result = await scope.cli.overviewWithNames(); } catch {}
       scope.loading = false;
       if (!this.isCurrent(scope)) return;
       if (marker !== shared(OBSERVATIONS_CHANGED) && active(window())) {
@@ -84,7 +84,8 @@ export class ObservationSidebar {
       scope.marker = marker;
       scope.lastRead = Date.now();
       if (result) scope.result = { total: result.total, rows: result.rows.map(row => ({
-        ...row, title: displayText(row.name).replaceAll("\n", " · ").trim(),
+        ...row, projectName: projectName(result.projectNames, row.project),
+        title: displayText(row.name).replaceAll("\n", " · ").trim(),
       })) };
       else scope.error = true;
       cx.notify();
@@ -139,10 +140,11 @@ export class ObservationSidebar {
   }
 
   row(t, scope, row, narrow) {
-    const { title } = row;
-    const label = `${title} · ${row.project}`;
+    const { title, project, projectName, id } = row;
+    const creation = projectName ?? project;
+    const label = `${title} · ${creation}`;
     const item = button(t, `observation-preview-${row.id}`, label, () => {
-      if (scope.result?.rows.includes(row)) this.open(scope, { project: row.project, id: row.id });
+      if (scope.result?.rows.includes(row)) this.open(scope, { project, id, ...(projectName ? { projectName } : {}) });
     }).on_mouse_down("right", (_e, cx) => {
       if (!this.isCurrent(scope) || !active(window()) || !scope.result?.rows.includes(row)) return;
       cx.stop_propagation();
@@ -151,11 +153,11 @@ export class ObservationSidebar {
     });
     if (narrow) return item.w(36).h(28).justify_center().gap(4)
       .child(icon("file-text", 13))
-      .child(div().text_size(10.5).child(row.project[0].toUpperCase()));
+      .child(div().text_size(10.5).child([...creation][0].toUpperCase()));
     return item.h(ROW_HEIGHT).w_full().px(7).justify_start()
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(13).line_height("16px").text_color(t.foreground).child(title))
-        .child(div().truncate().text_size(11.5).line_height("14px").text_color(t.muted).child(row.project)));
+        .child(div().truncate().text_size(11.5).line_height("14px").text_color(t.muted).child(creation)));
   }
 
   render(t, root, narrow) {

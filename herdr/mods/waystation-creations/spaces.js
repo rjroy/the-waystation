@@ -541,6 +541,8 @@ export class SpaceList {
     const on = w.active;
     const project = creation?.title;
     const emoji = EMOJI.exec(w.name)?.[0];
+    const mark = creation?.name ?? w.name;
+    const markEmoji = EMOJI.exec(mark)?.[0];
     const name = project ?? (emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name);
     const label = project && project !== w.name ? `${project} · ${w.name}` : w.name;
     const letters = lettersOn();
@@ -591,9 +593,9 @@ export class SpaceList {
           .gap(9)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(glyphFor(w.name), fill, 18, 10.5)))
+          .when(!tree && letters, el => el.child(letterMark(glyphFor(mark), fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
-            .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
+            .child(markEmoji ? div().text_size(13).child(markEmoji) : div().size(9).rounded(3).bg(fill))))
            .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_semibold().text_color(t.foreground).child(name))
           .child(g ? this.gitTail(g, tree, project ?? w.name, t) : div().flex_1()),
       );
@@ -606,7 +608,8 @@ export class SpaceList {
 
   compact({ w }, t, fill, creation) {
     const project = creation?.title;
-    const emoji = EMOJI.exec(w.name)?.[0];
+    const mark = creation?.name ?? w.name;
+    const emoji = EMOJI.exec(mark)?.[0];
     const label = project && project !== w.name ? `${project} · ${w.name}` : w.name;
     return railCell(h_flex()
       .id(`space-${w.id}`)
@@ -623,7 +626,7 @@ export class SpaceList {
       .tooltip(label)
       .when(Boolean(project), (el) => el.accessibility_label(label))
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(glyphFor(w.name), fill, 18, 10.5)
+      .child(lettersOn() ? letterMark(glyphFor(mark), fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
