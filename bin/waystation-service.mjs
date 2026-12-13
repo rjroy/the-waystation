@@ -1,21 +1,82 @@
 #!/usr/bin/env node
+import { isAbsolute } from "node:path";
 import { startService } from "../src/service-socket.mjs";
 import { readKnowledgeHostsFile } from "../src/knowledge-host-auth.mjs";
+import { defaultWickModel } from "../src/wick-worker.mjs";
+
+function wickEnabled(name) {
+  const value = process.env[name];
+  if (value === undefined) return false;
+  if (value !== "1") throw new Error(`${name} must be 1 when set`);
+  return true;
+}
+
+function wickDashboardConfiguration(model, getRunner) {
+  const dashboardDirectory = process.env.WAYSTATION_WICK_DASHBOARD_DIRECTORY;
+  if (dashboardDirectory === undefined || !isAbsolute(dashboardDirectory)) {
+    throw new Error("WAYSTATION_WICK_DASHBOARD_DIRECTORY must be an absolute path");
+  }
+  const freshnessSetting = process.env.WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS;
+  const freshnessMs = freshnessSetting === undefined ? undefined : Number(freshnessSetting);
+  if (freshnessSetting !== undefined && (!/^[0-9]+$/.test(freshnessSetting) ||
+      !Number.isSafeInteger(freshnessMs) || freshnessMs < 1)) {
+    throw new Error("WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS must be a positive integer");
+  }
+  return {
+    model,
+    ...(freshnessMs === undefined ? {} : { freshnessMs }),
+    async runner({ evidence, runId, deadline, signal, onGuardBinding }) {
+      if (typeof onGuardBinding !== "function") throw new Error("Wick Dashboard requires guard binding persistence");
+      let usage;
+      const run = await getRunner();
+      const document = await run({
+        dashboardDirectory, evidence, runId, deadline, model, signal, onGuardBinding,
+        onUsage: (value) => { usage = value; },
+      });
+      return usage === undefined ? document : { document, usage };
+    },
+    async cancel(runId, binding) {
+      if (typeof binding !== "string" || binding.length === 0) return false;
+      const controller = new AbortController();
+      const { signal } = controller;
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(false);
+        }, 3000);
+        timer.unref();
+      });
+      try {
+        const confirmation = getRunner().then(async (run) => {
+          signal.throwIfAborted();
+          await run.cancelDashboard({ dashboardDirectory, runId, binding, signal });
+          return !signal.aborted;
+        });
+        return await Promise.race([confirmation, timeout]);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
 
 function wickConfiguration() {
-  const enabled = process.env.WAYSTATION_WICK;
-  if (enabled === undefined) return {};
-  if (enabled !== "1") throw new Error("WAYSTATION_WICK must be 1 when set");
-  const model = process.env.WAYSTATION_WICK_MODEL;
+  const periodic = wickEnabled("WAYSTATION_WICK");
+  const dashboard = wickEnabled("WAYSTATION_WICK_DASHBOARD");
+  if (!periodic && !dashboard) return {};
+  const model = process.env.WAYSTATION_WICK_MODEL ?? defaultWickModel;
+  if (model.length > 256 || !/^[a-z0-9_.-]+\/[a-z0-9_.:/-]+(?:#[a-z0-9_.-]+)?$/i.test(model)) {
+    throw new Error("WAYSTATION_WICK_MODEL must be a provider/model[#variant]");
+  }
   let runner;
+  const getRunner = () => runner ??=
+    import("../src/wick-opencode.mjs").then(({ createWickOpenCodeRunner }) => createWickOpenCodeRunner());
   return {
-    wick: {
-      ...(model === undefined ? {} : { model }),
-      async run(input) {
-        runner ??= (await import("../src/wick-opencode.mjs")).createWickOpenCodeRunner();
-        return runner(input);
-      },
-    },
+    ...(periodic ? { wick: { model, run: async (input) => (await getRunner())(input) } } : {}),
+    ...(dashboard ? { dashboard: wickDashboardConfiguration(model, getRunner) } : {}),
   };
 }
 

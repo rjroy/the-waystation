@@ -13,7 +13,7 @@ const installer = fileURLToPath(new URL("../scripts/waystation-install.mjs", imp
 const version = "2.3.4";
 const serviceSecret = "fixture-only-service-credential";
 const openCodeSecret = "fixture-only-opencode-credential";
-const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations"];
+const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations", "wick-dashboard"];
 
 function write(path, text, mode) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

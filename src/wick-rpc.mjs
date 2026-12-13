@@ -6,16 +6,32 @@ const shape = (properties, required = Object.keys(properties)) => ({
 });
 const unavailable = { guard_unavailable: shape({}) };
 const session = shape({ sessionID: key });
+const model = shape({ providerID: key, id: key, variant: key }, ["providerID", "id"]);
 
 export const wickRpc = Rpc.define({
   id: "waystation-wick",
   methods: {
     open: {
-      input: shape({ project: key, model: shape({ providerID: key, id: key, variant: key }, ["providerID", "id"]) }),
+      input: shape({ project: key, model }),
       output: session,
       errors: unavailable,
     },
     close: { input: session, output: shape({}), errors: unavailable },
+  },
+  events: {},
+});
+
+export const dashboardRpc = Rpc.define({
+  id: "waystation-wick-dashboard",
+  methods: {
+    identity: { input: shape({}), output: shape({ binding: key }), errors: unavailable },
+    open: {
+      input: shape({ runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key },
+        ["runID", "deadline", "model"]),
+      output: session,
+      errors: unavailable,
+    },
+    cancel: { input: shape({ runID: key, binding: key }, ["runID"]), output: shape({}), errors: unavailable },
   },
   events: {},
 });

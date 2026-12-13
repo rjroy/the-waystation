@@ -12,7 +12,6 @@ export const appBins = {
   "waystation-herdr": "./bin/waystation-herdr.mjs",
 };
 const appExports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
-const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations"];
 const layout = "layouts/waystation.json";
 const modAssets = {
   "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
@@ -26,7 +25,9 @@ const modAssets = {
     "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
   ],
+  "wick-dashboard": [],
 };
+const modNames = Object.keys(modAssets);
 const herdrFiles = [
   ...modNames.flatMap((mod) => ["mod.json", "main.js", ...modAssets[mod]].map((file) => `mods/${mod}/${file}`)),
   layout,

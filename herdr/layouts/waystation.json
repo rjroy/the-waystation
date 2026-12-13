@@ -519,7 +519,18 @@
           "size": {
             "px": 8
           },
-          "children": []
+          "children": [
+            {
+              "id": "wick-dashboard-observer",
+              "type": "block",
+              "content": {
+                "mod": "wick-dashboard",
+                "props": {
+                  "observer": true
+                }
+              }
+            }
+          ]
         }
       ]
     }

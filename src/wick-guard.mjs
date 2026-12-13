@@ -1,5 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { wickRpc } from "./wick-rpc.mjs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { dashboardRpc, wickRpc } from "./wick-rpc.mjs";
 
 const agentPrefix = "waystation-wick-";
 const sessionLeaseMs = 6 * 60_000;
@@ -17,7 +19,7 @@ const blocked = [
 ];
 const deny = () => blocked.map((action) => ({ action, resource: "*", effect: "deny" }));
 
-export async function registerWickGuard(ctx, projectAt) {
+export async function registerWickGuard(ctx, projectAt, dashboardDirectory) {
   // Do not advertise Wick on a host that lacks the full guard lifecycle.
   if (!ctx.agent?.list || !ctx.agent?.transform || !ctx.permission?.assert || !ctx.permission?.hook || !ctx.tool?.hook ||
       !ctx.session?.hook || !ctx.session?.create || !ctx.session?.remove) return;
@@ -158,7 +160,7 @@ export async function registerWickGuard(ctx, projectAt) {
       }
     },
   });
-  return async () => {
+  async function disposeRecommendations() {
     unloading = true;
     await Promise.allSettled(opening);
     const results = await Promise.allSettled(Array.from(sessions, ([id, record]) => close(id, record)));
@@ -166,5 +168,274 @@ export async function registerWickGuard(ctx, projectAt) {
       console.error("Could not confirm removal of all Wick sessions during guard unload");
     }
     await rpc.dispose();
+  }
+  const dashboard = await registerDashboardGuard(ctx, dashboardDirectory);
+  return {
+    isDashboard: (event) => dashboard?.guarded(event) ?? false,
+    async dispose() {
+      await Promise.all([disposeRecommendations(), dashboard?.dispose()]);
+    },
+  };
+}
+
+const dashboardLeaseMs = 5 * 60_000;
+const dashboardTitle = "Wick Dashboard";
+const denyAll = () => [{ action: "*", resource: "*", effect: "deny" }];
+
+// OpenCode 2.5.1 assigns even a non-VCS directory its own opaque project ID.
+// A checkout root can also be its own canonical directory, so reject VCS
+// markers independently, including worktree files and ancestor repositories.
+function neutralIdentity(ctx, directory, projectID) {
+  const project = ctx.location?.project;
+  if (typeof directory !== "string" || !isAbsolute(directory) || ctx.options?.dashboardDirectory !== directory ||
+      ctx.location?.directory !== directory || ctx.location.workspaceID !== undefined ||
+      !projectID || project?.id !== projectID ||
+      (projectID !== "global" && (project.directory !== directory || project.canonical !== directory))) return;
+  try {
+    if (realpathSync(directory) !== directory) return;
+    for (let parent = directory; ; parent = dirname(parent)) {
+      if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }) ||
+          lstatSync(join(parent, ".hg"), { throwIfNoEntry: false })) return;
+      if (dirname(parent) === parent) break;
+    }
+    const stat = statSync(directory, { bigint: true });
+    if (stat.isDirectory()) return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return;
+  }
+}
+
+// OpenCode 2.5.1 hydrates an omitted session variant as "default", even
+// when the catalog has no variant entry. A configured default still applies.
+const dashboardVariant = (model) => model.variant ?? "default";
+
+// The provider driver applies HTTP body overlays *after* session context
+// hooks. Arbitrary provider-specific keys can replace the prompt or tools, so
+// only empty overlays are safe. Never include provider data in diagnostics.
+async function dashboardOverlayError(ctx, selection) {
+  const { providerID, id } = selection;
+  const variant = dashboardVariant(selection);
+  const unknown = "Wick dashboard could not verify model request body overlays";
+  if (!ctx.provider?.get || !ctx.model?.list) return unknown;
+  try {
+    const [providerResult, modelResult] = await Promise.all([
+      ctx.provider.get({ providerID }), ctx.model.list(),
+    ]);
+    if (providerResult.location?.directory !== ctx.location.directory ||
+        modelResult.location?.directory !== ctx.location.directory) return unknown;
+    const provider = providerResult.data;
+    const model = modelResult.data.find((item) => item.providerID === providerID && item.id === id);
+    if (provider.id !== providerID || !model) return unknown;
+    const layers = [provider, model];
+    const selected = model.variants.find((item) => item.id === variant);
+    if (selected) layers.push(selected);
+    else if (variant !== "default") return unknown;
+    if (layers.some(({ body }) => body !== undefined && Object.keys(body).length > 0)) {
+      return "Wick dashboard does not permit model request body overlays";
+    }
+  } catch {
+    return unknown;
+  }
+}
+
+async function registerDashboardHooks(ctx, guarded, sessions, active) {
+  function current(event) {
+    const run = sessions.get(event.sessionID);
+    if (!run || !active(run) || (event.agent !== undefined && event.agent !== run.agentID)) {
+      throw new Error("Wick dashboard session is unavailable");
+    }
+    return run;
+  }
+  await ctx.session.hook("prompt", (event) => {
+    if (!guarded(event)) return;
+    const run = current(event);
+    const { text, files, agents, skills } = event.prompt;
+    if (run.text !== undefined || !text || files?.length || agents?.length || skills?.length) {
+      throw new Error("Wick dashboard requires a single text prompt");
+    }
+    run.text = text;
+  });
+  function isolate(event) {
+    if (!guarded(event)) return;
+    event.system.length = 0;
+    for (const tool of Object.keys(event.tools)) delete event.tools[tool];
+    // Rebuild from the original prompt, not OpenCode's expanded history. A
+    // context preview before prompt admission is never eligible for inference.
+    const messages = event.messages.splice(0);
+    const run = current(event);
+    const [message] = messages;
+    const [part] = message?.content ?? [];
+    const preview = messages.length === 1 && message.role === "user" &&
+      message.content.length === 1 && part.type === "text" ? part.text : undefined;
+    const text = run.text ?? preview;
+    if (text) event.messages.push({ role: "user", content: [{ type: "text", text }] });
+  }
+  await ctx.session.hook("context", isolate);
+  await ctx.session.hook("generate", isolate);
+  await ctx.session.hook("compaction", (event) => {
+    if (!guarded(event)) return;
+    isolate(event);
+    event.result = { summary: "" };
+  });
+  await ctx.session.hook("title", (event) => {
+    if (!guarded(event)) return;
+    event.system.length = 0;
+    event.messages.length = 0;
+    event.result = dashboardTitle;
+  });
+  await ctx.session.hook("model.request", async (event) => {
+    if (!guarded(event)) return;
+    const run = current(event);
+    if (!run.text || run.requested || event.kind !== "primary" ||
+        event.model.providerID !== run.model.providerID || event.model.id !== run.model.id ||
+        dashboardVariant(event.model) !== dashboardVariant(run.model)) {
+      throw new Error("Unexpected Wick dashboard model request");
+    }
+    run.requested = true;
+    // Provider configuration may have reloaded since admission.
+    const overlayError = await dashboardOverlayError(ctx, event.model);
+    if (overlayError) throw new Error(overlayError);
+    current(event);
+  });
+  await ctx.session.hook("retry", (event) => {
+    if (guarded(event)) event.decision = { retry: false };
+  });
+  await ctx.tool.hook("execute.before", async (event) => {
+    if (guarded(event)) throw new Error("Tools are unavailable in a Wick dashboard session");
+  });
+  await ctx.permission.hook("evaluate", (event) => {
+    if (guarded(event)) event.effect = "deny";
+  });
+}
+
+async function registerDashboardGuard(ctx, directory) {
+  const projectID = ctx.location?.project?.id;
+  const identity = neutralIdentity(ctx, directory, projectID);
+  if (!identity || !ctx.session.interrupt) return;
+  const bound = () => neutralIdentity(ctx, directory, projectID) === identity;
+  // The directory can survive a guard restart. The run registry cannot.
+  const guardBinding = randomUUID();
+  const matches = (binding) => binding === undefined || binding === guardBinding;
+  const unavailable = (error) => error("guard_unavailable", "Wick dashboard guard is unavailable", {});
+  const runs = new Map();
+  const sessions = new Map();
+  const agents = new Set();
+  const tombstones = new Map();
+  let unloading = false;
+  const guarded = (event) => sessions.has(event.sessionID) || agents.has(event.agent);
+  const active = (run) => !unloading && !run.ending && Date.now() < run.deadline && bound();
+  await registerDashboardHooks(ctx, guarded, sessions, active);
+
+  // No delayed open with its original deadline can be valid past this window.
+  function prune(now) {
+    for (const [id, until] of tombstones) if (until <= now) tombstones.delete(id);
+  }
+
+  function close(run) {
+    if (run.closing) return run.closing;
+    run.ending = true;
+    run.closing = (async () => {
+      // A cancelled create may still commit. Its outcome must settle before
+      // removing the session or confirming cancellation to another producer.
+      await run.creating;
+      if (run.sessionID && !run.removed) {
+        try {
+          await ctx.session.remove({ sessionID: run.sessionID });
+        } catch (cause) {
+          if (cause?._tag !== "SessionNotFoundError") {
+            // Try to stop inference even when deletion failed. An interrupt
+            // alone is never sufficient to confirm cleanup.
+            await ctx.session.interrupt({ sessionID: run.sessionID });
+            throw cause;
+          }
+        }
+        run.removed = true;
+      }
+      await run.agent?.dispose();
+      clearTimeout(run.timer);
+      agents.delete(run.agentID);
+      sessions.delete(run.sessionID);
+      runs.delete(run.runID);
+      tombstones.set(run.runID, Date.now() + dashboardLeaseMs);
+    })().catch((cause) => {
+      run.closing = undefined;
+      throw cause;
+    });
+    return run.closing;
+  }
+
+  async function create(run, signal) {
+    run.overlayError = await dashboardOverlayError(ctx, run.model);
+    if (run.overlayError || !active(run) || signal.aborted) return false;
+    // Do not clone the operator's system prompt, request overrides or grants.
+    run.agent = await ctx.agent.transform((editor) => {
+      editor.update(run.agentID, (agent) => {
+        Object.assign(agent, { hidden: true, mode: "primary", steps: 1, permissions: denyAll() });
+      });
+    });
+    if (!active(run) || signal.aborted) return false;
+    // Retain a cleanup address even if the create reply is lost.
+    run.sessionID = `ses_${randomBytes(13).toString("hex")}`;
+    const issued = await ctx.session.create({
+      id: run.sessionID, agent: run.agentID, title: dashboardTitle, location: { directory },
+      model: run.model, permissions: denyAll(),
+    });
+    // Never adopt (or subsequently remove) an unrelated session on a malformed reply.
+    if (!issued?.id || (issued.id !== run.sessionID && issued.agent !== run.agentID)) return false;
+    run.sessionID = issued.id;
+    sessions.set(issued.id, run);
+    return issued.agent === run.agentID && !issued.parentID && !issued.fork &&
+      issued.location?.directory === directory && issued.location.workspaceID === undefined &&
+      (issued.projectID ?? issued.location.project?.id) === projectID;
+  }
+
+  const rpc = await ctx.rpc.register(dashboardRpc, {
+    async identity(_input, { signal, error }) {
+      if (unloading || signal.aborted || !bound()) return unavailable(error);
+      return { binding: guardBinding };
+    },
+    async open({ runID, deadline, model, binding }, { signal, error }) {
+      if (!matches(binding)) return unavailable(error);
+      const now = Date.now();
+      prune(now);
+      if (unloading || signal.aborted || !bound() || runs.has(runID) || tombstones.has(runID) ||
+          !Number.isSafeInteger(deadline) || deadline <= now || deadline > now + dashboardLeaseMs) return unavailable(error);
+      const run = { runID, deadline, model, agentID: `${agentPrefix}dashboard-${randomUUID()}` };
+      runs.set(runID, run);
+      agents.add(run.agentID);
+      run.timer = setTimeout(() => {
+        void close(run).catch(() => console.error("Could not remove an expired Wick dashboard session"));
+      }, deadline - Date.now());
+      run.timer.unref();
+      run.creating = create(run, signal).catch(() => false);
+      if (await run.creating && active(run) && !signal.aborted) return { sessionID: run.sessionID };
+      await close(run).catch(() => console.error("Could not clean up aborted Wick dashboard admission"));
+      if (run.overlayError) return error("guard_unavailable", run.overlayError, {});
+      return unavailable(error);
+    },
+    async cancel({ runID, binding }, { error }) {
+      if (!matches(binding)) return unavailable(error);
+      const now = Date.now();
+      prune(now);
+      tombstones.set(runID, now + dashboardLeaseMs);
+      const run = runs.get(runID);
+      try {
+        if (run) await close(run);
+        return {};
+      } catch {
+        return error("guard_unavailable", "Wick dashboard cleanup could not be confirmed", {});
+      }
+    },
+  });
+  return {
+    guarded,
+    async dispose() {
+      unloading = true;
+      const results = await Promise.allSettled(Array.from(runs.values(), close));
+      if (results.some(({ status }) => status === "rejected")) {
+        console.error("Could not confirm removal of all Wick dashboard sessions during guard unload");
+      }
+      await rpc.dispose();
+    },
   };
 }

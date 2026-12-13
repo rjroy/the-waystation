@@ -208,9 +208,22 @@ test("Wick cancellation closes the protected session without stopping the operat
   assert.equal(fixture.armed, false);
 });
 
-async function mountPlugin(t, { assertPermission = async () => {}, renameFixture = false } = {}) {
+async function mountPlugin(t, {
+  assertPermission = async () => {},
+  renameFixture = false,
+  neutralHost = false,
+  neutralGit,
+  dashboardConfigured = false,
+  pinned = false,
+  workspaceID,
+  missingModelLookup,
+  beforeCreate,
+  beforeRemove,
+  returnedSession,
+} = {}) {
   const dir = mkdtempSync("/tmp/opencode/wick-guard-test-");
   const repo = join(dir, "repo");
+  const neutral = join(dir, "neutral");
   const isFixtureEnv = (key) => key.startsWith("WAYSTATION_") || key.startsWith("GIT_") || key === "NODE_TLS_REJECT_UNAUTHORIZED";
   const original = Object.fromEntries(Object.entries(process.env).filter(([key]) => isFixtureEnv(key)));
   for (const key of Object.keys(original)) delete process.env[key];
@@ -231,21 +244,28 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
   mkdirSync(repo);
+  mkdirSync(neutral);
   const command = (file, args) => execFileSync(file, args, { cwd: repo, timeout: 10_000 });
   command("git", ["init", "-q"]);
   command("git", ["remote", "add", "origin", `git@github.com:fixture/${renameFixture ? "alpha" : project}.git`]);
+  const neutralProjectDirectory = neutralGit === "ancestor" ? dir : neutral;
+  // Deliberately omit the origin: an unregistered Git project isn't neutral.
+  if (neutralGit) command("git", ["init", "-q", neutralProjectDirectory]);
   const store = join(dir, "store");
   const otherRepo = join(dir, "beta");
   const admin = (...args) => execFileSync(process.execPath, [cli, ...args], {
     cwd: dir, timeout: 10_000, env: { ...process.env, WAYSTATION_MODE: "local", WAYSTATION_STORE: store },
   });
+  const workReads = [];
   const mockWork = (req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (req.method !== "POST" || req.url !== "/v1/work" ||
-          body.repository !== "github.com/fixture/wickfixture" || Object.hasOwn(body, "project")) {
+      workReads.push(body);
+      const fixtureScope = pinned && body.project === project && !Object.hasOwn(body, "repository");
+      const fixtureRepo = body.repository === "github.com/fixture/wickfixture" && !Object.hasOwn(body, "project");
+      if (req.method !== "POST" || req.url !== "/v1/work" || (!fixtureScope && !fixtureRepo)) {
         res.writeHead(404).end();
         return;
       }
@@ -281,7 +301,18 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
   const created = [];
   const removed = [];
   const lifecycle = [];
-  const location = { directory: repo, project: { id: "fixture-opencode-project", directory: repo, canonical: repo } };
+  const projectLocation = { directory: repo, project: { id: "fixture-opencode-project", directory: repo, canonical: repo } };
+  // OpenCode 2.5.1 uses an opaque per-directory ID for a non-VCS project.
+  const neutralLocation = {
+    directory: neutral,
+    project: {
+      id: "fixture-opencode-neutral-project",
+      directory: neutralProjectDirectory,
+      canonical: neutralProjectDirectory,
+    },
+  };
+  const location = neutralHost ? neutralLocation : projectLocation;
+  if (workspaceID) location.workspaceID = workspaceID;
   const sessions = new Map([[foregroundID, { id: foregroundID, location }]]);
   const transforms = new Set();
   function agents() {
@@ -301,9 +332,36 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
   // The pinned OpenCode runtime selects an explicitly requested agent by ID
   // without substituting its default if that ID no longer exists.
   const selectAgent = (session) => agents().get(session.agent ?? operator.id);
+  // OpenCode 2.5.1 exposes resolved, independent overlays at all three levels.
+  const providerInfo = {
+    id: defaultModel.providerID, name: "Fixture OpenAI", activation: "enabled", package: "@opencode/ai/providers/openai",
+    body: {},
+  };
+  const modelInfo = {
+    id: defaultModel.id, modelID: defaultModel.id, providerID: defaultModel.providerID, name: "Fixture Sol", type: "chat",
+    body: {}, variants: [{ id: defaultModel.variant, body: {} }],
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    time: { released: 0 }, cost: [], status: "active", enabled: true, limit: { context: 128_000, output: 8192 },
+  };
+  const apiLocation = { directory: location.directory };
   const ctx = {
     location,
-    options: { serviceUrl: endpoint.url },
+    options: {
+      serviceUrl: endpoint.url,
+      ...(dashboardConfigured ? { dashboardDirectory: neutral } : {}),
+      ...(pinned ? { project } : {}),
+    },
+    ...(neutralHost && missingModelLookup !== "provider.get" ? { provider: {
+      async get({ providerID }) {
+        assert.equal(providerID, defaultModel.providerID);
+        return { location: apiLocation, data: structuredClone(providerInfo) };
+      },
+    } } : {}),
+    ...(neutralHost && missingModelLookup !== "model.list" ? { model: {
+      async list() {
+        return { location: apiLocation, data: [structuredClone(modelInfo)] };
+      },
+    } } : {}),
     agent: {
       async list() { return { data: [...agents().values()], location }; },
       async transform(transform) {
@@ -328,7 +386,11 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
       async create(input) {
         created.push(input);
         const id = created.length === 1 ? sessionID : `${sessionID}_${created.length}`;
-        const session = { ...input, id, location: input.location ?? location };
+        await beforeCreate?.();
+        const session = {
+          ...input, id, projectID: location.project.id, location: { directory: location.directory, ...input.location },
+        };
+        if (returnedSession) Object.assign(session, returnedSession(session, projectLocation));
         sessions.set(id, session);
         return session;
       },
@@ -336,6 +398,7 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
       async interrupt() {},
       async update({ sessionID, ...values }) { Object.assign(sessions.get(sessionID), values); },
       async remove({ sessionID }) {
+        await beforeRemove?.(sessionID);
         lifecycle.push("session-removed");
         removed.push(sessionID);
         sessions.delete(sessionID);
@@ -347,27 +410,41 @@ async function mountPlugin(t, { assertPermission = async () => {}, renameFixture
       hook: registeredHook("tool"),
     },
   };
-  const dispose = await plugin.setup(ctx);
-  let cleanedUp = false;
+  let dispose = await plugin.setup(ctx);
   async function cleanup() {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    await dispose();
+    const teardown = dispose;
+    dispose = undefined;
+    await teardown?.();
   }
-  if (typeof dispose === "function") t.after(cleanup);
-  const guard = () => [...rpcs].find(({ contract }) => contract.methods.open && contract.methods.close)?.handlers;
+  t.after(cleanup);
+  const registration = (id) => [...rpcs].find(({ contract }) => contract.id === id);
   async function dispatch(domain, name, event) {
     for (const hook of hooks[domain].get(name) ?? []) await hook(event);
     return event;
   }
   const context = {
-    location: { directory: repo },
+    location: { directory: location.directory, ...(workspaceID ? { workspaceID } : {}) },
     signal: new AbortController().signal,
     error(code, message) { return { fixtureError: code, message }; },
   };
   return {
-    repo, get rpc() { return guard(); }, cleanup, context, created, removed, sessions, dispatch, selectAgent, lifecycle,
-    tools, otherRepo, renameProject: () => admin("rename-project", "alpha", "ap"),
+    repo, neutral, get rpc() { return registration("waystation-wick")?.handlers; },
+    get dashboardContract() { return registration("waystation-wick-dashboard")?.contract; },
+    async dashboard(method, input, callContext = context) {
+      const handler = registration("waystation-wick-dashboard")?.handlers[method];
+      return handler ? handler(input, callContext) : callContext.error("rpc.unavailable", "No dashboard guard on this location");
+    },
+    async restart() {
+      await cleanup();
+      for (const domain of Object.values(hooks)) domain.clear();
+      dispose = await plugin.setup(ctx);
+    },
+    setBodyOverlay(level) {
+      const target = { provider: providerInfo, model: modelInfo, variant: modelInfo.variants[0] }[level];
+      target.body = { messages: [{ role: "system", content: `Fixture ${level} override` }] };
+    },
+    cleanup, context, created, removed, sessions, dispatch, selectAgent, lifecycle,
+    tools, workReads, otherRepo, renameProject: () => admin("rename-project", "alpha", "ap"),
   };
 }
 
@@ -509,4 +586,270 @@ test("guarded Waystation reads enforce the operator's permission before running 
   })), ["allowed", "asked", "denied"].map((label) => ({
     sessionID, action, source: { type: "tool", messageID: `msg_${label}`, id: `call_${label}` },
   })));
+});
+
+const dashboardHost = { neutralHost: true, dashboardConfigured: true };
+const dashboardRunID = "5ffce942-a553-49d2-9263-70dcba903bb4";
+const dashboardInput = (deadline = Date.now() + 60_000) => ({ runID: dashboardRunID, deadline, model: defaultModel });
+const dashboardCancel = { runID: dashboardRunID };
+
+async function dashboardBinding(host) {
+  const identity = await host.dashboard("identity", {});
+  assert.match(identity?.binding ?? "", /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+  return identity.binding;
+}
+
+test("Dashboard host refuses incorrect bindings without creating, fencing, or removing a run", async (t) => {
+  const host = await mountPlugin(t, dashboardHost);
+  const binding = await dashboardBinding(host);
+  assert.equal(await dashboardBinding(host), binding, "identity is stable for the guard's lifetime");
+  const wrong = binding === dashboardRunID ? "49ff649b-5b41-46f0-81f7-5a0d4f4cf3ed" : dashboardRunID;
+
+  assert.equal((await host.dashboard("open", { ...dashboardInput(), binding: wrong }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: wrong }))?.fixtureError, "guard_unavailable");
+  assert.deepEqual(host.created, []);
+
+  const issued = await host.dashboard("open", { ...dashboardInput(), binding });
+  assert.match(issued?.sessionID ?? "", /^ses_/, "bad cancellation must not leave a tombstone");
+  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: wrong }))?.fixtureError, "guard_unavailable");
+  assert.ok(host.sessions.has(issued.sessionID));
+  assert.deepEqual(host.removed, []);
+  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding }), {});
+  assert.deepEqual(host.removed, [issued.sessionID]);
+});
+
+test("Dashboard host rejects the prior instance binding after restart at the same directory", async (t) => {
+  const host = await mountPlugin(t, dashboardHost);
+  const previous = await dashboardBinding(host);
+  await host.restart();
+  const binding = await dashboardBinding(host);
+  assert.notEqual(binding, previous, "directory reuse must not reuse the instance binding");
+
+  assert.equal((await host.dashboard("open", { ...dashboardInput(), binding: previous }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: previous }))?.fixtureError, "guard_unavailable");
+  assert.deepEqual(host.created, []);
+  const issued = await host.dashboard("open", { ...dashboardInput(), binding });
+  assert.match(issued?.sessionID ?? "", /^ses_/);
+  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: previous }))?.fixtureError, "guard_unavailable");
+  assert.ok(host.sessions.has(issued.sessionID));
+  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding }), {});
+  assert.deepEqual(host.removed, [issued.sessionID]);
+});
+
+test("Dashboard host admits a fresh neutral session without project injection, tools, or permissions", async (t) => {
+  const permissionChecks = [];
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    pinned: true,
+    async assertPermission(event) { permissionChecks.push(event); },
+  });
+  const issued = await host.dashboard("open", dashboardInput());
+  assert.match(issued?.sessionID ?? "", /^ses_/, "the configured neutral host must admit dashboard runs");
+  const session = host.sessions.get(issued.sessionID);
+  assert.equal(session.projectID, "fixture-opencode-neutral-project");
+  assert.equal(session.location.directory, host.neutral);
+  assert.equal(session.location.workspaceID, undefined);
+  assert.equal(session.parentID ?? null, null);
+  assert.deepEqual(session.model, defaultModel);
+  assert.notEqual(session.agent, operator.id);
+  assert.equal(host.selectAgent(session)?.hidden, true, "dashboard admission must select a protected agent");
+
+  // The real RPC transport enforces its schema before calling the handlers.
+  const schema = host.dashboardContract.methods.open.input;
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ["binding", "deadline", "model", "runID"], "no caller-provided scope or paths");
+
+  const snapshotMessage = { role: "user", content: [{ type: "text", text: "FIXTURE_BOUNDED_SNAPSHOT" }] };
+  const offered = { read: {}, waystation_work: {}, waystation_knowledge_get: {}, subagent: {}, write: {}, execute: {} };
+  const request = (id) => ({
+    sessionID: id, agent: host.sessions.get(id).agent ?? operator.id, model: defaultModel,
+    system: [], options: {}, messages: [structuredClone(snapshotMessage)], tools: { ...offered },
+  });
+  for (const stage of ["context", "generate", "compaction"]) {
+    const event = await host.dispatch("session", stage, request(issued.sessionID));
+    assert.deepEqual(event.tools, {}, `no tools may be offered at ${stage}`);
+    assert.doesNotMatch(event.system.map(({ text }) => text).join("\n"), /\[Waystation context\]/);
+    assert.deepEqual(event.messages, [snapshotMessage], "the supplied snapshot remains the only message");
+  }
+  assert.deepEqual(host.workReads, [], "dashboard context must not even look up the ambient pinned project");
+
+  for (const action of Object.keys(offered)) {
+    const permission = await host.dispatch("permission", "evaluate", {
+      sessionID: issued.sessionID, agent: session.agent, action, resources: ["*"], effect: "ask",
+    });
+    assert.equal(permission.effect, "deny", `${action} must not prompt the operator`);
+    await assert.rejects(host.dispatch("tool", "execute.before", {
+      sessionID: issued.sessionID, agent: session.agent, tool: action, input: {}, codemode: true,
+    }), `${action} must not reach an executor even if invoked directly`);
+  }
+  assert.deepEqual(permissionChecks, [], "blocked tools must not ask the host for authorization");
+
+  await host.dispatch("session", "prompt", {
+    sessionID: issued.sessionID, messageID: "msg_fixture_dashboard", delivery: "steer",
+    prompt: { text: snapshotMessage.content[0].text },
+  });
+  await host.dispatch("session", "model.request", {
+    sessionID: issued.sessionID, agent: session.agent, kind: "primary", model: defaultModel, headers: {},
+  });
+
+  const foreground = await host.dispatch("session", "context", request(foregroundID));
+  assert.match(foreground.system.map(({ text }) => text).join("\n"), /Active project: wickfixture\./);
+  assert.deepEqual(foreground.tools, offered);
+  assert.deepEqual(host.workReads, [{ project }]);
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(host.removed, [issued.sessionID]);
+  assert.ok(host.sessions.has(foregroundID));
+});
+
+for (const [label, options] of [
+  ["no neutral directory is configured", { neutralHost: true }],
+  ["the plugin is running in a different directory", { dashboardConfigured: true }],
+  ["the host is a workspace", { ...dashboardHost, workspaceID: "fixture-workspace" }],
+  ["the configured directory is a Git repository root", { ...dashboardHost, neutralGit: "root" }],
+  ["the configured directory is below a Git repository root", { ...dashboardHost, neutralGit: "ancestor" }],
+  ["the host has no provider.get API", { ...dashboardHost, missingModelLookup: "provider.get" }],
+  ["the host has no model.list API", { ...dashboardHost, missingModelLookup: "model.list" }],
+]) {
+  test(`Dashboard host refuses admission when ${label}`, async (t) => {
+    const host = await mountPlugin(t, options);
+    const result = await host.dashboard("open", dashboardInput());
+    assert.equal(result?.sessionID, undefined);
+    assert.deepEqual(host.created, []);
+  });
+}
+
+for (const level of ["provider", "model", "variant"]) {
+  test(`Dashboard host refuses an unsafe ${level} body overlay added after admission`, async (t) => {
+    const host = await mountPlugin(t, dashboardHost);
+    const issued = await host.dashboard("open", dashboardInput());
+    assert.match(issued?.sessionID ?? "", /^ses_/, "admission must succeed with clean model configuration");
+    const { agent } = host.sessions.get(issued.sessionID);
+    await host.dispatch("session", "prompt", {
+      sessionID: issued.sessionID, messageID: "msg_fixture_dashboard", delivery: "steer",
+      prompt: { text: "Fixture snapshot only" },
+    });
+    host.setBodyOverlay(level);
+    await assert.rejects(host.dispatch("session", "model.request", {
+      sessionID: issued.sessionID, agent, kind: "primary", model: defaultModel, headers: {},
+    }), /\bbody\b.*\b(?:overlays?|overrides?)\b|\b(?:overlays?|overrides?)\b.*\bbody\b/i);
+    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+    assert.deepEqual(host.removed, [issued.sessionID]);
+  });
+}
+
+for (const [label, returnedSession] of [
+  ["directory", (_session, projectLocation) => ({ location: { directory: projectLocation.directory } })],
+  ["project ID", (_session, projectLocation) => ({ projectID: projectLocation.project.id })],
+]) {
+  test(`Dashboard host removes a session returned by OpenCode with the wrong ${label}`, async (t) => {
+    const host = await mountPlugin(t, { ...dashboardHost, returnedSession });
+    const result = await host.dashboard("open", dashboardInput());
+    assert.equal(result?.sessionID, undefined);
+    assert.equal(host.created.length, 1, "exercise the host returning an unexpected identity after creation");
+    assert.deepEqual(host.removed, [sessionID]);
+    assert.equal(host.sessions.has(sessionID), false);
+    assert.ok(host.sessions.has(foregroundID));
+  });
+}
+
+test("Dashboard host rejects expired opens and cleans up at the original deadline without its caller", async (t) => {
+  const host = await mountPlugin(t, dashboardHost);
+  const now = Date.UTC(2026, 11, 13);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const expired = await host.dashboard("open", {
+    ...dashboardInput(now), runID: "516a5ffa-ddec-4a46-a24a-14161e702f69",
+  });
+  assert.equal(expired?.sessionID, undefined);
+  assert.deepEqual(host.created, []);
+
+  // There is deliberately no close, cancellation, or caller activity before expiry.
+  const issued = await host.dashboard("open", dashboardInput(now + 1200));
+  assert.match(issued?.sessionID ?? "", /^ses_/);
+  const session = host.sessions.get(issued.sessionID);
+  assert.ok(session);
+  t.mock.timers.tick(1199);
+  await setImmediate();
+  assert.deepEqual(host.removed, [], "the original deadline has not arrived");
+  assert.ok(host.sessions.has(issued.sessionID));
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(host.removed, [issued.sessionID], "the host removes the session at the absolute deadline");
+  assert.equal(host.sessions.has(issued.sessionID), false);
+  assert.equal(host.selectAgent(session), undefined);
+  assert.ok(host.sessions.has(foregroundID));
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+});
+
+test("Dashboard host does not grant a fresh lease if session creation crosses the deadline", async (t) => {
+  const create = Promise.withResolvers();
+  const host = await mountPlugin(t, { ...dashboardHost, beforeCreate: () => create.promise });
+  const now = Date.UTC(2026, 11, 13);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const opening = host.dashboard("open", dashboardInput(now + 1000));
+  try {
+    await setImmediate();
+    assert.equal(host.created.length, 1, "session creation must be in flight before advancing time");
+    t.mock.timers.tick(1000);
+  } finally {
+    create.resolve();
+  }
+  assert.equal((await opening)?.sessionID, undefined);
+  assert.deepEqual(host.removed, [sessionID]);
+  assert.equal(host.sessions.has(sessionID), false);
+});
+
+test("Dashboard host cancellation before admission fences a late open by run ID", async (t) => {
+  const host = await mountPlugin(t, dashboardHost);
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {}, "cancel can confirm an unseen run");
+  const late = await host.dashboard("open", dashboardInput());
+  assert.equal(late?.sessionID, undefined);
+  assert.deepEqual(host.created, [], "the tombstone must fence late admission even with a future deadline");
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+});
+
+test("Dashboard host cancellation fences an in-flight open and never confirms before cleanup", async (t) => {
+  const create = Promise.withResolvers();
+  const host = await mountPlugin(t, { ...dashboardHost, beforeCreate: () => create.promise });
+  const opening = host.dashboard("open", dashboardInput());
+  let cancelling;
+  let confirmation;
+  try {
+    await setImmediate();
+    assert.equal(host.created.length, 1, "create must be in flight when cancellation arrives");
+    cancelling = host.dashboard("cancel", dashboardCancel).then((result) => { confirmation = result; });
+    await setImmediate();
+    assert.notDeepEqual(confirmation, {}, "cleanup is not confirmed while OpenCode can still create the session");
+  } finally {
+    create.resolve();
+  }
+  assert.equal((await opening)?.sessionID, undefined, "an in-flight cancellation must not issue a promptable session");
+  await cancelling;
+  assert.deepEqual(host.removed, [sessionID]);
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.equal((await host.dashboard("open", dashboardInput()))?.sessionID, undefined);
+  assert.equal(host.created.length, 1);
+});
+
+test("Dashboard host cannot confirm cancellation after failed removal until cleanup is retried", async (t) => {
+  let unavailable = true;
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    beforeRemove() {
+      if (unavailable) throw new Error("Fixture OpenCode removal unavailable");
+    },
+  });
+  const issued = await host.dashboard("open", dashboardInput());
+  assert.match(issued?.sessionID ?? "", /^ses_/);
+  try {
+    assert.equal((await host.dashboard("cancel", dashboardCancel))?.fixtureError, "guard_unavailable");
+    assert.ok(host.sessions.has(issued.sessionID));
+    assert.equal((await host.dashboard("open", dashboardInput()))?.sessionID, undefined);
+    assert.equal(host.created.length, 1);
+  } finally {
+    unavailable = false;
+  }
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(host.removed, [issued.sessionID]);
+  assert.ok(host.sessions.has(foregroundID));
 });

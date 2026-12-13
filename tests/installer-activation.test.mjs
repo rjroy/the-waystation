@@ -61,6 +61,7 @@ function writeHerdrPayload(dir) {
       "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
       "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
     ],
+    "wick-dashboard": [],
   };
   for (const [name, files] of Object.entries(assets)) {
     const mod = join(dir, "mods", name);

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { creationRequest } from "../src/creation-client.mjs";
-import { requireServiceConfig, serviceObservation, serviceWick } from "../src/service-client.mjs";
+import { validDashboardInput } from "../src/dashboard-client.mjs";
+import { requireServiceConfig, serviceDashboard, serviceObservation, serviceWick } from "../src/service-client.mjs";
 
 const fields = new Map([
   ["creation.list", []],
@@ -30,7 +31,13 @@ function parseRequest(args) {
       Object.keys(request).some((key) => !["url", "project", "operation", "params"].includes(key))) {
     throw new Error("Invalid request fields.");
   }
-  const { project, operation, params } = request;
+  const { operation, params } = request;
+  if (typeof operation === "string" && operation.startsWith("dashboard.")) {
+    if (!validDashboardInput(operation.slice("dashboard.".length), params)) {
+      throw new Error("Invalid dashboard operation or parameters.");
+    }
+    return request;
+  }
   const required = fields.get(operation);
   if (!required) throw new Error("Unsupported operation.");
   const patch = operation === "observation.patch";
@@ -69,6 +76,7 @@ async function dispatch(operation, params, env) {
   const [resource, action] = operation.split(".");
   if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
+  if (resource === "dashboard") return serviceDashboard(action, params, env);
   return serviceWick(action, params, env);
 }
 
@@ -115,6 +123,9 @@ async function reply(args) {
       case "revision_conflict":
         return failure(error.code, "The observation changed. Review the latest version before saving.");
       case "write_outcome_unknown": {
+        if (request.operation === "dashboard.refresh") {
+          return failure(error.code, "The dashboard refresh may have started. Check its outcome before trying again.");
+        }
         const resource = request.operation === "creation.remember" ? "checkout" : "observation";
         return failure(error.code, `The ${resource} write may have succeeded. Check the service before trying again.`);
       }

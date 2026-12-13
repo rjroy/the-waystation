@@ -199,6 +199,35 @@ WAYSTATION_URL=https://waystation.example.ts.net waystation service wick latest 
 
 For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in-herdr). Wick's mascot reference is `public/assets/moth-atlas.webp` from the `rjroy.github.io` vault. The sprite sheet is not a runtime dependency.
 
+### Wick Dashboard
+
+[Open Wick Dashboard in Herdr](herdr/README.md#read-wick-dashboard) for a dated briefing on one project or the whole portfolio. It reads the latest saved edition for the layout's scope. Saved editions and replay remain readable with generation off. The dashboard does not change project work.
+
+**Use trusted HTTPS ingress only.** Every client admitted by that ingress can request the full portfolio and its archive and, if enabled, trigger generation. A Herdr project pin filters the view; it does not grant or restrict access. Do not expose dashboard routes through ingress that serves readers with different access rights.
+
+#### Enable generation
+
+Dashboard generation is off by default. Configure it in the **Waystation service process** environment, not the Herdr layout or client shell:
+
+```sh
+WAYSTATION_WICK_DASHBOARD=1
+WAYSTATION_WICK_DASHBOARD_DIRECTORY=/absolute/path/to/wick-neutral
+```
+
+Omit `WAYSTATION_WICK_DASHBOARD` to leave generation off. This setting is independent of `WAYSTATION_WICK=1`, which starts the periodic **What's next?** worker. Both use the same `WAYSTATION_WICK_MODEL` (default `openai/gpt-6.2-sol#medium`) and the shared OpenCode service's existing provider connection.
+
+On the shared OpenCode host, use an existing, dedicated directory outside any Git or Mercurial checkout. Set `dashboardDirectory` in the existing Waystation plugin entry's `options` to the same canonical absolute path as `WAYSTATION_WICK_DASHBOARD_DIRECTORY`. Keep the existing HTTPS configuration; do not add a second plugin entry or register the directory as a project. Verify the snapshot-only guard on the intended OpenCode build in isolation before enabling generation. Without the matching guard, the dashboard defers generation instead of falling back to a project checkout.
+
+The guard blocks generation if it cannot verify the HTTP request-body overlays, or if the provider, model, or selected variant has a nonempty `body` overlay. These overlays can alter the request after the guard has isolated the prompt. Saved editions and replay remain available.
+
+#### Limits and recovery
+
+- Selecting the live tab can refresh a stale edition. Freshness defaults to one hour from publication; `WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS` overrides it in positive whole milliseconds. There is no scheduled refresh or automatic retry. An empty portfolio does not call the model.
+- Per store, one run can be active, starts are at least one minute apart, and a run has a five-minute deadline. Matching requests join it; other scopes get busy rather than queuing. After a failure, automatic refresh has a five-minute cooldown. **Refresh** skips freshness and that cooldown, not the other limits. A run makes at most one model request. Evidence and generated JSON are each capped at 64 KiB, so a briefing can cover a subset of the available work.
+- A failed update does not replace a saved edition. Look for `waystation-dashboard` in the service logs to trace refreshes and see whether cleanup was confirmed for the run ID.
+
+**If cleanup is pending**, only the original OpenCode guard instance recorded for that run can confirm it. Reconnect to that instance if it is still running, then try **Refresh**. A replacement guard cannot confirm cleanup, even on the same host and directory. Neither an expired deadline nor a Waystation restart clears the block. If the original guard identity is lost, there is no supported override: saved editions and replay remain available within their scope, but generation stays blocked. Do not delete the lock, edit the run state, or restore older state to bypass the block.
+
 ### Knowledge curation
 
 Import source with `waystation_knowledge_import({project:"alpha",data:"..."})`. This creates a pending proposal and dispatches a curator; a distinct reviewer must accept or reject the exact candidate bytes. If rejected, inspect the proposal and have the curator revise it. If dispatch remains pending, use `waystation_knowledge_redispatch`. Preserve conflicting source claims and ask the operator to decide; do not infer a resolution.
@@ -239,6 +268,10 @@ waystation-backup push --remote origin --branch master
 ```
 
 Push publishes the current HEAD to the named branch of the configured remote. Nothing pushes automatically unless you schedule it.
+
+### Wick Dashboard archive
+
+Committed editions and their evidence live in a private directory beside the store (`.data.dashboard` if the store directory is named `data`). The archive preserves what was captured, even if the underlying issues later change or move. Keep the archive and its lock out of Git; `waystation-backup checkpoint` does not include them. Editions do not expire automatically: monitor disk usage and use a separate private backup if you need replay after store recovery. Keep the archive's head files and linked editions together. Replay requires the committed chain, the same store epoch, and the matching scope.
 
 ### Observation reader rollout
 

@@ -312,19 +312,7 @@ export default Plugin.define({
         execute: serviceSessionTool(ctx, options, "refresh"),
       });
     });
-    await ctx.session.hook("context", async (event) => {
-      let state;
-      try {
-        const { project } = await sessionWork(ctx, options, event);
-        state = project ? `Active project: ${project}.` : "No linked Waystation project for this session.";
-      }
-      catch (error) { state = `Project unavailable: ${error.message}`; }
-      const text = `${marker} ${state} Use waystation_help(topic) for guidance, waystation_work() for work, and waystation_refresh() for current issues and knowledge.`;
-      const index = event.system.findIndex((part) => part.text?.startsWith(marker));
-      if (index < 0) event.system.push({ type: "text", text });
-      else event.system[index] = { type: "text", text };
-    });
-    return registerWickGuard(ctx, async (directory, signal) => {
+    const wick = await registerWickGuard(ctx, async (directory, signal) => {
       const current = serviceEnvironment(options);
       requireServiceConfig(current);
       const key = serviceConfigurationKey(current);
@@ -337,6 +325,20 @@ export default Plugin.define({
       if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
           repositoryForLocation(directory) !== repository) return null;
       return work.project;
+    }, configured.dashboardDirectory);
+    await ctx.session.hook("context", async (event) => {
+      if (wick?.isDashboard(event)) return;
+      let state;
+      try {
+        const { project } = await sessionWork(ctx, options, event);
+        state = project ? `Active project: ${project}.` : "No linked Waystation project for this session.";
+      }
+      catch (error) { state = `Project unavailable: ${error.message}`; }
+      const text = `${marker} ${state} Use waystation_help(topic) for guidance, waystation_work() for work, and waystation_refresh() for current issues and knowledge.`;
+      const index = event.system.findIndex((part) => part.text?.startsWith(marker));
+      if (index < 0) event.system.push({ type: "text", text });
+      else event.system[index] = { type: "text", text };
     });
+    return wick?.dispose;
   },
 });
