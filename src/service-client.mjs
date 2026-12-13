@@ -798,12 +798,19 @@ export async function serviceWick(operation, { project, repository, expectedProj
         typeof result.description !== "string" || typeof result.notes !== "string") {
       throw new Error("Invalid Wick issue response");
     }
-  } else if (!exactKeys(result, ["project", "answer", "status"]) ||
-      (selected ? result.project !== selected : !projectSlug(result.project)) ||
-      !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
-      (result.answer !== null && (!exactKeys(result.answer, ["text", "issueIds"]) || !nonempty(result.answer.text) ||
-        !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
-    throw new Error("Invalid Wick latest response");
+  } else {
+    const hasDate = result != null && Object.hasOwn(result, "latestIssueCreatedAt");
+    const fields = ["project", "answer", "status", ...(hasDate ? ["latestIssueCreatedAt"] : [])];
+    const date = result?.latestIssueCreatedAt;
+    if (!exactKeys(result, fields) ||
+        (hasDate && date !== null && (typeof date !== "string" || date.length !== 24 ||
+          !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date)) ||
+        (selected ? result.project !== selected : !projectSlug(result.project)) ||
+        !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
+        (result.answer !== null && (!exactKeys(result.answer, ["text", "issueIds"]) || !nonempty(result.answer.text) ||
+          !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
+      throw new Error("Invalid Wick latest response");
+    }
   }
   return result;
 }

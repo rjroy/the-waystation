@@ -120,13 +120,20 @@ export class WickSidebar {
           const results = await Promise.allSettled(batch.map(project => scope.cli.latest(project)));
           results.forEach((result, index) => {
             if (result.status === "rejected") failed = true;
-            else if (result.value) rows.push({ project: batch[index], title: preview(result.value) });
+            else if (result.value) rows.push({
+              project: batch[index], title: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
+            });
           });
         }
       } catch { failed = true; }
       scope.loading = false;
       if (!this.current(scope)) return;
       if (scope.readAgain && active()) { this.load(scope, cx); return; }
+      rows.sort((a, b) => {
+        const left = a.latestIssueCreatedAt ?? "";
+        const right = b.latestIssueCreatedAt ?? "";
+        return left === right ? 0 : left < right ? 1 : -1;
+      });
       scope.rows = rows;
       scope.failed = failed;
       scope.lastRead = Date.now();

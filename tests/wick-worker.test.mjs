@@ -85,9 +85,17 @@ function fixture(t, projects = ["alpha"]) {
     return result.stdout;
   }
   const admin = (...args) => run(process.execPath, [join(root, "bin", "waystation.mjs"), ...args]);
-  const issue = (operation, input) => JSON.parse(run(
-    process.execPath, [join(root, "bin", "waystation-issue.mjs"), operation], input,
-  ));
+  function issue(operation, input, now) {
+    // Control the write clock in this fixture's CLI process, not in the daemon or test runner.
+    const clock = now === undefined ? [] : ["--import", `data:text/javascript,${encodeURIComponent(`
+      const fixed = Date.parse(${JSON.stringify(now)});
+      globalThis.Date = class extends Date {
+        constructor(...args) { super(...(args.length ? args : [fixed])); }
+        static now() { return fixed; }
+      };
+    `)}`];
+    return JSON.parse(run(process.execPath, [...clock, join(root, "bin", "waystation-issue.mjs"), operation], input));
+  }
   const checkout = (project) => join(dir, project);
   admin("init");
   for (const project of projects) {
@@ -97,8 +105,8 @@ function fixture(t, projects = ["alpha"]) {
     run("git", ["-C", repo, "remote", "add", "origin", `https://github.com/fixture/${project}.git`]);
     admin("register", project, repo);
   }
-  const create = (fields) => issue("create", { project: "alpha", type: "task", ...fields });
-  const patch = ({ id, revision }, changes) => issue("patch", { id, revision, changes });
+  const create = (fields, now) => issue("create", { project: "alpha", type: "task", ...fields }, now);
+  const patch = ({ id, revision }, changes, now) => issue("patch", { id, revision, changes }, now);
   function transfer({ id }, destination) {
     const { token } = issue("transfer-preview", { id, destination });
     issue("transfer-confirm", { id, destination, token });
@@ -292,6 +300,40 @@ test("Wick latest preserves prose and links only IDs in the selected project wit
       assert.doesNotMatch(JSON.stringify(response.body), /Start with|Beta private/);
     }
     assert.deepEqual([f.bytes(row), f.bytes(other)], before);
+  });
+
+test("Wick latest reports the newest issue creation time, including closed issues and observations",
+  { timeout: 30000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta", "empty"]);
+    const alphaCreated = "2025-02-01T00:00:00.000Z";
+    const betaCreated = "2025-03-01T00:00:00.000Z";
+    f.create({ name: "Older open task" }, "2025-01-01T00:00:00.000Z");
+    let newest = f.create({ name: "Inspect the grafts" }, alphaCreated);
+    f.create({ project: "beta", name: "Other project task" }, betaCreated);
+    await f.start(({ project, snapshot }) => {
+      if (project !== "alpha") return "Review the project.";
+      const { name, status } = snapshot.issues.find(({ id }) => id === newest.id);
+      return `${name} (${status}).`;
+    });
+    assert.equal((await f.waitForAnswer("Inspect the grafts (open).")).latestIssueCreatedAt, alphaCreated);
+    assert.equal((await f.latest({ project: "beta" })).latestIssueCreatedAt, betaCreated);
+    assert.equal((await f.latest({ project: "empty" })).latestIssueCreatedAt, null);
+
+    newest = f.patch(newest, { name: "Check the grafts" }, "2025-04-01T00:00:00.000Z");
+    assert.equal((await f.waitForAnswer("Check the grafts (open).")).latestIssueCreatedAt, alphaCreated,
+      "editing the issue and replacing the saved answer do not change the sort key");
+    f.patch(newest, { status: "closed" }, "2025-05-01T00:00:00.000Z");
+    const closed = await f.waitForAnswer("Check the grafts (closed).");
+    assert.equal(closed.latestIssueCreatedAt, alphaCreated, "the closed issue still outranks the older open issue");
+
+    assert.equal((await f.latest()).latestIssueCreatedAt, alphaCreated, "warm the index with the saved answer");
+    const observationCreated = "2025-06-01T00:00:00.000Z";
+    f.create({ name: "A fallen branch", status: "observation" }, observationCreated);
+    const observed = await f.latest();
+    assert.deepEqual(observed.answer, closed.answer, "the saved answer stays unchanged");
+    assert.equal(observed.latestIssueCreatedAt, observationCreated, "the same daemon sees the new issue immediately");
+    assert.equal((await f.latest({ project: "beta" })).latestIssueCreatedAt, betaCreated,
+      "the observation does not change the sort key of another project");
   });
 
 test("Wick issue detail requires a current project record referenced in the saved answer",

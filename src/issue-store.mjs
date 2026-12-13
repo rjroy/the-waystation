@@ -200,7 +200,7 @@ function validateFields(issue, projects) {
 }
 
 function output(issue, records) {
-  const { body_divider, ...fields } = issue;
+  const { body_divider, created_at, ...fields } = issue;
   return { ...fields, ready: issue.status === "open" && issue.blocked_by.every((id) => records.get(id).status === "closed") };
 }
 
@@ -311,6 +311,7 @@ function create(store, state, request) {
   const issue = {
     id: nextId(state, request.project, request.parent ?? null),
     project: request.project, type: request.type, name: request.name,
+    created_at: new Date().toISOString(),
     parent: request.parent ?? null, blocked_by: request.blocked_by ?? [],
     priority: request.priority ?? null, status, claim: null, claim_generation: 0,
     description: request.description ?? "", notes: request.notes ?? "",

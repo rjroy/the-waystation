@@ -30,7 +30,10 @@ const commands = [
   {
     args: ["service", "wick", "latest", "--project", project],
     path: "/v1/wick/latest", body: { project },
-    response: { project, status: "ready", answer: { text: "Authority Wick answer", issueIds: ["alpha-1"] } },
+    response: {
+      project, status: "ready", latestIssueCreatedAt: "2025-01-01T00:00:00.000Z",
+      answer: { text: "Authority Wick answer", issueIds: ["alpha-1"] },
+    },
   },
 ];
 

@@ -57,7 +57,9 @@ function httpsClient({ url, caFile }, { cwd, env }) {
   };
 }
 
-function seedAuthority({ cwd, env }) {
+const betaTaskCreatedAt = "2025-02-01T00:00:00.000Z";
+
+function seedAuthority(t, { cwd, env }) {
   const store = join(cwd, "store");
   const local = { cwd, env: { ...env, WAYSTATION_MODE: "local", WAYSTATION_STORE: store }, timeout: 10_000 };
   const setup = (file, args) => execFileSync(file, args, local);
@@ -68,12 +70,19 @@ function seedAuthority({ cwd, env }) {
     setup(process.execPath, [admin, "register", project, checkout]);
   }
   const create = (fields) => runIssueOperationLocked(store, "create", { type: "task", ...fields });
+  const createAt = (fields, timestamp) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(timestamp) });
+    try { return create(fields); }
+    finally { t.mock.timers.reset(); }
+  };
   const seeded = withStoreLock(store, () => {
     const alpha = Array.from({ length: 9 }, (_, index) => create({
       project: "alpha", status: "observation", name: `Alpha observation ${index + 1}`,
     }));
-    const beta = create({ project: "beta", status: "observation", name: "Beta observation" });
-    const task = create({ project: "beta", name: "Review the inventory", description: "Wick detail without a checkout" });
+    const beta = createAt({ project: "beta", status: "observation", name: "Beta observation" },
+      "2025-01-01T00:00:00.000Z");
+    const task = createAt({ project: "beta", name: "Review the inventory", description: "Wick detail without a checkout" },
+      betaTaskCreatedAt);
     const candidate = reconcileWickLocked(store, "scan").find(({ project }) => project === "beta");
     const attempt = { ...candidate, runId: "inventory-fixture" };
     const text = `Review ${task.id}.`;
@@ -104,7 +113,7 @@ test("service clients discover authority inventory and read Observations and Wic
       }
     }
   });
-  const { store, alpha, beta, task, text } = seedAuthority(fixture);
+  const { store, alpha, beta, task, text } = seedAuthority(t, fixture);
   const socket = join(fixture.cwd, "service.sock");
   daemon = await startService({ store, socket, observationWrite: true });
   const https = await startHttpsFixture({ after: (close) => { closeHttps = close; } }, fixture.cwd, { socket });
@@ -149,7 +158,10 @@ test("service clients discover authority inventory and read Observations and Wic
     const project = projects.find((slug) => slug === "beta");
     assert.equal(project, "beta");
     const latest = await client("wick", "latest", { project });
-    assert.deepEqual(latest, { project, status: "ready", answer: { text, issueIds: [task.id] } });
+    assert.deepEqual(latest, {
+      project, status: "ready", latestIssueCreatedAt: betaTaskCreatedAt,
+      answer: { text, issueIds: [task.id] },
+    });
     const [id] = latest.answer.issueIds;
     assert.deepEqual(await client("wick", "issue", { project, id }), {
       id, name: task.name, description: task.description, notes: "", priority: null, blocked: false, status: "open",
