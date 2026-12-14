@@ -158,12 +158,14 @@ if (!existsSync(socket)) {
 
 async function holdWorkerLocks(socket) {
   let entered = 0;
+  let passNewLocks = false;
   const held = new Map();
   const server = createServer((connection) => {
     const index = ++entered;
     held.set(index, connection);
     connection.on("error", () => connection.destroy());
     connection.once("close", () => held.delete(index));
+    if (passNewLocks) connection.end("release");
   });
   server.listen(socket);
   await once(server, "listening");
@@ -175,6 +177,7 @@ async function holdWorkerLocks(socket) {
       // Each gate connection comes from a dispatched worker reaching its store lock.
       while (entered < count) await once(server, "connection", { signal: AbortSignal.timeout(3000) });
     },
+    releaseNewLocks() { passNewLocks = true; },
     release(index) {
       const connection = held.get(index);
       assert.ok(connection, `worker lock ${index} is not held`);
@@ -310,7 +313,18 @@ process.exitCode = 2;
       req.once("end", () => {
         res.once("close", () => notify("closed"));
         // Give immediate rejections a turn to send headers before sampling.
-        setImmediate(() => notify("handled"));
+        setImmediate(() => {
+          if (req.headers["x-fixture-withhold-close"] === "1" && !res.headersSent) {
+            // Destroy the real socket, but withhold the response close event
+            // so dispatch must notice the destroyed socket itself.
+            const emit = res.emit;
+            res.emit = function (event, ...args) {
+              return event === "close" ? false : emit.call(this, event, ...args);
+            };
+            req.socket.destroy();
+          }
+          notify("handled");
+        });
       });
     });
     process.once("disconnect", () => {
@@ -341,14 +355,16 @@ process.exitCode = 2;
   const workerEvents = new EventEmitter();
   daemon.on("message", ({ event, id, replied }) => workerEvents.emit(`${event}:${id}`, replied));
   let workerRequestId = 0;
-  function beginWorkerRequest(path, body) {
+  function beginWorkerRequest(path, body, { withholdClose = false } = {}) {
     assert.equal(gateWorkerLocks, true);
     const id = String(++workerRequestId);
     const controller = new AbortController();
     const timeout = AbortSignal.timeout(6500);
     const handled = once(workerEvents, `handled:${id}`, { signal: timeout }).then(([replied]) => replied);
     const result = postJSON(httpRequest, {
-      socketPath: socket, path, agent: false, headers: { "x-fixture-request": id },
+      socketPath: socket, path, agent: false, headers: {
+        "x-fixture-request": id, ...(withholdClose ? { "x-fixture-withhold-close": "1" } : {}),
+      },
       signal: AbortSignal.any([timeout, controller.signal]),
     }, body);
     // The caller may inspect other requests first while observing this one.
@@ -1112,6 +1128,14 @@ async function saturateReadWorkers(f) {
 
 test("a short mixed read burst waits when all four service workers are busy", { timeout: 30000 }, async (t) => {
   const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true, syntheticRepos: true });
+  const issue = withStoreLock(f.store, () => runIssueOperationLocked(f.store, "create",
+    { ...alphaScope, type: "task", name: "Read burst fixture", description: "Queued issue detail." }));
+  const { id, name, priority, status, type, parent, description, notes } = issue;
+  const issueScope = { ...alphaScope, id };
+  const issueRow = { id, name, priority, status };
+  const workRow = { id, name, priority, blocked: false };
+  const issueFile = join(f.store, "issues", `${id}.md`);
+  const original = readFileSync(issueFile);
   const { gate, readers } = await saturateReadWorkers(f);
   const burst = [
     [creationListPath, alphaScope, emptyCreationList.body],
@@ -1119,18 +1143,50 @@ test("a short mixed read burst waits when all four service workers are busy", { 
     ["/v1/observation/projects", {}, { projects: ["alpha", "beta"] }],
     ["/v1/observation/list", alphaScope, { observations: [] }],
     ["/v1/wick/latest", alphaScope, { project: "alpha", status: "disabled", answer: null }],
+    ["/v1/work", alphaScope, { ...alphaScope, inProgress: [], ready: [workRow] }],
+    ["/v1/work/issue", issueScope, { ...workRow, status, description, notes }],
+    ["/v1/issue/find", { ...alphaScope, query: name }, { ...alphaScope, issues: [{ ...issueRow, type, parent }], truncated: false }],
+    ["/v1/issue/get", issueScope, issue],
+    ["/v1/issue/list", alphaScope, { ...alphaScope, issues: [issueRow] }],
   ].map(([path, input, expected]) => ({ path, expected, ...f.beginWorkerRequest(path, input) }));
 
-  assert.deepEqual(await Promise.all(burst.map(({ handled }) => handled)), Array(5).fill(false),
-    "all five reads must wait rather than reply while workers are held");
+  await Promise.all(burst.map(async ({ path, handled }) => {
+    assert.equal(await handled, false, `${path} must wait rather than reply while workers are held`);
+  }));
+  const claim = f.beginWorkerRequest("/v1/issue/claim", { ...issueScope, session: "fixture-owner" });
+  assert.equal(await claim.handled, true, "a claim must be refused before any worker is released");
+  assert.equal((await claim.result).status, 503);
   assert.equal(gate.held, 4);
-  assert.equal(gate.entered, 4, "the burst must not start additional workers while the slots are held");
+  assert.equal(gate.entered, 4, "neither the queued reads nor the refused claim may start another worker");
   await gate.finish();
 
   assert.deepEqual(await readers, Array.from({ length: 4 }, () => ({ status: "fulfilled", value: emptyCreationList })));
   for (const { path, result, expected } of burst) {
     assert.deepEqual(await result, { status: 200, body: expected }, path);
   }
+  assert.deepEqual(readFileSync(issueFile), original, "the refused claim must not change the issue");
+  f.noSideEffects();
+});
+
+test("queued work and issue reads skip destroyed sockets before response close", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { seedMappings: false, gateWorkerLocks: true, syntheticRepos: true });
+  const { gate, readers } = await saturateReadWorkers(f);
+  for (const path of ["/v1/work", "/v1/issue/list", "/v1/issue/find"]) {
+    const read = f.beginWorkerRequest(path, alphaScope, { withholdClose: true });
+    assert.equal(await read.handled, false, `${path} must queue before its socket is destroyed`);
+    await assert.rejects(read.result, { code: "ECONNRESET" });
+  }
+  const live = f.beginWorkerRequest(creationListPath, alphaScope);
+  assert.equal(await live.handled, false, "the live read must queue behind the disconnected reads");
+
+  // Keep three slots held. Only one worker at a time can take queued work,
+  // so the live FIFO tail cannot finish before any incorrectly dispatched heads.
+  gate.releaseNewLocks();
+  gate.release(1);
+  assert.deepEqual(await live.result, emptyCreationList);
+  assert.equal(gate.entered, 5, "only the live read may reach a worker lock");
+  await gate.finish();
+  assert.deepEqual(await readers, Array.from({ length: 4 }, () => ({ status: "fulfilled", value: emptyCreationList })));
   f.noSideEffects();
 });
 

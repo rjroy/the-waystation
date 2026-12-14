@@ -552,6 +552,7 @@ const activeWorkerLimit = 4;
 const foregroundPendingLimit = 12;
 const workerDeadlineMs = 4500;
 const queuedReadOperations = new Set([
+  "work", "issue", "issue-list", "application-issue/find", "application-issue/get",
   "creation/list", "creation/identify",
   "observation/projects", "observation/overview", "observation/list", "observation/get",
   "wick-read", "dashboard/latest", "dashboard/history", "dashboard/edition",
@@ -860,7 +861,7 @@ export async function startService({
           } else if (readRoute === "issue-list") request = issueListRequest(body);
           else request = refreshRequest(body);
           if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
-          const task = pool.run(readRoute, undefined, undefined, request);
+          const task = pool.run(readRoute, undefined, undefined, request, res);
           const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
           res.once("close", cancelOnClose);
           try {
@@ -879,7 +880,7 @@ export async function startService({
           const request = issueRequest(applicationIssueRoute, body);
           if (!request) { reply(res, 400, { error: "invalid_request" }); return; }
           if (write && !sessionAssertion(request.session)) { reply(res, 403, { error: "session_unassociated" }); return; }
-          const task = pool.run(`application-issue/${applicationIssueRoute}`, undefined, undefined, request);
+          const task = pool.run(`application-issue/${applicationIssueRoute}`, undefined, undefined, request, write ? undefined : res);
           const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
           res.once("close", cancelOnClose);
           try {
@@ -956,7 +957,7 @@ export async function startService({
         const task = wickRoute ? pool.run("wick-read", scope, body.id, {
           enabled: !!wickConfig, index: wickRoute === "latest" ? wickIssueIndex : undefined,
         }, res) :
-          pool.run(issueRoute ? "issue" : "work", scope, body.id, references);
+          pool.run(issueRoute ? "issue" : "work", scope, body.id, references, res);
         const cancelOnClose = () => { if (!res.writableFinished) task.cancel(); };
         res.once("close", cancelOnClose);
         try {
