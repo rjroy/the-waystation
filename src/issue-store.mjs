@@ -2,7 +2,7 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
-import { assertAllocatorContinuity } from "./backup.mjs";
+import { assertAllocatorContinuity } from "./allocator-continuity.mjs";
 import { commitIssueReservation, commitIssueTransfer, commitProjectRename, issueIdPattern, parseIssuedIds, readStoreEpoch, withStoreLock } from "./store-init.mjs";
 import { projectRecords, readIssues } from "./work-query.mjs";
 import { resolveStore } from "./store-config.mjs";
@@ -117,25 +117,9 @@ function readState(store, image) {
   }
   const ledgerText = image ? image.read("issued-ids.md").toString("utf8") : readFileSync(join(store, "issued-ids.md"), "utf8");
   const ids = parseIssuedIds(ledgerText);
-  if (ids.some((id) => resolveIssueId(projects, id) !== id)) invalid("noncanonical issued ID");
+  validateCanonicalIssuedIds(ids, projects);
   const issued = new Set(ids);
-  const childNumbers = new Map();
-  for (const id of ids) {
-    const dot = id.lastIndexOf(".");
-    if (dot < 0) continue;
-    const parent = id.slice(0, dot);
-    const number = Number(id.slice(dot + 1));
-    if (!issued.has(parent) || !Number.isSafeInteger(number)) invalid(`ledger child reservation ${id}`);
-    if (!childNumbers.has(parent)) childNumbers.set(parent, []);
-    childNumbers.get(parent).push(number);
-  }
-  for (const numbers of childNumbers.values()) {
-    numbers.sort((a, b) => a - b);
-    if (numbers.some((value, index) => value !== index + 1)) invalid("ledger child reservation continuity");
-  }
-  for (const id of records.keys()) if (!issued.has(id)) invalid(`ledger missing issue ${id}`);
-  const holes = ids.filter((id) => !records.has(id));
-  if (holes.length) invalid(`ledger issue ${holes[0]} missing; recovery required`);
+  validateIssueReservations(issued, records);
   for (const [id, record] of records) {
     const bytes = image ? image.read(`issues/${id}.md`) : readFileSync(join(store, "issues", `${id}.md`));
     const body = decodeIssueBody(bytes, record);
@@ -150,6 +134,33 @@ function readState(store, image) {
   }
   validateGraph(records);
   return { projects, records, ids, issued, ledgerText, dividers };
+}
+
+export function validateCanonicalIssuedIds(ids, projects) {
+  for (const id of ids) {
+    const canonical = resolveIssueId(projects, id);
+    if (canonical !== id) invalid(`noncanonical issued ID ${id} in issued-ids.md (expected ${canonical})`);
+  }
+}
+
+// Accepts a map of issue records or a set of IDs from the on-disk filenames.
+export function validateIssueReservations(issued, records) {
+  const childNumbers = new Map();
+  for (const id of issued) {
+    const dot = id.lastIndexOf(".");
+    if (dot < 0) continue;
+    const parent = id.slice(0, dot);
+    const number = Number(id.slice(dot + 1));
+    if (!issued.has(parent) || !Number.isSafeInteger(number)) invalid(`ledger child reservation ${id}`);
+    if (!childNumbers.has(parent)) childNumbers.set(parent, []);
+    childNumbers.get(parent).push(number);
+  }
+  for (const [parent, numbers] of childNumbers) {
+    numbers.sort((a, b) => a - b);
+    if (numbers.some((value, index) => value !== index + 1)) invalid(`ledger child reservation continuity for ${parent}`);
+  }
+  for (const id of records.keys()) if (!issued.has(id)) invalid(`ledger missing reservation for issue ${id}`);
+  for (const id of issued) if (!records.has(id)) invalid(`ledger issue ${id} missing; recovery required`);
 }
 
 // Offline candidate validation only.

@@ -14,6 +14,7 @@ import { planHerdr } from "../scripts/waystation-herdr.mjs";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const entrypoint = "scripts/waystation-release.mjs";
 const herdrClient = "bin/waystation-herdr.mjs";
+const nightlyScript = "scripts/waystation-nightly.mjs";
 const manifest = {
   name: "the-waystation",
   version: "3.7.4",
@@ -21,13 +22,12 @@ const manifest = {
   bin: {
     waystation: "./bin/waystation.mjs",
     "waystation-service": "./bin/waystation-service.mjs",
-    "waystation-backup": "./bin/waystation-backup.mjs",
     "waystation-migrate": "./bin/waystation-migrate.mjs",
     "waystation-herdr": `./${herdrClient}`,
   },
   exports: { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" },
-  files: ["bin/waystation.mjs", "bin/waystation-service.mjs", "bin/waystation-backup.mjs",
-    "bin/waystation-migrate.mjs", herdrClient, "src/server.mjs", "src/tui.tsx"],
+  files: ["bin/waystation.mjs", "bin/waystation-service.mjs",
+    "bin/waystation-migrate.mjs", herdrClient, nightlyScript, "src/server.mjs", "src/tui.tsx"],
   dependencies: { "release-fixture-prod": "^1.0.0" },
   devDependencies: { "release-fixture-dev": "^1.0.0" },
 };
@@ -207,6 +207,15 @@ test("the source package ships the Herdr client at its installed application pat
   requireSuccess(result);
   const [pack] = JSON.parse(result.stdout);
   assert.ok(pack.files.some(({ path }) => path === herdrClient), `npm pack must include ${herdrClient}`);
+});
+
+test("the source package ships the nightly script and excludes the retired backup entrypoint", (t) => {
+  const f = fixture(t);
+  const result = run(f, "npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], repo);
+  requireSuccess(result);
+  const [pack] = JSON.parse(result.stdout);
+  assert.ok(pack.files.some(({ path }) => path === nightlyScript), `npm pack must include ${nightlyScript}`);
+  assert.ok(!pack.files.some(({ path }) => path === "bin/waystation-backup.mjs"));
 });
 
 test("build packages the versioned npm app, locked dependencies, and Wick Dashboard for clean and upgraded Herdr profiles", (t) => {

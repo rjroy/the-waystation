@@ -32,13 +32,14 @@ function writeApp(dir, version, marker) {
   const bin = {
     waystation: "./bin/waystation.mjs",
     "waystation-service": "./bin/waystation-service.mjs",
-    "waystation-backup": "./bin/waystation-backup.mjs",
+    ...(version === nextVersion ? {} : { "waystation-backup": "./bin/waystation-backup.mjs" }),
     "waystation-migrate": "./bin/waystation-migrate.mjs",
     ...(version === nextVersion ? { "waystation-herdr": "./bin/waystation-herdr.mjs" } : {}),
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   writeJson(join(dir, "package.json"), { name: "the-waystation", version, type: "module", bin, exports });
-  for (const entry of [...Object.values(bin), ...Object.values(exports)]) {
+  const scripts = version === nextVersion ? ["scripts/waystation-nightly.mjs"] : [];
+  for (const entry of [...Object.values(bin), ...Object.values(exports), ...scripts]) {
     write(join(dir, entry), `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(marker)}, "executed fixture app");
@@ -230,12 +231,11 @@ function existingBackup(f) {
   const packageLink = join(f.env.HOME, ".local/lib/node_modules/the-waystation");
   const previousApp = join(f.dir, "releases/the-waystation-2.3.2/app");
   const previousEntry = join(previousApp, "bin/waystation-backup.mjs");
-  const nextEntry = join(f.nextAppDir, "bin/waystation-backup.mjs");
   writeApp(previousApp, "2.3.2", join(f.dir, "unexpected-command"));
   mkdirSync(dirname(packageLink), { recursive: true, mode: 0o700 });
   symlinkSync(previousApp, packageLink);
   symlinkSync(rawTarget, path);
-  return { path, rawTarget, packageLink, previousApp, previousEntry, nextEntry };
+  return { path, rawTarget, packageLink, previousApp, previousEntry };
 }
 
 function optInBackup(f, path) {
@@ -836,9 +836,15 @@ function readinessTarget(f, appDir) {
     entrypoint: join(appDir, "bin/waystation-service.mjs"), socket: f.service.socket };
 }
 
-test("opted-in backup CLI adopts an older staged executable and restores its exact raw link", (t) => {
+test("upgrade retires a configured managed backup launcher and rollback restores its exact raw link", (t) => {
   const f = lifecycleFixture(t, { backup: true });
   const backup = f.backupActivation;
+  const units = dirname(f.service.unit);
+  const backupService = join(units, "waystation-backup.service");
+  const backupTimer = join(units, "waystation-backup.timer");
+  write(backupService, "[Service]\nType=oneshot\n");
+  write(backupTimer, "[Timer]\nOnCalendar=*-*-* 03:00:00\nPersistent=true\n");
+  f.untouched.push(...[backupService, backupTimer].map((path) => [path, snapshot(path)]));
   assert.equal(readlinkSync(backup.path), backup.rawTarget);
   assert.equal(realpathSync(backup.path), backup.previousEntry);
   assert.notEqual(backup.previousApp, f.appDir);
@@ -852,8 +858,13 @@ test("opted-in backup CLI adopts an older staged executable and restores its exa
 
   const applied = publicCommand(f, "apply", { approve });
   assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.deepEqual(applied.body.operations, [
+    ["inspect", { unit: f.service.unit, unitSource: f.service.unitSource }],
+    ["verify", readinessTarget(f, f.appDir)],
+    ["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")],
+  ], "activation must leave scheduled units to the operator");
   assert.equal(readlinkSync(f.cli), join(f.nextAppDir, "bin/waystation.mjs"));
-  assert.equal(readlinkSync(backup.path), backup.nextEntry);
+  assert.equal(lstatSync(backup.path, { throwIfNoEntry: false }), undefined);
   assertUnrelatedState(f);
 
   const active = snapshot(f.dir);
@@ -891,12 +902,11 @@ test("backup CLI approval binds both the raw symlink and the resolved old execut
   assert.deepEqual(snapshot(f.dir), changed, "stale approval must not change targets or create a receipt");
 });
 
-test("backup CLI verify and rollback reject a changed active link without touching other targets", (t) => {
+test("backup retirement verify and rollback reject a recreated launcher without touching other targets", (t) => {
   const f = lifecycleFixture(t, { backup: true });
   const backup = f.backupActivation;
   const approve = approvedDigest(f);
   assert.equal(publicCommand(f, "apply", { approve }).status, 0);
-  unlinkSync(backup.path);
   symlinkSync(backup.rawTarget, backup.path);
   const changed = snapshot(f.dir);
   for (const command of ["verify", "rollback"]) {
@@ -909,14 +919,14 @@ test("backup CLI verify and rollback reject a changed active link without touchi
   }
 });
 
-test("backup CLI rollback rejects a retargeted previous package alias even when the active link is intact", (t) => {
+test("backup retirement rollback rejects a retargeted previous package alias", (t) => {
   const f = lifecycleFixture(t, { backup: true });
   const backup = f.backupActivation;
   const approve = approvedDigest(f);
   assert.equal(publicCommand(f, "apply", { approve }).status, 0);
   unlinkSync(backup.packageLink);
   symlinkSync(f.appDir, backup.packageLink);
-  assert.equal(readlinkSync(backup.path), backup.nextEntry);
+  assert.equal(lstatSync(backup.path, { throwIfNoEntry: false }), undefined);
   const changed = snapshot(f.dir);
   const result = publicCommand(f, "rollback", { approve });
   assert.equal(result.status, 1);
@@ -925,16 +935,19 @@ test("backup CLI rollback rejects a retargeted previous package alias even when 
   assert.deepEqual(snapshot(f.dir), changed, "rollback must not restore a raw link that now resolves elsewhere");
 });
 
-for (const entry of ["regular wrapper", "unrelated package link"]) {
+for (const entry of ["regular wrapper", "unrelated package link", "dangling link"]) {
   test(`backup CLI plan refuses a ${entry}`, (t) => {
     const f = lifecycleFixture(t, { backup: true });
     const backup = f.backupActivation;
     if (entry === "regular wrapper") {
       unlinkSync(backup.path);
       write(backup.path, `#!/bin/sh\nexec '${backup.previousEntry}' "$@"\n`, 0o700);
-    } else {
+    } else if (entry === "unrelated package link") {
       const manifest = join(backup.previousApp, "package.json");
       writeJson(manifest, { ...JSON.parse(readFileSync(manifest, "utf8")), name: "unrelated-package" });
+    } else {
+      unlinkSync(backup.path);
+      symlinkSync(join(f.dir, "missing", "backup"), backup.path);
     }
     const { status, body } = plan(f);
     assert.equal(status, 1);

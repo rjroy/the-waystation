@@ -14,7 +14,6 @@ import { startHttpsFixture } from "./https-fixture.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "bin", "waystation.mjs");
-const backup = join(root, "bin", "waystation-backup.mjs");
 const plugin = new URL("../src/server.mjs", import.meta.url).href;
 const exec = promisify(execFile);
 
@@ -23,7 +22,7 @@ function stdout(result) {
   return result.stdout;
 }
 
-function fixture(t, { checkpointed = false } = {}) {
+function fixture(t, { storeInCheckout = false } = {}) {
   const directory = mkdtempSync("/tmp/opencode/ws-issue-cli-");
   let daemon;
   let closeHttps;
@@ -42,7 +41,7 @@ function fixture(t, { checkpointed = false } = {}) {
     }
   });
   const checkout = join(directory, "authority");
-  const store = checkpointed ? join(checkout, "data") : join(directory, "store");
+  const store = storeInCheckout ? join(checkout, "data") : join(directory, "store");
   const env = {
     PATH: process.env.PATH, HOME: directory, WAYSTATION_MODE: "local", WAYSTATION_STORE: store,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -65,14 +64,15 @@ function fixture(t, { checkpointed = false } = {}) {
     assert.match(result.stderr, new RegExp(`WAYSTATION_TEST_PAUSED ${marker}\\b`));
   }
   const checkoutGit = (...args) => stdout(run("git", ["-C", checkout, ...args]));
-  if (checkpointed) {
+  if (storeInCheckout) {
     mkdirSync(checkout);
     checkoutGit("init", "-q");
     checkoutGit("config", "user.name", "Waystation Rename Test");
     checkoutGit("config", "user.email", "rename-test@example.invalid");
   }
-  function checkpoint() {
-    stdout(run(process.execPath, [backup, "checkpoint"], checkout));
+  function commitStore() {
+    checkoutGit("add", "--all", "--", "data");
+    checkoutGit("commit", "-qm", "Store fixture");
     return checkoutGit("show", "HEAD:data/issued-ids.md");
   }
   function makeRepo(project) {
@@ -95,7 +95,7 @@ function fixture(t, { checkpointed = false } = {}) {
     closeHttps = https.close;
     return https;
   }
-  return { directory, store, env, alpha, admin, makeRepo, checkpoint, interruptRename, issue, create, serve };
+  return { directory, store, env, alpha, admin, makeRepo, commitStore, interruptRename, issue, create, serve };
 }
 
 async function endpoint(authority, client, options) {
@@ -245,7 +245,7 @@ test("project ID rename workflow lets registration choose a short ID and a separ
 });
 
 test("project ID rename preserves an implicit display name, migrates references, and keeps old links reserved", { timeout: 30000 }, async (t) => {
-  const f = fixture(t, { checkpointed: true });
+  const f = fixture(t, { storeInCheckout: true });
   const projects = join(f.store, "projects");
   const issues = join(f.store, "issues");
   const ledger = join(f.store, "issued-ids.md");
@@ -280,7 +280,7 @@ test("project ID rename preserves an implicit display name, migrates references,
   const child = await create("alpha", { name: "Original child", parent: oldRoot, blocked_by: [oldRoot] });
   assert.equal(child.id, `${oldRoot}.1`);
   const dependent = await create("beta", { name: "External dependent", blocked_by: [child.id] });
-  assert.equal(f.checkpoint(), readFileSync(ledger, "utf8"), "the pre-rename ledger must be in Git history");
+  assert.equal(f.commitStore(), readFileSync(ledger, "utf8"), "the pre-rename ledger must be in Git history");
 
   function rejectsCollision(args, id) {
     const result = f.admin(args);

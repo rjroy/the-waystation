@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -10,8 +10,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { dashboardOperation } from "../src/dashboard-store.mjs";
 import { startService } from "../src/service-socket.mjs";
+import { readStoreEpoch } from "../src/store-init.mjs";
 
 const admin = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
+const dashboardMigrate = fileURLToPath(new URL("../scripts/waystation-dashboard-migrate.mjs", import.meta.url));
 const issueCli = fileURLToPath(new URL("../bin/waystation-issue.mjs", import.meta.url));
 const knowledgeCli = fileURLToPath(new URL("../bin/waystation-knowledge.mjs", import.meta.url));
 const date = "2026-12-13";
@@ -20,6 +22,8 @@ const minute = 60_000;
 const sevenDays = 7 * 24 * 60 * minute;
 const alpha = { project: "alpha" };
 const beta = { project: "beta" };
+const dashboardTracking = "data/dashboard/tracking.json";
+const trackingPolicy = (store) => ({ version: 1, epoch: readStoreEpoch(store), trackEvidence: true });
 
 function post(socketPath, operation, body) {
   const path = `/v1/wick/dashboard/${operation}`;
@@ -58,9 +62,13 @@ function gate() {
   return { promise, release };
 }
 
-function fixture(t, projects = ["alpha"], { storeInCheckout = false, useGitProfile = false } = {}) {
+function fixture(t, projects = ["alpha"], {
+  storeInCheckout = false, useGitProfile = false, dedicatedStoreCheckout = false,
+} = {}) {
   const cwd = mkdtempSync("/tmp/opencode/ws-wick-dashboard-");
-  const store = storeInCheckout ? join(cwd, "alpha", "store") : join(cwd, "store");
+  const checkout = dedicatedStoreCheckout ? join(cwd, "authority") : null;
+  const store = checkout ? join(checkout, "data") :
+    storeInCheckout ? join(cwd, "alpha", "store") : join(cwd, "store");
   const servers = new Set();
   const gates = new Set();
   const calls = [];
@@ -101,10 +109,12 @@ function fixture(t, projects = ["alpha"], { storeInCheckout = false, useGitProfi
     }
   });
   if (storeInCheckout) mkdirSync(join(cwd, "alpha"));
+  if (checkout) run("git", ["init", "-q", checkout]);
   run(process.execPath, [admin, "init"]);
   for (const project of projects) register(project);
   return {
-    cwd, calls, register, store, archive: join(dirname(store), ".store.dashboard"),
+    cwd, calls, register, store, archive: join(dirname(store), `.${basename(store)}.dashboard`),
+    checkout, env, run,
     git(project, ...args) { return run("git", ["-C", join(cwd, project), ...args]); },
     async withServiceProfile(action) {
       // The daemon's workers inherit process.env at spawn. Keep the verified
@@ -461,6 +471,18 @@ async function assertReplays(service, scope, saved) {
   assert.deepEqual(edition.evidence, saved.evidence);
   assert.deepEqual(edition.document, saved.document);
 }
+
+test("standalone pruning an empty approved dashboard archive does not create a retention cursor", (t) => {
+  const f = fixture(t, ["alpha"], { dedicatedStoreCheckout: true });
+  mkdirSync(join(f.store, "dashboard"), { mode: 0o700 });
+  writeFileSync(join(f.checkout, dashboardTracking), JSON.stringify(trackingPolicy(f.store)), { mode: 0o600 });
+
+  // Omit `after` to use the standalone operation, which owns its local cursor.
+  const request = { input: {}, now: initialTime };
+  assert.deepEqual(dashboardOperation(f.store, "prune", request), {});
+  assert.equal(existsSync(join(f.archive, "retention-cursor.json")), false);
+  assert.deepEqual(dashboardOperation(f.store, "prune", request), {});
+});
 
 test("archive pruning uses a strict seven-day cutoff and preserves heads of other and inactive scopes",
   { timeout: 60_000 }, async (t) => {
@@ -1008,7 +1030,290 @@ test("a pinned Dashboard run investigates checkout and Waystation data and repla
     assert.deepEqual((await replay.ok("edition", { ...alpha, editionId: baseline.id })).edition, baseline);
   });
 
-async function openInvestigation(f, requestId) {
+function migrationFixture(t, projects) {
+  const f = fixture(t, projects, { dedicatedStoreCheckout: true });
+  const storeGit = (...args) => f.run("git", ["-C", f.checkout, ...args]);
+  const exclude = join(f.checkout, ".git", "info", "exclude");
+  const unrelatedExcludes = "# operator exclusions\n/operator-private.txt\n";
+  const legacyExcludes = `${unrelatedExcludes}/.data.*\n`;
+  const gitignore = join(f.checkout, ".gitignore");
+  writeFileSync(exclude, legacyExcludes);
+  writeFileSync(gitignore, "/checkout-private.txt\n");
+  const commit = (message) => {
+    storeGit("add", "--all");
+    storeGit("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+      "-c", "commit.gpgsign=false", "commit", "-qm", message);
+  };
+  const migrateWithEnv = (overrides, ...args) => {
+    const result = spawnSync(process.execPath, [dashboardMigrate, "--checkout", f.checkout, ...args], {
+      cwd: f.cwd, env: { ...f.env, ...overrides }, encoding: "utf8", timeout: 10_000,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.signal, null);
+    return result;
+  };
+  const migrate = (...args) => migrateWithEnv({}, ...args);
+  const plan = (capturedText) => {
+    const result = migrate();
+    assert.equal(result.status, 0, result.stderr);
+    if (capturedText) {
+      assert.ok(!(result.stdout + result.stderr).includes(capturedText), "plan must not print captured evidence");
+    }
+    const { approvalToken } = JSON.parse(result.stdout);
+    assert.equal(typeof approvalToken, "string");
+    assert.ok(approvalToken.trim(), "plan issues a token for the reviewed archive and remote configuration");
+    return approvalToken;
+  };
+  return { ...f, storeGit, commit, migrate, migrateWithEnv, plan, exclude, gitignore, legacyExcludes, unrelatedExcludes };
+}
+
+test("dashboard migration refuses a valid approval in service mode before locking or writing", (t) => {
+  const f = migrationFixture(t);
+  const storeLock = join(f.checkout, ".data.waystation.lock");
+  const dashboardLock = join(f.checkout, ".data.dashboard.lock");
+  unlinkSync(storeLock); // No writer is running in this disposable checkout.
+  const token = f.plan();
+  const result = f.migrateWithEnv({ WAYSTATION_MODE: "service" }, "--apply", "--approve", token);
+  assert.notEqual(result.status, 0, "a valid approval does not authorize local writes in service mode");
+  for (const path of [storeLock, dashboardLock, join(f.store, "dashboard")]) {
+    assert.equal(existsSync(path), false, `service mode must not create ${basename(path)}`);
+  }
+  assert.equal(readFileSync(f.gitignore, "utf8"), "/checkout-private.txt\n");
+  assert.equal(readFileSync(f.exclude, "utf8"), f.legacyExcludes);
+});
+
+test("normal publication in an approved dashboard store enters an ordinary Git commit",
+  { timeout: 30_000 }, async (t) => {
+    const f = migrationFixture(t);
+    // Build the Git image of an already approved store without invoking the
+    // operator CLI. This exercises the regular writer independently of migration.
+    const durable = join(f.store, "dashboard");
+    mkdirSync(durable, { mode: 0o700 });
+    writeFileSync(join(f.checkout, dashboardTracking), JSON.stringify(trackingPolicy(f.store)), { mode: 0o600 });
+    writeFileSync(f.exclude, f.unrelatedExcludes);
+    writeFileSync(f.gitignore, "/.data.dashboard/\n/.data.dashboard.lock\n/.data.waystation.lock\n");
+    f.commit("Previously approved store with no dashboard editions");
+
+    const ordinary = await f.start(() => document("The first edition written by the normal publisher."));
+    const first = await publish(ordinary, "ordinary-approved-publication", alpha);
+    await ordinary.close();
+    f.commit("Ordinary dashboard backup");
+    const tracked = f.storeGit("ls-files", "--", "data/dashboard").trim().split("\n");
+    assert.ok(tracked.includes(`data/dashboard/edition-${first.id}.json`),
+      "ordinary publication wrote no trackable edition into the approved archive");
+  });
+
+test("dashboard migration is read-only until explicit approval and rejects stale archive or remote review",
+  { timeout: 30_000 }, async (t) => {
+    const f = migrationFixture(t);
+    const captured = "Captured before dashboard Git approval.";
+    const service = await f.start(() => document(captured));
+    const first = await publish(service, "before-approval", alpha);
+    await service.close();
+
+    const durable = join(f.store, "dashboard");
+    const legacyBundle = bundlePath(f, first);
+    const original = readFileSync(legacyBundle);
+    f.commit("Legacy store with local dashboard evidence");
+    assert.ok(!f.storeGit("ls-files").includes(first.id), "ordinary commits must not stage unreviewed evidence");
+    const assertUnchanged = () => {
+      assert.equal(existsSync(durable), false, "unapproved archive became eligible for tracking");
+      assert.deepEqual(readFileSync(legacyBundle), original);
+      assert.equal(readFileSync(f.exclude, "utf8"), f.legacyExcludes);
+      assert.equal(readFileSync(f.gitignore, "utf8"), "/checkout-private.txt\n");
+      assert.equal(f.storeGit("diff", "--cached", "--name-only"), "");
+    };
+    const token = f.plan(captured);
+    assertUnchanged();
+    assert.notEqual(f.migrate("--apply").status, 0);
+    assert.notEqual(f.migrate("--apply", "--approve", "not-the-reviewed-token").status, 0);
+    assertUnchanged();
+
+    // Changing even the push destination after review must invalidate approval.
+    const remoteCredential = "DISPOSABLE_REMOTE_CREDENTIAL";
+    f.storeGit("remote", "add", "origin", "https://example.invalid/private.git");
+    f.storeGit("remote", "set-url", "--push", "origin", `https://git:${remoteCredential}@example.invalid/other.git`);
+    const staleRemote = f.migrate("--apply", "--approve", token);
+    assert.notEqual(staleRemote.status, 0);
+    assert.ok(!(staleRemote.stdout + staleRemote.stderr).includes(remoteCredential), "do not echo remote credentials");
+    assertUnchanged();
+    f.storeGit("remote", "remove", "origin");
+
+    const reviewedToken = f.plan(captured);
+    f.advance(2 * minute);
+    const next = await f.start(() => document("A newer, not yet reviewed dashboard."));
+    await publish(next, "after-review", alpha);
+    await next.close();
+    assert.notEqual(f.migrate("--apply", "--approve", reviewedToken).status, 0);
+    assertUnchanged();
+  });
+
+test("empty dashboard migration refuses ignore rules that would hide future history", async (t) => {
+  for (const pattern of ["edition-*.json", "head-*.json"]) {
+    await t.test(pattern, (t) => {
+      const f = migrationFixture(t);
+      writeFileSync(f.gitignore, `/data/dashboard/${pattern}\n`);
+      const plan = f.migrate();
+      if (plan.status === 0) {
+        const { approvalToken } = JSON.parse(plan.stdout);
+        assert.notEqual(f.migrate("--apply", "--approve", approvalToken).status, 0,
+          `an empty store must not approve an ignore rule that hides ${pattern}`);
+      } else {
+        assert.match(plan.stderr, /ignor/i, "a read-only refusal must identify the ignore configuration");
+      }
+      assert.equal(existsSync(join(f.checkout, dashboardTracking)), false);
+      assert.equal(readFileSync(f.exclude, "utf8"), f.legacyExcludes);
+    });
+  }
+});
+
+test("dashboard approval binds staged object IDs, modes and stages, not just index paths", async (t) => {
+  for (const change of ["object ID", "mode", "stage"]) {
+    await t.test(change, (t) => {
+      const f = migrationFixture(t);
+      const path = "operator-note.txt";
+      const note = join(f.checkout, path);
+      writeFileSync(note, "Reviewed staged contents.\n");
+      f.storeGit("add", "--", path);
+      const token = f.plan();
+      const initial = f.storeGit("ls-files", "--stage", "--", path);
+      const [mode, blob] = initial.trim().split(/\s+/);
+
+      if (change === "object ID") {
+        writeFileSync(note, "A different staged blob at the same path.\n");
+        f.storeGit("add", "--", path);
+      } else if (change === "mode") {
+        f.storeGit("update-index", "--chmod=+x", "--", path);
+      } else {
+        execFileSync("git", ["-C", f.checkout, "update-index", "--index-info"], {
+          cwd: f.cwd, env: f.env, timeout: 10_000,
+          input: `0 ${"0".repeat(blob.length)}\t${path}\n${mode} ${blob} 2\t${path}\n`,
+        });
+      }
+      assert.equal(f.storeGit("ls-files", "--", path), `${path}\n`, "the index path list has not changed");
+      assert.notEqual(f.storeGit("ls-files", "--stage", "--", path), initial);
+      assert.notEqual(f.migrate("--apply", "--approve", token).status, 0,
+        `a change to the staged ${change} must invalidate approval`);
+      assert.equal(existsSync(join(f.checkout, dashboardTracking)), false);
+      assert.equal(readFileSync(f.exclude, "utf8"), f.legacyExcludes);
+    });
+  }
+});
+
+test("approved legacy dashboard history and later publications are restored by ordinary Git, without local state",
+  { timeout: 45_000 }, async (t) => {
+    const f = migrationFixture(t, ["alpha", "beta"]);
+    const excerpt = "Reviewable archived checkout evidence.";
+    writeFileSync(join(f.cwd, "alpha", "handoff.txt"), `${excerpt}\n`);
+    f.git("alpha", "add", "handoff.txt");
+    f.git("alpha", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+      "-c", "commit.gpgsign=false", "commit", "-qm", "Synthetic handoff");
+    const before = await f.start(async (run, postTool) => {
+      const read = await retrieved(investigation(run, postTool)("read", { ...alpha, path: "handoff.txt" }), excerpt);
+      return document("A captured handoff.", read.ref);
+    });
+    const first = await publish(before, "legacy-local-request", alpha);
+    f.advance(2 * minute);
+    const second = await publish(before, "legacy-local-request-two", alpha);
+    await before.close();
+    assert.equal(second.previousEditionId, first.id);
+    assert.ok(JSON.stringify(first.evidence).includes(excerpt));
+
+    const orphanId = randomUUID();
+    const { lineage } = JSON.parse(readFileSync(bundlePath(f, second)));
+    writeFileSync(bundlePath(f, { id: orphanId }), JSON.stringify({
+      lineage, edition: { ...second, id: orphanId, runId: randomUUID() },
+    }), { mode: 0o600 });
+    const wick = join(f.checkout, ".data.wick");
+    mkdirSync(wick, { mode: 0o700 });
+    const wickFile = join(wick, "recommendations.json");
+    writeFileSync(wickFile, "REPLACEABLE_WICK_STATE\n", { mode: 0o600 });
+    const ledger = join(f.archive, "runs.json");
+    const idleLedger = readFileSync(ledger);
+    const cleanupLedger = JSON.stringify({
+      ...JSON.parse(idleLedger), cleanup: randomUUID(), cleanupBinding: randomUUID(),
+    });
+    writeFileSync(ledger, cleanupLedger);
+    f.commit("Store records before archive approval");
+    const legacyHead = f.storeGit("rev-parse", "--verify", "HEAD");
+    const approved = f.migrate("--apply", "--approve", f.plan(excerpt));
+    assert.equal(approved.status, 0, approved.stderr);
+    assert.equal(f.storeGit("rev-parse", "--verify", "HEAD"), legacyHead, "migration must not commit");
+    assert.equal(f.storeGit("diff", "--cached", "--name-only"), "", "migration must not stage files");
+    assert.equal(readFileSync(f.exclude, "utf8"), f.unrelatedExcludes);
+    assert.match(readFileSync(f.gitignore, "utf8"), /^\/checkout-private\.txt$/m);
+    assert.equal(readFileSync(wickFile, "utf8"), "REPLACEABLE_WICK_STATE\n");
+    assert.equal(readFileSync(ledger, "utf8"), cleanupLedger, "migration must not reset a host's unfinished cleanup");
+
+    const durable = "data/dashboard";
+    const file = ({ id }) => `${durable}/edition-${id}.json`;
+    f.commit("Approved dashboard archive");
+    const approvedFiles = f.storeGit("ls-files").trim().split("\n");
+    for (const path of [".gitignore", dashboardTracking, file(first), file(second), `${durable}/head-${lineage}.json`]) {
+      assert.ok(approvedFiles.includes(path), `${path} must be in the ordinary store commit`);
+    }
+    assert.deepEqual(JSON.parse(f.storeGit("show", `HEAD:${dashboardTracking}`)), trackingPolicy(f.store));
+    assert.ok(!approvedFiles.some((path) => path.includes(orphanId)), "unlinked bundle must not become tracked evidence");
+    assert.equal(JSON.parse(f.storeGit("show", `HEAD:${file(first)}`)).edition.evidence
+      .sources[first.document.brief.refs[0]].path, "handoff.txt");
+
+    // Approval is a store policy: a normal service publication after migration
+    // must enter the next ordinary commit, with no per-edition operator command.
+    writeFileSync(ledger, idleLedger); // Clear the fixture's injected cleanup fence.
+    f.advance(2 * minute);
+    const after = await f.start(() => document("A later durable dashboard."));
+    const third = await publish(after, "post-migration-local-request", alpha);
+    assert.equal(third.previousEditionId, second.id);
+    assert.equal((await after.latest({ ...alpha, requestId: "post-migration-local-request" })).outcome.status, "published");
+    await after.close();
+    f.commit("Ordinary nightly commit after another dashboard publication");
+    assert.equal(JSON.parse(f.storeGit("show", `HEAD:${file(third)}`)).edition.id, third.id);
+    assert.doesNotMatch(f.storeGit("ls-files"), /(?:^|\n)\.data\.|(?:^|\/)runs\.json(?:\n|$)/m);
+
+    const clone = join(f.cwd, "restored");
+    f.run("sh", ["-c", 'umask 077; exec "$@"', "clone", "git", "clone", "-q", "--no-local", f.checkout, clone]);
+    const git = (...args) => f.run("git", ["-C", clone, ...args]);
+    assert.doesNotMatch(readFileSync(join(clone, ".git", "info", "exclude"), "utf8"), /\/\.data\.\*/);
+    for (const path of [
+      ".data.wick/recommendations.json", ".data.dashboard/runs.json", ".data.dashboard.lock",
+      ".data.waystation.lock", ".data.waystation-journal", ".data.waystation-knowledge-journal",
+      `.data.waystation-journal.${randomUUID()}.tmp`,
+      `data/projects/.waystation-${randomUUID()}.tmp`, `${durable}/.${randomUUID()}.tmp`,
+    ]) {
+      assert.match(git("check-ignore", "-v", "--no-index", path), /^\.gitignore:/,
+        `${path} must be ignored by the committed root file, without local rules`);
+      assert.equal(existsSync(join(clone, path)), false, `${path} must not be restored from Git`);
+    }
+
+    const restored = join(clone, "data");
+    const read = (operation, input, now = third.publishedAt) => dashboardOperation(restored, operation, {
+      input, now, enabled: false,
+    });
+    const latest = read("latest", { ...alpha, requestId: "post-migration-local-request" });
+    assert.equal(latest.status, 200);
+    assert.deepEqual(latest.body.edition, third);
+    assert.equal(latest.body.run, null);
+    assert.deepEqual(latest.body.outcome, { status: "unknown" }, "commit must not restore the host's run ledger");
+    assert.deepEqual(read("history", { ...alpha, date }).body.editions.map(({ id }) => id),
+      [third.id, second.id, first.id]);
+    for (const saved of [first, second, third]) {
+      const replay = read("edition", { ...alpha, editionId: saved.id });
+      assert.equal(replay.status, 200);
+      assert.deepEqual(replay.body.edition, saved, "restore the original replay document and cited evidence");
+    }
+    assert.equal(read("edition", { ...beta, editionId: first.id }).status, 404);
+    assert.equal(read("edition", { ...alpha, editionId: orphanId }).status, 404);
+    const afterCutoff = third.publishedAt + sevenDays + 1;
+    assert.equal(read("edition", { ...alpha, editionId: first.id }, afterCutoff).status, 404,
+      "Git tracking must not extend replay retention");
+    assert.equal(read("edition", { ...alpha, editionId: third.id }, afterCutoff).status, 200,
+      "retention still keeps the latest edition");
+    writeFileSync(join(restored, "epoch"), `# Store epoch\n\n${randomUUID()}\n`);
+    assert.equal(read("edition", { ...alpha, editionId: third.id }).status, 404,
+      "tracked evidence from a different store epoch must not replay");
+  });
+
+async function openInvestigation(f, requestId, scope = alpha) {
   const ready = gate();
   const finish = f.stall();
   const service = await f.start(async (input, postTool) => {
@@ -1016,15 +1321,49 @@ async function openInvestigation(f, requestId) {
     await finish.promise;
     return document("Fixture investigation completed.");
   });
-  const run = started(await service.refresh(requestId, "manual", alpha));
+  const run = started(await service.refresh(requestId, "manual", scope));
   return {
     investigate: await ready.promise,
     async complete() {
       finish.release();
-      assert.equal((await terminal(service, run, alpha)).status, "published");
+      assert.equal((await terminal(service, run, scope)).status, "published");
     },
   };
 }
+
+test("after migration investigation rejects both legacy runtime and durable archive checkouts",
+  { timeout: 30_000 }, async (t) => {
+    const f = migrationFixture(t);
+    const handoff = "handoff.txt";
+    const setup = (name, path, text) => {
+      const git = (...args) => f.run("git", ["-C", path, ...args]);
+      if (name !== "alpha") {
+        git("init", "-q");
+        git("remote", "add", "origin", `https://github.com/fixture/${name}.git`);
+        f.run(process.execPath, [admin, "register", name, path]);
+      }
+      writeFileSync(join(path, handoff), `${text}\n`);
+      git("add", "--", handoff);
+      git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+        "-c", "commit.gpgsign=false", "commit", "-qm", text);
+    };
+    mkdirSync(f.archive, { mode: 0o700 });
+    setup("legacy", f.archive, "DENIED_FIXTURE_LEGACY_ARCHIVE");
+    const migration = f.migrate("--apply", "--approve", f.plan());
+    assert.equal(migration.status, 0, migration.stderr);
+    setup("durable", join(f.store, "dashboard"), "DENIED_FIXTURE_DURABLE_ARCHIVE");
+    const allowedText = "A non-overlapping checkout handoff.";
+    setup("alpha", join(f.cwd, "alpha"), allowedText);
+
+    const { investigate, complete } = await openInvestigation(f, "investigate-after-migration", {});
+    await retrieved(investigate("read", { ...alpha, path: handoff }), allowedText);
+    await retrieved(investigate("git_log", alpha), allowedText);
+    for (const project of ["legacy", "durable"]) {
+      await denied(investigate("read", { project, path: handoff }), `${project} archive checkout file`);
+      await denied(investigate("git_log", { project }), `${project} archive checkout Git history`);
+    }
+    await complete();
+  });
 
 test("investigation omits Git-ignored files and directories but reads eligible untracked files",
   { timeout: 30_000 }, async (t) => {

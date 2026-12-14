@@ -98,12 +98,12 @@ function lookupLocked(store, view, request, prior) {
       return result(request, readKnowledgeLocked(store, { scope: project, path }, view.projects).content);
     default: {
       const checkout = view.projects.find(({ slug }) => slug === project);
-      return checkout?.github ? { checkout, archive: view.dir } : {};
+      return checkout?.github ? { checkout, archiveRoots: [view.local, view.dir] } : {};
     }
   }
 }
 
-export function investigateCheckout(store, { checkout, archive }, request) {
-  const text = checkoutExcerpt(store, archive, checkout, request.tool, request.params, redact);
+export function investigateCheckout(store, { checkout, archiveRoots }, request) {
+  const text = checkoutExcerpt(store, archiveRoots, checkout, request.tool, request.params, redact);
   return text === undefined ? {} : result(request, text);
 }

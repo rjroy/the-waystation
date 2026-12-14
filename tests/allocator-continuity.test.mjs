@@ -31,16 +31,21 @@ function fixture(t, checkoutStore, checkoutName = "checkout") {
   };
   const git = (...args) => ok(run("git", args)).trim();
   const cli = (name, args) => run(process.execPath, [join(source, "bin", name), ...args]);
+  const admin = (...args) => cli("waystation.mjs", args);
   git("init", "-q");
   git("config", "user.name", "Allocator Test");
   git("config", "user.email", "allocator@example.invalid");
   ok(run("git", ["init", "-q"], undefined, project));
-  ok(cli("waystation.mjs", ["init"]));
-  ok(cli("waystation.mjs", ["register", "alpha", project]));
+  ok(admin("init"));
+  ok(admin("register", "alpha", project));
   const create = (fields = {}, cwd = checkout) => run(process.execPath, [join(source, "bin", "waystation-issue.mjs"), "create"], JSON.stringify({
     project: "alpha", type: "task", name: "Allocator fixture", ...fields,
   }), cwd);
-  return { checkout, store, project, run, ok, git, cli, create };
+  const commitStore = () => {
+    git("add", "--all", "--", "data");
+    git("commit", "-qm", "Store fixture");
+  };
+  return { store, project, ok, git, admin, create, commitStore };
 }
 
 function image(path) {
@@ -49,20 +54,19 @@ function image(path) {
     .map((entry) => [entry.name, entry.isDirectory() ? image(join(path, entry.name)) : readFileSync(join(path, entry.name))]));
 }
 
-test("a rolled-back ledger reservation blocks allocation and checkpoint", (t) => {
+test("a ledger reservation present only in Git history blocks allocation and project rename", (t) => {
   const f = fixture(t, true);
   const parent = JSON.parse(f.ok(f.create()));
   const ledgerPath = join(f.store, "issued-ids.md");
   const beforeChild = readFileSync(ledgerPath);
   const child = JSON.parse(f.ok(f.create({ parent: parent.id })));
   assert.equal(child.id, `${parent.id}.1`);
-  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
+  f.commitStore();
   const committed = f.git("show", "HEAD:data/issued-ids.md");
-  assert.ok(committed.split("\n").includes(`- ${child.id}`), "the checkpoint must commit the child reservation");
+  assert.ok(committed.split("\n").includes(`- ${child.id}`), "the commit must record the child reservation");
   const tip = f.git("rev-parse", "HEAD");
 
-  // Roll the live store back below the checkpoint: the reservation evidence
-  // now exists only in Git history.
+  // Roll the live store back: the reservation evidence now exists only in Git.
   unlinkSync(join(f.store, "issues", `${child.id}.md`));
   writeFileSync(ledgerPath, beforeChild);
   const before = image(f.store);
@@ -72,13 +76,20 @@ test("a rolled-back ledger reservation blocks allocation and checkpoint", (t) =>
   assert.deepEqual(image(f.store), before, "refusal must not mutate the store");
   assert.equal(f.git("rev-parse", "HEAD"), tip);
 
-  // The checkpoint refuses too: committed history still carries the reservation,
-  // so a checkpoint cannot launder a rolled-back ledger.
-  const freshCheckpoint = f.cli("waystation-backup.mjs", ["checkpoint"]);
-  assert.notEqual(freshCheckpoint.status, 0);
-  assert.match(`${freshCheckpoint.stdout}\n${freshCheckpoint.stderr}`, /ledger|rollback|issued|missing|recover/i);
+  const rename = f.admin("rename-project", "alpha", "ap");
+  assert.notEqual(rename.status, 0, "project rename must refuse the rolled-back reservation");
+  assert.match(`${rename.stdout}\n${rename.stderr}`, /ledger|rollback|issued|missing|recover/i);
+  assert.deepEqual(image(f.store), before, "a refused rename must not mutate the store");
+
+  // Committing the rolled-back image cannot remove evidence in older commits.
+  f.commitStore();
+  const afterRollbackCommit = f.git("rev-parse", "HEAD");
+  assert.notEqual(afterRollbackCommit, tip);
+  const retry = f.create({ parent: parent.id, name: "Must not reuse child ID" }, f.project);
+  assert.notEqual(retry.status, 0);
+  assert.match(`${retry.stdout}\n${retry.stderr}`, /ledger|rollback|issued|missing|recover/i);
   assert.deepEqual(image(f.store), before);
-  assert.equal(f.git("rev-parse", "HEAD"), tip);
+  assert.equal(f.git("rev-parse", "HEAD"), afterRollbackCommit);
 });
 
 test("a store outside a checkout allocates normally", (t) => {
@@ -89,7 +100,7 @@ test("a store outside a checkout allocates normally", (t) => {
   assert.ok(readFileSync(join(f.store, "issued-ids.md"), "utf8").split("\n").includes(`- ${child.id}`));
 });
 
-test("checkpoint refuses an issue whose reservation was rolled back out of the ledger", (t) => {
+test("allocation refuses an issue whose reservation was rolled back out of the ledger", (t) => {
   const f = fixture(t, true);
   const parent = JSON.parse(f.ok(f.create()));
   const ledgerPath = join(f.store, "issued-ids.md");
@@ -97,19 +108,19 @@ test("checkpoint refuses an issue whose reservation was rolled back out of the l
   const child = JSON.parse(f.ok(f.create({ parent: parent.id })));
   writeFileSync(ledgerPath, beforeChild);
   const before = image(f.store);
-  const result = f.cli("waystation-backup.mjs", ["checkpoint"]);
-  assert.notEqual(result.status, 0, `checkpoint must refuse orphan issue ${child.id}`);
+  const result = f.create({ parent: parent.id }, f.project);
+  assert.notEqual(result.status, 0, `allocation must refuse orphan issue ${child.id}`);
   assert.match(`${result.stdout}\n${result.stderr}`, /ledger|reserv|issued|invalid|recover/i);
-  assert.equal(f.git("rev-list", "--all"), "", "a refused checkpoint must not create a commit");
+  assert.equal(f.git("rev-list", "--all"), "", "a refused write must not create a commit");
   assert.deepEqual(image(f.store), before);
 });
 
-test("allocation and checkpoint work when the checkout directory ends in a space", (t) => {
+test("allocation reads Git history when the checkout directory ends in a space", (t) => {
   const f = fixture(t, true, "checkout ");
   const parent = JSON.parse(f.ok(f.create({}, f.project)));
-  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
+  f.commitStore();
   const child = JSON.parse(f.ok(f.create({ parent: parent.id }, f.project)));
   assert.equal(child.id, `${parent.id}.1`);
-  f.ok(f.cli("waystation-backup.mjs", ["checkpoint"]));
+  f.commitStore();
   assert.ok(f.git("show", "HEAD:data/issued-ids.md").split("\n").includes(`- ${child.id}`));
 });
