@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
-  cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -156,12 +157,15 @@ async function until(read, description, timeout = 8000) {
   assert.fail(`Timed out waiting for ${description}`);
 }
 
-function fixture(t) {
+function fixture(t, { openCodeUrl } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-wick-daemon-");
   const children = new Set();
   t.after(async () => {
     try { await Promise.all([...children].map((daemon) => daemon.stop())); }
-    finally { rmSync(dir, { recursive: true, force: true }); }
+    finally {
+      rmSync(dir, { recursive: true, force: true });
+      assert.ok(!existsSync(dir), `Fixture directory was not removed: ${dir}`);
+    }
   });
   const copy = join(dir, "app");
   const host = join(dir, "host");
@@ -174,17 +178,26 @@ function fixture(t) {
   for (const tree of ["bin", "src"]) cpSync(join(source, tree), join(copy, tree), { recursive: true });
   cpSync(join(source, "package.json"), join(copy, "package.json"));
   symlinkSync(join(source, "node_modules"), join(copy, "node_modules"), "dir");
-  writeFileSync(join(copy, "src", "wick-opencode.mjs"), recordingRunner);
-  writeFileSync(hook, clockHook);
-  writeFileSync(clock, String(initialTime));
   writeFileSync(events, "");
   const env = {
-    PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
+    PATH: process.env.PATH, HOME: dir, TMPDIR: dir, XDG_CONFIG_HOME: join(dir, "config"),
+    XDG_STATE_HOME: join(dir, "state"), XDG_RUNTIME_DIR: dir,
+    XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"),
     GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
     WAYSTATION_STORE: join(dir, "store"), WAYSTATION_MODE: "local", WAYSTATION_INGRESS: "local",
-    NODE_OPTIONS: `--import=${pathToFileURL(hook).href}`, TEST_WICK_CLOCK: clock, TEST_WICK_HOST: host,
+    TEST_WICK_CLOCK: clock, TEST_WICK_HOST: host,
     TEST_WICK_DASHBOARD_STORE: join(dir, ".store.dashboard"),
   };
+  if (openCodeUrl) {
+    const state = join(env.XDG_STATE_HOME, "opencode");
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, "service.json"), JSON.stringify({ url: openCodeUrl, pid: process.pid }));
+  } else {
+    writeFileSync(join(copy, "src", "wick-opencode.mjs"), recordingRunner);
+    writeFileSync(hook, clockHook);
+    writeFileSync(clock, String(initialTime));
+    env.NODE_OPTIONS = `--import=${pathToFileURL(hook).href}`;
+  }
   function run(file, args, input) {
     return execFileSync(file, args, {
       cwd: dir, env, timeout: 10_000, encoding: "utf8",
@@ -510,6 +523,50 @@ test("a deferred runner error with confirmed cleanup does not fence a restarted 
     assert.equal(f.events().some(({ event, runId, pid }) =>
       event === "cancel-attempt" && runId === rejected.id && pid === replacement.pid), false,
     "confirmed cleanup must not require another cancellation from the new guard");
+  });
+
+test("SIGTERM interrupts periodic Wick's active turn and closes the protected session before exit",
+  { timeout: 30_000 }, async (t) => {
+    // Keep the real runner, OpenCode client, deadlines and poll scheduler. Only
+    // the remote endpoint is a fixture; wait never succeeds before cancellation.
+    const version = JSON.parse(readFileSync(join(source, "package.json"))).dependencies["@opencode/client"];
+    const sessionID = "ses_periodic_fixture";
+    let waiting;
+    const closed = [];
+    const host = createServer(async (req, res) => {
+      res.setHeader("content-type", "application/json");
+      const path = req.url.split("?")[0];
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      if (path === "/api/info") res.end(JSON.stringify({ pid: process.pid, version }));
+      else if (path === "/api/rpc/waystation-wick/open") res.end(JSON.stringify({ output: { sessionID } }));
+      else if (path === `/api/session/${sessionID}/prompt`) res.end("{}");
+      else if (path === `/api/experimental/session/${sessionID}/wait`) waiting = res;
+      else if (path === "/api/rpc/waystation-wick/close") {
+        closed.push(JSON.parse(Buffer.concat(chunks)).input);
+        res.end(JSON.stringify({ output: {} }));
+      } else res.writeHead(404).end();
+    });
+    t.after(async () => {
+      const done = once(host, "close");
+      host.close();
+      host.closeAllConnections();
+      await done;
+    });
+    host.listen(0, "127.0.0.1");
+    await once(host, "listening");
+    const f = fixture(t, { openCodeUrl: `http://127.0.0.1:${host.address().port}` });
+    const daemon = f.launch("periodic", { periodic: true, dashboard: false });
+    await daemon.ready();
+    await until(() => waiting, "periodic session wait");
+    assert.equal(waiting.destroyed, false);
+    assert.deepEqual(closed, []);
+    const stopped = await daemon.stop("SIGTERM");
+    assert.equal(stopped.signal, null, stopped.stderr);
+    assert.equal(stopped.code, 0, stopped.stderr);
+    assert.match(stopped.stderr, /"event":"cancelled"/);
+    assert.deepEqual(closed, [{ sessionID }]);
+    await until(() => waiting.destroyed, "the stalled session wait to disconnect");
   });
 
 test("graceful SIGTERM persists confirmed cancellation before a restart with a new guard",
