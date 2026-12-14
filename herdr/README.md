@@ -31,7 +31,7 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   Without a configured Waystation service, the section starts folded. If it
   becomes unavailable while open, you can still fold it without making a Wick
   request.
-- **Dashboard**, beside **What’s next?**, opens Wick's dated briefing in a
+- The **Wick Dashboard** icon beside **What’s next?** opens Wick's dated briefing in a
   native tab next to your terminals. It is separate from the per-project
   recommendation previews.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
@@ -168,8 +168,8 @@ It does not need a separate socket or any Creations history.
 
 ### Read Wick Dashboard
 
-1. With a Space ready, select **Dashboard** beside **What’s next?** (the
-   **Wick Dashboard** icon in the folded rail). This opens or selects one
+1. With a Space ready, select the **Wick Dashboard** icon beside
+   **What’s next?** or in the folded rail. This opens or selects one
    native dashboard tab in that Space. Switch back to your terminal as
    usual. The briefing follows the layout's `waystationService` scope, not
    the terminal's current directory.

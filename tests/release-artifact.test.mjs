@@ -39,6 +39,7 @@ const sectionIcons = [
   "herdr/mods/waystation-creations/icons/cube.svg",
   "herdr/mods/waystation-creations/icons/binoculars.svg",
   "herdr/mods/waystation-creations/icons/compass-star.svg",
+  "herdr/mods/waystation-creations/icons/wick-dashboard.svg",
 ];
 const dashboardFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
 const oldHerdrMods = ["waystation-activity", "waystation-chrome", "waystation-creations"];

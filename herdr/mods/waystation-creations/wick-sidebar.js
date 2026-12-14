@@ -201,11 +201,10 @@ export class WickSidebar {
       .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
     const dashboardEnabled = readySpace() !== null;
     const dashboard = button(t, "wick-open-dashboard", DASHBOARD_TITLE, openDashboard)
-      .p(0).px(narrow ? 0 : 6).gap(4).justify_center()
-      .when(narrow, el => el.w(22))
+      .p(0).w(narrow ? 22 : 26).justify_center()
       .disabled(!dashboardEnabled).tab_stop(dashboardEnabled)
       .tooltip(dashboardEnabled ? DASHBOARD_TITLE : "Wick Dashboard needs a ready space.")
-      .child(icon("file-text", 14)).when(!narrow, el => el.child("Dashboard"));
+      .child(sectionIcon("wick-dashboard", t.foreground, 18));
     const panel = v_flex().size_full().min_h(0).bg(t.chrome)
       .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center().child(header).child(dashboard));
     if (collapsed) return panel;

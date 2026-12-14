@@ -1749,6 +1749,13 @@ test("Wick Dashboard opens or reselects one native mod tab per ready space witho
   async function invoke() {
     const row = actionableRows(sidebar.view.render(), "Wick Dashboard")[0];
     assert.ok(row, "the sidebar offers a Wick Dashboard action");
+    assert.equal(text(row).trim(), "", "the dashboard button is icon-only");
+    const icons = elements(row, node => typeof node.svgPath === "string");
+    assert.deepEqual(icons.map(node => node.svgPath), ["mods/waystation-creations/icons/wick-dashboard.svg"]);
+    assert.equal(icons[0].boxSize, 18);
+    assert.equal(row.label, "Wick Dashboard");
+    assert.equal(row.tip, "Wick Dashboard");
+    assert.equal(row.tabStop, true);
     assert.equal(row.isDisabled, false, "the shown space is ready");
     const before = sidebar.calls.length;
     await clickRow(sidebar, row);

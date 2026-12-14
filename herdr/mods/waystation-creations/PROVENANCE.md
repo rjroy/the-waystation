@@ -13,4 +13,6 @@ controls use Creations terminology, including the per-machine empty rows.
 The native Space model and actions remain in use. `creation-cli.js` holds
 the shared adapter transport for Creations, Observations and Wick.
 `linked-projects.js` adds the opt-in checkout list and native Space matching.
-Icons still come from Herdr's `workspace-chrome`.
+The upstream controls use icons from Herdr's `workspace-chrome`. The
+Wick Dashboard button uses a custom Waystation icon, `icons/wick-dashboard.svg`,
+traced with Potrace from an OpenAI-generated panel and spark design.
