@@ -9,6 +9,8 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { planHerdr } from "../scripts/waystation-herdr.mjs";
+
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const entrypoint = "scripts/waystation-release.mjs";
 const herdrClient = "bin/waystation-herdr.mjs";
@@ -37,7 +39,12 @@ const sectionIcons = [
   "herdr/mods/waystation-creations/icons/cube.svg",
   "herdr/mods/waystation-creations/icons/binoculars.svg",
   "herdr/mods/waystation-creations/icons/compass-star.svg",
+  "herdr/mods/waystation-creations/icons/wick-dashboard.svg",
 ];
+const dashboardFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
+const oldHerdrMods = ["waystation-activity", "waystation-chrome", "waystation-creations"];
+const wickSidebar = "mods/waystation-creations/wick-sidebar.js";
+const herdrLayout = "layouts/waystation.json";
 
 function write(path, data, mode = 0o644) {
   mkdirSync(dirname(path), { recursive: true });
@@ -50,6 +57,15 @@ function writeJson(path, value) {
 
 function json(path) {
   return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function workBottom(layout) {
+  const work = layout.children.find(({ id }) => id === "work");
+  assert.ok(work, "the work column must be separate from the sidebar");
+  assert.notEqual(work.hidden, true);
+  const bottom = work.children.find(({ id }) => id === "work-bottom");
+  assert.ok(bottom, "the work column must contain the bottom spacer");
+  return bottom;
 }
 
 function hash(path, algorithm, encoding) {
@@ -179,6 +195,7 @@ function uploadedPair(f, kind) {
   if (kind === "missing-font") unlinkSync(join(payload, font));
   if (kind === "missing-icon") unlinkSync(join(payload, sectionIcons[0]));
   if (kind === "missing-herdr-client") unlinkSync(join(app, herdrClient));
+  if (kind === "missing-dashboard") rmSync(join(payload, "herdr", dashboardFiles[0]), { force: true });
   requireSuccess(run(f, "tar", ["--format=ustar", "-czf", archive, "-C", payload, ...roots]));
   write(checksum, `${hash(archive, "sha256", "hex")}  ${basename(archive)}\n`);
   return { archive, checksum };
@@ -192,7 +209,7 @@ test("the source package ships the Herdr client at its installed application pat
   assert.ok(pack.files.some(({ path }) => path === herdrClient), `npm pack must include ${herdrClient}`);
 });
 
-test("build packages the versioned npm app with locked production dependencies and the Herdr payload", (t) => {
+test("build packages the versioned npm app, locked dependencies, and Wick Dashboard for clean and upgraded Herdr profiles", (t) => {
   const f = fixture(t);
   const checkout = buildCheckout(f);
   const output = join(f.dir, "output");
@@ -220,11 +237,77 @@ test("build packages the versioned npm app with locked production dependencies a
   assert.equal(json(join(app, "node_modules", dep, "package.json")).version, "1.7.0");
   assert.equal(readlinkSync(join(app, "node_modules/.bin", dep)), `../${dep}/bin.mjs`);
   assert.equal(existsSync(join(app, "node_modules/release-fixture-dev")), false);
-  for (const path of ["herdr/layouts/waystation.json", "herdr/mods/waystation-activity/activity.js",
+  for (const path of [`herdr/${herdrLayout}`, "herdr/mods/waystation-activity/activity.js",
     "herdr/mods/waystation-creations/agents.js", font, ...sectionIcons]) {
     assert.deepEqual(readFileSync(join(expanded, path)), readFileSync(join(checkout, path)), path);
   }
+  for (const path of dashboardFiles) {
+    const packaged = join(expanded, "herdr", path);
+    assert.ok(existsSync(packaged), `the release archive must include ${path}`);
+    assert.deepEqual(readFileSync(packaged), readFileSync(join(repo, "herdr", path)), path);
+  }
+  const packagedLayout = json(join(expanded, "herdr", herdrLayout));
+  const packagedBottom = workBottom(packagedLayout);
+  assert.equal(packagedBottom.type, "row");
+  assert.deepEqual(packagedBottom.size, { px: 8 });
+  assert.notEqual(packagedBottom.hidden, true);
+  assert.equal(packagedBottom.children.length, 1);
+  const [observer] = packagedBottom.children;
+  assert.equal(observer.type, "block");
+  assert.notEqual(observer.hidden, true);
+  assert.deepEqual(observer.content, { mod: "wick-dashboard", props: { observer: true } });
   requireSuccess(validate(f, archive, checksum, checkout));
+
+  function assertPlansDashboard(herdrHome) {
+    const { changes } = planHerdr({ artifact: expanded, herdrHome });
+    for (const path of dashboardFiles) {
+      const change = changes.find(entry => entry.path === join(herdrHome, path));
+      assert.ok(change, `the Herdr installer must plan ${path} for ${basename(herdrHome)}`);
+      assert.equal(change.before, null);
+      assert.deepEqual(Buffer.from(change.after.bytes, "base64"), readFileSync(join(expanded, "herdr", path)));
+    }
+    return changes;
+  }
+  const fresh = join(f.dir, "fresh-profile");
+  const freshLayout = assertPlansDashboard(fresh).find(({ path }) => path === join(fresh, herdrLayout));
+  assert.ok(freshLayout, "a fresh profile must receive the layout with the observer");
+  assert.deepEqual(workBottom(JSON.parse(Buffer.from(freshLayout.after.bytes, "base64"))), packagedBottom);
+
+  const upgraded = join(f.dir, "three-mod-profile");
+  for (const mod of oldHerdrMods) {
+    cpSync(join(expanded, "herdr/mods", mod), join(upgraded, "mods", mod), { recursive: true });
+  }
+  const localLayout = structuredClone(packagedLayout);
+  localLayout.title = "My local Waystation";
+  localLayout.children.find(({ id }) => id === "work").children.unshift({
+    id: "local-work-note", type: "block", content: { mod: "my-notes" },
+  });
+  workBottom(localLayout).children = [];
+  const localSettings = { layouts: { waystation: { space_marks: "letter" } } };
+  const oldSidebar = "// Previously installed Wick sidebar\n";
+  writeJson(join(upgraded, herdrLayout), localLayout);
+  writeJson(join(upgraded, "settings.json"), localSettings);
+  write(join(upgraded, wickSidebar), oldSidebar);
+  const settingsBefore = readFileSync(join(upgraded, "settings.json"));
+
+  const changes = assertPlansDashboard(upgraded);
+  const sidebar = changes.find(change => change.path === join(upgraded, wickSidebar));
+  assert.ok(sidebar, "upgrade also replaces the old sidebar that did not open the dashboard");
+  assert.equal(Buffer.from(sidebar.before.bytes, "base64").toString("utf8"), oldSidebar);
+  assert.deepEqual(Buffer.from(sidebar.after.bytes, "base64"), readFileSync(join(expanded, "herdr", wickSidebar)));
+  for (const change of changes) write(change.path, Buffer.from(change.after.bytes, "base64"));
+  const expectedLayout = structuredClone(localLayout);
+  workBottom(expectedLayout).children = [observer];
+  assert.deepEqual(json(join(upgraded, herdrLayout)), expectedLayout);
+  assert.deepEqual(readFileSync(join(upgraded, "settings.json")), settingsBefore);
+  assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, []);
+
+  workBottom(localLayout).children = [{
+    id: "local-footer", type: "block", content: { mod: "my-notes", props: { text: "Keep me" } },
+  }];
+  writeJson(join(upgraded, herdrLayout), localLayout);
+  assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, [],
+    "an occupied work-bottom spacer must be left alone");
 });
 
 test("validate accepts an independently assembled, stageable upload", (t) => {
@@ -239,6 +322,14 @@ test("validate rejects an otherwise stageable upload without the Herdr client", 
   const result = validate(f, archive, checksum);
   assert.notEqual(result.status, 0, result.output);
   assert.match(result.output, /waystation-herdr\.mjs/);
+});
+
+test("validate rejects an otherwise stageable upload without the Wick Dashboard manifest", (t) => {
+  const f = fixture(t);
+  const { archive, checksum } = uploadedPair(f, "missing-dashboard");
+  const result = validate(f, archive, checksum);
+  assert.notEqual(result.status, 0, "a release without the dashboard manifest must not be stageable");
+  assert.match(result.output, /wick-dashboard\/mod\.json/);
 });
 
 test("validate rejects a checksum mismatch before treating invalid gzip bytes as an archive", (t) => {

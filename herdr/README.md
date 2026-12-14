@@ -31,6 +31,9 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   Without a configured Waystation service, the section starts folded. If it
   becomes unavailable while open, you can still fold it without making a Wick
   request.
+- The **Wick Dashboard** icon beside **What’s next?** opens Wick's dated briefing in a
+  native tab next to your terminals. It is separate from the per-project
+  recommendation previews.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
   opens idle pane agents and lets you unpin pinned rows. These controls need
@@ -77,12 +80,12 @@ version's shipped `sheet-side`, port the upstream changes you need while
 retaining the Creations label and profile-specific routing, then check the
 result against the installed API declarations and validate it in the
 sandbox. Record the new source version with the copy. Keep the layout and
-the three mods together when rolling back to an earlier revision; use
+its matching mods together when rolling back to an earlier revision; use
 [Revert](#revert) to return to stock Herdr.
 
 ### Configure the Waystation service
 
-On Linux and Windows, Creations, Observations, and What’s next? use the same
+Creations, Observations, What’s next?, and Wick Dashboard use the same
 `waystationService` prop on the installed layout’s `spaces` block. The
 checked-in layout does not supply a host or a project. Use the
 [standalone installer](../docs/waystation-installer.md#describe-the-host)
@@ -107,9 +110,10 @@ On Windows, use native paths such as `C:\\Program Files\\nodejs\\node.exe`
 and `C:\\ProgramData\\Waystation\\bin\\waystation-herdr.mjs` in the JSON.
 `url` is the approved HTTPS origin; TLS is verified. Specify `project` to
 limit the layout to one registered project, or omit it to use the registered
-projects on that service. These settings do not provision ingress or grant
-write access. The adapter runs locally and does not fall back to a Unix socket
-or direct store access. Without valid service settings, native Spaces still
+projects on that service. A pin filters the view; it does not control who can
+read dashboard data. These settings do not provision ingress or grant write
+access. The adapter runs locally and does not fall back to a Unix socket or
+direct store access. Without valid service settings, native Spaces still
 work. Separate native Windows acceptance is still outstanding.
 
 For an existing profile, replace `creationCli`, `creationStore`,
@@ -161,6 +165,47 @@ features without erasing shared history or changing native Spaces.
 [Check the Wick prerequisites and enable it on the Waystation service](../README.md#wick-whats-next).
 The Herdr panel reads saved answers within the scope of `waystationService`.
 It does not need a separate socket or any Creations history.
+
+### Read Wick Dashboard
+
+1. With a Space ready, select the **Wick Dashboard** icon beside
+   **What’s next?** or in the folded rail. This opens or selects one
+   native dashboard tab in that Space. Switch back to your terminal as
+   usual. The briefing follows the layout's `waystationService` scope, not
+   the terminal's current directory.
+2. In live mode the tab shows the latest eligible saved edition before
+   asking for an update. When **New edition ready** appears, select **View**
+   to switch; while you stay on the tab, the current page and scroll
+   position stay put until then. The first edition appears automatically
+   when ready. In the standard layout, reselecting the live tab loads the
+   latest eligible edition.
+   Use **Refresh** to request a new one without waiting for the current
+   edition to go stale. **Refresh** is disabled when generation is off.
+3. Choose **Replay edition**, enter the UTC date from **Published**, not
+   **As of**, in `YYYY-MM-DD` format, then select **Find**. Choose the exact
+   edition from the results by timestamp and ID. Replay shows the original
+   capture time, scope, text, and chart values. A pinned layout can replay
+   only that project's archive. Replay does not refresh or call the model,
+   even if you reselect the tab. Select **Return to live** to load the latest
+   eligible edition and resume live updates.
+
+The standard layout mounts a second instance of `wick-dashboard` in the
+visible 8 px `work-bottom` spacer to detect when you return to the tab.
+This observer makes no network requests. The installer adds it only to
+the standard, visible, empty spacer and leaves custom or occupied slots
+alone. Without the observer, you may need to select **Refresh** when you
+return to the live tab.
+
+If an update fails, the last valid page stays readable as long as the
+scope still matches. If the reply is lost, Herdr checks the outcome
+without resubmitting the refresh. **Update unconfirmed.** means it could
+not verify what happened. Hiding the tab stops waiting for updates, not
+an already accepted run. If the tab cannot reach the service or verify
+its scope on reopen, check the HTTPS origin and pin. The dashboard needs a
+compatible adapter and service. For persistent **Update deferred.** messages,
+see [generation limits and cleanup](../README.md#limits-and-recovery).
+The [archive](../README.md#wick-dashboard-archive) lives on the Waystation
+authority, not in the Herdr profile, and needs a separate private backup.
 
 ### Capture an intermittent Observations failure
 
@@ -215,6 +260,7 @@ herdr/
         SourceSans3-Regular.ttf
         SourceSans3-SemiBold.ttf
     waystation-creations/  (copy the entire directory)
+    wick-dashboard/        (copy the entire directory)
 ```
 
 No shipped Herdr file (`layouts/main.json`, `mods/sheet-side/`,
@@ -245,7 +291,7 @@ unset HC_SOCKET
 ```
 
 For a **fresh sandbox/profile**, copy the complete manifest from the repository
-root. Install all three mods before the layout.
+root. Install all four mods before the layout.
 
 ```bash
 mkdir -p "$HERDR_APP_HOME/layouts" \
@@ -259,6 +305,7 @@ cp -f herdr/mods/waystation-chrome/fonts/*.ttf \
       herdr/mods/waystation-chrome/fonts/OFL-*.txt \
       "$HERDR_APP_HOME/mods/waystation-chrome/fonts/"
 cp -rf -- herdr/mods/waystation-creations "$HERDR_APP_HOME/mods/"
+cp -rf -- herdr/mods/wick-dashboard "$HERDR_APP_HOME/mods/"
 cp -f herdr/layouts/waystation.json "$HERDR_APP_HOME/layouts/waystation.json"
 ```
 
@@ -271,9 +318,10 @@ that the layout renders and behaves correctly.
 herdr-app check "$HERDR_APP_HOME/mods/waystation-activity"
 herdr-app check "$HERDR_APP_HOME/mods/waystation-chrome"
 herdr-app check "$HERDR_APP_HOME/mods/waystation-creations"
+herdr-app check "$HERDR_APP_HOME/mods/wick-dashboard"
 ```
 
-After all three checks pass, launch `herdr-app &` from the sandbox shell. Once the
+After all four checks pass, launch `herdr-app &` from the sandbox shell. Once the
 window opens, run the following in that same shell:
 
 ```bash
@@ -373,23 +421,25 @@ for which history the older binary can read.
 
 ## Revert
 
-From a normal shell, switch back to `main`. Review the three dedicated mod
-paths and save any local edits before removing them.
+Close open Wick Dashboard tabs and switch back to `main`. Review the four
+dedicated mod paths and save any local edits before removing them.
 
 ```bash
 app_home="$HOME/.config/herdr-app"
 HERDR_APP_HOME="$app_home" herdr-app do layout.switch '{"name":"main"}'
 ls -ld -- "$app_home/mods/waystation-activity" \
           "$app_home/mods/waystation-chrome" \
-          "$app_home/mods/waystation-creations"
+          "$app_home/mods/waystation-creations" \
+          "$app_home/mods/wick-dashboard"
 ```
 
 ```bash
 rm -f -- "$app_home/layouts/waystation.json" "$app_home/layouts/.state/waystation.json"
 rm -rf -- "$app_home/mods/waystation-activity" \
-          "$app_home/mods/waystation-chrome" \
-          "$app_home/mods/waystation-creations"
-for mod in waystation-activity waystation-chrome waystation-creations; do
+           "$app_home/mods/waystation-chrome" \
+           "$app_home/mods/waystation-creations" \
+           "$app_home/mods/wick-dashboard"
+for mod in waystation-activity waystation-chrome waystation-creations wick-dashboard; do
   if [ -d "$app_home/data/$mod" ]; then
     rmdir -- "$app_home/data/$mod"
   fi

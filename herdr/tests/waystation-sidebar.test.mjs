@@ -1715,6 +1715,100 @@ async function clickRow(h, row) {
   await h.settle();
 }
 
+async function wickDashboardSidebar(state) {
+  const configured = withService(linuxService);
+  const { mod, props } = find(configured, "wick").content;
+  const sidebar = await host({
+    ...state,
+    layout: configured, creationProps: props, liveCreations: true,
+    agents: [], terminals: [],
+    exec: serviceExec(linuxService, [], ({ operation }) => {
+      assert.equal(operation, "projects.list");
+      return serviceResult({ projects: [] });
+    }),
+  }, mod);
+  await sidebar.settle();
+  return sidebar;
+}
+
+test("Wick Dashboard opens or reselects one native mod tab per ready space without changing terminals", async () => {
+  const shell = { id: "tab-shell", name: "Wick Dashboard", active: true };
+  const remoteShell = { id: "remote/tab-shell", name: "Shell", active: true };
+  const restored = { id: "remote/tab-restored", name: "My briefing", active: false };
+  const local = nativeSpace("space-local", "/fixture/local", null, { active: true, tabs: [shell] });
+  const remote = nativeSpace("remote/space-other", "/fixture/remote", "remote", { tabs: [remoteShell, restored] });
+  const panes = [
+    { pane: "remote/pane-restored", tab: restored.id, mod: "wick-dashboard", terminal: null },
+    { pane: "pane-shell", tab: shell.id, terminal: "terminal-local" },
+    { pane: "remote/pane-shell", tab: remoteShell.id, terminal: "remote/terminal-remote" },
+  ];
+  const sidebar = await wickDashboardSidebar({
+    spaces: [local, remote], panes,
+    machines: [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }],
+  });
+  async function invoke() {
+    const row = actionableRows(sidebar.view.render(), "Wick Dashboard")[0];
+    assert.ok(row, "the sidebar offers a Wick Dashboard action");
+    assert.equal(text(row).trim(), "", "the dashboard button is icon-only");
+    const icons = elements(row, node => typeof node.svgPath === "string");
+    assert.deepEqual(icons.map(node => node.svgPath), ["mods/waystation-creations/icons/wick-dashboard.svg"]);
+    assert.equal(icons[0].boxSize, 18);
+    assert.equal(row.label, "Wick Dashboard");
+    assert.equal(row.tip, "Wick Dashboard");
+    assert.equal(row.tabStop, true);
+    assert.equal(row.isDisabled, false, "the shown space is ready");
+    const before = sidebar.calls.length;
+    await clickRow(sidebar, row);
+    return sidebar.calls.slice(before);
+  }
+  function assertOpens(calls, space) {
+    assert.deepEqual(calls.map(call => call.command), ["tab.new"], "only open a tab, with no overlay or terminal action");
+    assert.equal(calls[0].args.mod, "wick-dashboard");
+    assert.equal(calls[0].args.space, space.id);
+    assert.notEqual(calls[0].args.focus, false, "the new dashboard comes to the foreground");
+  }
+  function assertSelects(calls, tab) {
+    assert.deepEqual(calls.map(call => [call.command, call.args?.id]), [["tab.select", tab.id]],
+      "select the existing tab by ID without reopening or changing either shell");
+  }
+
+  // Neither the same-named shell nor the dashboard in an inactive space is the target.
+  assertOpens(await invoke(), local);
+
+  // Report the host's result after the dashboard has been renamed, put away,
+  // and the original shell brought to the foreground again.
+  const renamed = { id: "tab-briefing", name: "Daily reading", active: false, settled: true };
+  local.tabs.push(renamed);
+  panes.push({ pane: "pane-briefing", tab: renamed.id, mod: "wick-dashboard", terminal: null });
+  assertSelects(await invoke(), renamed);
+
+  local.active = false;
+  remote.active = true;
+  assertSelects(await invoke(), restored);
+
+  remote.tabs.pop();
+  panes.shift();
+  assertOpens(await invoke(), remote);
+});
+
+test("Wick Dashboard cannot open a tab without a ready shown space", async () => {
+  for (const status of ["none", "loading", "unavailable"]) {
+    const sidebar = await wickDashboardSidebar({
+      spaces: [
+        nativeSpace("local", "/fixture/local"),
+        nativeSpace("remote/other", "/fixture/remote", "remote", { active: status !== "none" }),
+      ],
+      machines: [{ name: null, layout: "ready" },
+        { name: "remote", layout: status === "none" ? "ready" : status }],
+    });
+    const row = actionableRows(sidebar.view.render(), "Wick Dashboard")[0];
+    assert.ok(row, "the sidebar still offers a disabled Wick Dashboard action");
+    if (!row.isDisabled) await clickRow(sidebar, row);
+    assert.deepEqual(sidebar.calls, [], `${status}: no tab, overlay, or terminal command`);
+    assert.equal(row.isDisabled, true, `${status}: dashboard action is disabled`);
+  }
+});
+
 async function openWickAnswer({ sidebar, state }, preview) {
   const row = actionableRows(sidebar.view.render(), preview)[0];
   assert.ok(row, `expected an actionable preview for ${preview}`);

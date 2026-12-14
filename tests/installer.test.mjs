@@ -13,7 +13,7 @@ const installer = fileURLToPath(new URL("../scripts/waystation-install.mjs", imp
 const version = "2.3.4";
 const serviceSecret = "fixture-only-service-credential";
 const openCodeSecret = "fixture-only-opencode-credential";
-const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations"];
+const modNames = ["waystation-activity", "waystation-chrome", "waystation-creations", "wick-dashboard"];
 
 function write(path, text, mode) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -340,7 +340,7 @@ function stageFixture(t) {
     "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js",
     "project-icon.js", "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
   ]) write(join(creations, name), `Fixture file: ${name}\n`);
-  for (const name of ["cube", "binoculars", "compass-star"]) {
+  for (const name of ["cube", "binoculars", "compass-star", "wick-dashboard"]) {
     write(join(creations, "icons", `${name}.svg`), `<svg id="${name}"/>\n`);
   }
   const dependency = join(f.artifact, "app/node_modules/fixture-dep/bin/fixture.js");

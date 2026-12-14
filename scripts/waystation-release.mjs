@@ -17,7 +17,7 @@ const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-
 const maxArchiveBytes = 512 * 1024 * 1024;
 const herdrSources = [
   "herdr/layouts/waystation.json", "herdr/mods/waystation-activity", "herdr/mods/waystation-chrome",
-  "herdr/mods/waystation-creations",
+  "herdr/mods/waystation-creations", "herdr/mods/wick-dashboard",
 ];
 
 function fail(code, message) {

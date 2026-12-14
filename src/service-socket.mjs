@@ -22,6 +22,8 @@ import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-h
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 import { creationOperation, creationRequest, resolveWickCheckout } from "./creation-checkouts.mjs";
 import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
+import { dashboardService } from "./dashboard-service.mjs";
+import { dashboardOperation } from "./dashboard-store.mjs";
 
 const maxBody = 16 * 1024;
 const maxResponseBytes = 1024 * 1024; // Match the service client's response body limit.
@@ -552,14 +554,16 @@ const workerDeadlineMs = 4500;
 const queuedReadOperations = new Set([
   "creation/list", "creation/identify",
   "observation/projects", "observation/overview", "observation/list", "observation/get",
-  "wick-read",
+  "wick-read", "dashboard/latest", "dashboard/history", "dashboard/edition",
 ]);
 
 // Each bounded worker uses the same lock and recovery path as local callers.
 // A separate process keeps synchronous flock and filesystem work off the listener.
-function startWorker(input, finish) {
+function startWorker(input, finish, producerFd) {
+  const stdio = ["ignore", "ignore", "ignore", "ipc", "pipe"];
+  if (producerFd !== undefined) stdio.push(producerFd); // fd 5: dashboard producer lease
   const child = spawn(process.execPath, [workerFile, "--service-worker"], {
-    detached: true, stdio: ["ignore", "ignore", "ignore", "ipc", "pipe"],
+    detached: true, stdio,
   });
   let result;
   let failure;
@@ -610,7 +614,7 @@ function workers(store, maxPending = 0) {
     }
   }
 
-  function run(operation, scope, id, request, response) {
+  function run(operation, scope, id, request, response, producerFd) {
     const queueable = maxPending > 0 && queuedReadOperations.has(operation);
     const saturated = active.size >= activeWorkerLimit;
     if (stopping || (saturated && (!queueable || pending.size >= maxPending))) {
@@ -646,7 +650,7 @@ function workers(store, maxPending = 0) {
               else resolveTask(value);
               // Keep cancelled workers in the active limit until their child closes.
               dispatchPending();
-            });
+            }, producerFd);
             active.add(cancelActive);
           } catch (error) {
             clearTimeout(timer);
@@ -679,7 +683,7 @@ function workers(store, maxPending = 0) {
 }
 
 export async function startService({
-  store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts, wick,
+  store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts, wick, dashboard,
 }) {
   if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
       !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
@@ -696,6 +700,8 @@ export async function startService({
   const store = storePath(configuredStore);
   const wickConfig = wickOptions(wick, ({ project }) => wickPool.run("wick-checkout", undefined, undefined, { project }).promise);
   const wickPool = wickConfig ? workers(store) : null;
+  const pool = workers(store, foregroundPendingLimit);
+  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null);
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
   // A stale guard is deliberately not removed automatically.
@@ -706,8 +712,8 @@ export async function startService({
   // Bounded read workers are short-lived. Keep the last derived index in the
   // listener and let each worker revalidate it under the canonical lock.
   let wickIssueIndex;
-  const pool = workers(store, foregroundPendingLimit);
   const abort = () => {
+    dashboardHandler.stop();
     wickWorker?.stop();
     wickPool?.stop();
     pool.stop();
@@ -727,6 +733,7 @@ export async function startService({
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
+      const dashboardRoute = /^\/v1\/wick\/dashboard\/(latest|refresh|wait|history|edition)$/.exec(req.url)?.[1];
       const creationRoute = /^\/v1\/creation\/(list|identify|remember|resolve)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
       const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" :
@@ -734,7 +741,7 @@ export async function startService({
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
       const observation = /^\/v1\/observation\/(projects|overview|list|get|create|patch)$/.exec(req.url)?.[1];
       if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !creationRoute && !applicationIssueRoute && !readRoute &&
-          !hostOperation && !observation && !(selectionRoute && handleSelection)) {
+          !dashboardRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
       }
       let host;
@@ -764,6 +771,11 @@ export async function startService({
         res.once("close", release);
       }
       readBody(req, res, async (body) => {
+        if (dashboardRoute) {
+          const result = await dashboardHandler.handle(dashboardRoute, body, res);
+          if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
+          return;
+        }
         if (creationRoute) {
           const write = creationRoute === "remember";
           if (write && applicationWrite !== true) { reply(res, 403, { error: "write_disabled" }); return; }
@@ -1042,6 +1054,7 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
         : operation === "work" ? work(store, scope, request)
           : operation === "issue" ? issueWork(store, scope, id)
             : operation === "wick-read" ? wickRead(store, scope, id, request)
+            : operation.startsWith("dashboard/") ? dashboardOperation(store, operation.slice(10), request)
             : operation === "wick-checkout" ? resolveWickCheckout(store, request.project)
             : /^wick-(scan|begin|finish)$/.test(operation)
               ? withStoreLockTimeout(store, () => reconcileWickLocked(store, operation.slice(5), request), 3)

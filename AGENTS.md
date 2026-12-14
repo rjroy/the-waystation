@@ -26,6 +26,13 @@ cp -rf source dest          # NOT: cp -r source dest
 
 ## CI, Releases, and Deployment
 
+- **Agent scratch space:** For manual gates, release rehearsals, and native
+  Herdr/Wick checks, create a private `mktemp -d /tmp/opencode/ws-XXXXXXXX`
+  directory. Keep copies, logs, disposable profiles, and nested fixtures
+  inside it, never under `~` or `~/.cache`. Point `HOME`, `TMPDIR` and
+  XDG profile paths into it for sandboxed processes. Register cleanup
+  immediately with a trap or `finally`, and verify removal on failure too.
+  Do not remove other sessions' directories.
 - **CI:** Run `node scripts/waystation-test.mjs` for the focused local gate.
   [CI](.github/workflows/ci.yml) runs it on pull requests and pushes to
   `master`, then builds the release archive and smoke-tests it with the
@@ -41,6 +48,9 @@ cp -rf source dest          # NOT: cp -r source dest
   orchestration must call the installer, not duplicate it. Use disposable
   environments for development and CI. Do not deploy to `gsai` or change
   live services or ingress as part of a test, merge, or release.
+- **Remote Herdr clients:** Follow the [hc upgrade procedure](docs/herdr-remote-upgrades.md).
+  Use the connected machine, stage before publishing, and never roll back
+  solely because Herdr rewrites its own layout state.
 
 <!-- BEGIN WAYSTATION INTEGRATION v:2 -->
 ## Waystation

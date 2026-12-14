@@ -1,6 +1,6 @@
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
-import { closeOverlay, layout, openOverlay, window } from "herdr";
+import { closeOverlay, layout, machines, openOverlay, panes, run, spaces, window } from "herdr";
 import { cachedProjectIcons } from "./cached-icons.js";
 import { displayProjectName, layoutService, projectName, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
@@ -10,6 +10,8 @@ import { wickClient } from "./wick-cli.js";
 
 const BLOCK = "wick";
 const TITLE = "What's next?";
+const DASHBOARD_MOD = "wick-dashboard";
+const DASHBOARD_TITLE = "Wick Dashboard";
 const DEFAULT_HEIGHT = 132;
 const PREVIEW_HEIGHT = 42;
 const LIST_BOTTOM = 4;
@@ -27,6 +29,20 @@ const active = () => {
   const win = window();
   return supportedPlatform(win?.platform) && win.active !== false && win.visible !== false;
 };
+
+function readySpace() {
+  const space = spaces().find(space => space.active);
+  return space && machines().some(slot => slot.name === space.machine && slot.layout === "ready") ? space : null;
+}
+
+function openDashboard() {
+  const space = readySpace();
+  if (!space) return;
+  const dashboardTabs = new Set(panes().filter(pane => pane.mod === DASHBOARD_MOD).map(pane => pane.tab));
+  const tab = space.tabs.find(tab => dashboardTabs.has(tab.id));
+  if (tab) run("tab.select", { id: tab.id });
+  else run("tab.new", { name: DASHBOARD_TITLE, space: space.id, mod: DASHBOARD_MOD });
+}
 
 function button(t, id, label, onClick) {
   return Button.new(id).flex().flex_none().min_w(0).items_center().h(26).rounded(6)
@@ -177,15 +193,20 @@ export class WickSidebar {
     const scope = this.scope && this.current(this.scope) ? this.scope : null;
     const label = `${collapsed ? "Expand" : "Collapse"} ${TITLE}`;
     const enabled = !collapsed || Boolean(scope) && this.height.canExpand(block);
-    const header = button(t, "wick-fold", label, cx => this.toggle(cx)).h(26).w_full()
-      .p(0).px(narrow ? 0 : 7).gap(narrow ? 3 : 7).justify_center()
+    const header = button(t, "wick-fold", label, cx => this.toggle(cx)).flex_1()
+      .p(0).px(narrow ? 0 : 7).gap(7).justify_center()
       .disabled(!enabled).tab_stop(enabled)
       .tooltip(enabled ? label : !scope ? "Recommendations aren’t enabled on this device." : "The layout leaves no room for recommendations.")
-      .child(sectionIcon("compass-star", t.ansi3, narrow ? 14 : 16))
-      .when(!narrow, el => el.child(sectionTitle(t, TITLE)))
+      .when(!narrow, el => el.child(sectionIcon("compass-star", t.ansi3)).child(sectionTitle(t, TITLE)))
       .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
+    const dashboardEnabled = readySpace() !== null;
+    const dashboard = button(t, "wick-open-dashboard", DASHBOARD_TITLE, openDashboard)
+      .p(0).w(narrow ? 22 : 26).justify_center()
+      .disabled(!dashboardEnabled).tab_stop(dashboardEnabled)
+      .tooltip(dashboardEnabled ? DASHBOARD_TITLE : "Wick Dashboard needs a ready space.")
+      .child(sectionIcon("wick-dashboard", t.foreground, 18));
     const panel = v_flex().size_full().min_h(0).bg(t.chrome)
-      .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center().child(header));
+      .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center().child(header).child(dashboard));
     if (collapsed) return panel;
 
     const list = v_flex().id("wick-previews").flex_1().min_h(0)

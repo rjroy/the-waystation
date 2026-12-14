@@ -10,6 +10,7 @@ const tests = [
   "tests/installer-fresh-plan.test.mjs",
   "tests/installer-fresh.test.mjs",
   "tests/installer-herdr.test.mjs",
+  "tests/herdr-remote.test.mjs",
   "tests/installer-runtime.test.mjs",
   "tests/herdr-identity.test.mjs",
   "tests/release-artifact.test.mjs",
@@ -24,6 +25,12 @@ const tests = [
   "tests/service-plugin-knowledge-host.test.mjs",
   "tests/service-plugin-knowledge-read.test.mjs",
   "tests/wick-opencode.test.mjs",
+  "tests/wick-dashboard-runner.test.mjs",
+  "tests/wick-dashboard-binding.test.mjs",
+  "tests/wick-dashboard-service.test.mjs",
+  "tests/wick-dashboard-daemon.test.mjs",
+  "tests/wick-dashboard-adapter.test.mjs",
+  "tests/wick-dashboard-packaging.test.mjs",
   "tests/issue-cli.test.mjs",
   "tests/observation-cli.test.mjs",
   "tests/observation-cli-service.test.mjs",
@@ -31,6 +38,7 @@ const tests = [
   "tests/creation-service.test.mjs",
   "tests/herdr-adapter.test.mjs",
   "herdr/tests/waystation-sidebar.test.mjs",
+  "herdr/tests/wick-dashboard.test.mjs",
 ];
 
 function run() {

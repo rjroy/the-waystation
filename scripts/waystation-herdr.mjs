@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { cleanAbsolute, PlanError, validClientService } from "./waystation-install.mjs";
 
-const layoutPath = "layouts/waystation.json";
+export const layoutPath = "layouts/waystation.json";
 const modFiles = {
   "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
@@ -15,10 +15,12 @@ const modFiles = {
     "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
+    "icons/wick-dashboard.svg",
   ],
+  "wick-dashboard": [],
 };
-const managedMods = Object.entries(modFiles).flatMap(([mod, files]) =>
-  ["mod.json", "main.js", ...files].map((file) => `mods/${mod}/${file}`));
+export const managedMods = Object.freeze(Object.entries(modFiles).flatMap(([mod, files]) =>
+  ["mod.json", "main.js", ...files].map((file) => `mods/${mod}/${file}`)));
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const artifactError = "artifact_incompatible";
 const targetError = "target_drift";
@@ -96,6 +98,24 @@ function parseLayout(image, path, code) {
   }
 }
 
+const dashboardObserverId = "wick-dashboard-observer";
+const isDashboardObserver = node =>
+  node.content?.mod === "wick-dashboard" && node.content.props?.observer === true;
+const visible = node => !Object.hasOwn(node, "hidden") || node.hidden === false;
+
+function dashboardSpacer(nodes, root) {
+  const work = nodes.filter(({ node }) => node.id === "work");
+  const bottom = nodes.filter(({ node }) => node.id === "work-bottom");
+  if (root.type !== "row" || !visible(root) || work.length !== 1 || bottom.length !== 1) return null;
+  const column = work[0].node;
+  const row = bottom[0].node;
+  if (work[0].parent !== root || column.type !== "column" || !visible(column) ||
+      bottom[0].parent !== column || row.type !== "row" || !visible(row) ||
+      !isDeepStrictEqual(row.size, { px: 8 }) || !Array.isArray(row.children) ||
+      Object.keys(row).some(key => !["id", "type", "size", "hidden", "children"].includes(key))) return null;
+  return row;
+}
+
 function layoutAnchors(layout, path, code, packaged) {
   const nodes = [];
   const pending = [{ node: layout, parent: null }];
@@ -157,7 +177,15 @@ function layoutAnchors(layout, path, code, packaged) {
       fail(code, path, "Expected weighted upper sidebar sections and independently resizable fixed Observations and Wick blocks.");
     }
   }
-  return { spaces, wick, upper, list, insertAt, group, groupAt };
+  const spacer = dashboardSpacer(nodes, layout);
+  const observers = nodes.filter(({ node }) => node.id === dashboardObserverId || isDashboardObserver(node));
+  const observer = observers.length === 1 && observers[0].parent === spacer &&
+    spacer?.children.length === 1 && observers[0].node.id === dashboardObserverId &&
+    observers[0].node.type === "block" && visible(observers[0].node) &&
+    isDeepStrictEqual(observers[0].node.content, { mod: "wick-dashboard", props: { observer: true } }) ?
+    observers[0].node : null;
+  return { spaces, wick, upper, list, insertAt, group, groupAt, observer,
+    emptyDashboardSpacer: !observers.length && spacer?.children.length === 0 ? spacer : null };
 }
 
 function addChange(changes, path, before, source, nextBytes = source.bytes) {
@@ -180,30 +208,19 @@ function configureClient(props, service, path) {
   return true;
 }
 
-export function planHerdr({ artifact, herdrHome, waystationService }) {
-  if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
-  if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
-  if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
-    fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
-  }
-  if (waystationService !== undefined &&
-      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
-        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
-        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
-    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
-  }
+export function installedHerdrRouting(bytes, path) {
+  const layout = parseLayout({ bytes }, path, targetError);
+  return layoutAnchors(layout, path, targetError, false).spaces.content.props.waystationService;
+}
 
-  const payload = join(artifact, "herdr");
-  const sourcePath = join(payload, layoutPath);
-  const path = join(herdrHome, layoutPath);
-  const source = managedFile(sourcePath);
-  const before = managedFile(path, herdrHome);
-  const packaged = parseLayout(source, sourcePath, artifactError);
+// The caller inspects files and validates routing for its own platform.
+export function planHerdrLayout({ source, sourcePath, before, path, waystationService }) {
+  const packaged = parseLayout({ bytes: source }, sourcePath, artifactError);
   const packagedAnchors = layoutAnchors(packaged, sourcePath, artifactError, true);
   if ([...legacyRouting, "waystationService"].some((key) => Object.hasOwn(packagedAnchors.spaces.content.props, key))) {
     fail(artifactError, sourcePath, "A packaged Herdr profile must not seed host-specific routing.");
   }
-  const layout = before ? parseLayout(before, path, targetError) : packaged;
+  const layout = before ? parseLayout({ bytes: before }, path, targetError) : packaged;
   const anchors = before ? layoutAnchors(layout, path, targetError, false) : packagedAnchors;
   let edited = configureClient(anchors.spaces.content.props, waystationService, path);
   const spaceMarks = packaged.options?.space_marks;
@@ -226,15 +243,37 @@ export function planHerdr({ artifact, herdrHome, waystationService }) {
     anchors.list.children.splice(anchors.groupAt, anchors.group.length, upper);
     edited = true;
   }
+  if (anchors.emptyDashboardSpacer && packagedAnchors.observer) {
+    anchors.emptyDashboardSpacer.children.push(packagedAnchors.observer);
+    edited = true;
+  }
 
+  return edited ? Buffer.from(`${JSON.stringify(layout, null, 2)}\n`).toString("base64") : (before ?? source);
+}
+
+export function planHerdr({ artifact, herdrHome, waystationService }) {
+  if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
+  if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
+  if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
+    fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
+  }
+  if (waystationService !== undefined &&
+      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
+        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
+        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
+    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
+  }
+  const payload = join(artifact, "herdr");
+  const sourcePath = join(payload, layoutPath);
+  const path = join(herdrHome, layoutPath);
+  const source = managedFile(sourcePath);
+  const before = managedFile(path, herdrHome);
+  const nextBytes = planHerdrLayout({ source: source.bytes, sourcePath, before: before?.bytes, path, waystationService });
   const changes = [];
   for (const modFile of managedMods) {
     const targetPath = join(herdrHome, modFile);
     addChange(changes, targetPath, managedFile(targetPath, herdrHome), managedFile(join(payload, modFile)));
   }
-  const nextBytes = edited
-    ? Buffer.from(`${JSON.stringify(layout, null, 2)}\n`).toString("base64")
-    : (before ?? source).bytes;
   addChange(changes, path, before, source, nextBytes);
   return { changes };
 }
