@@ -1,77 +1,224 @@
-# Updating a Waystation client over `hc`
+# Upgrade a remote Waystation Herdr client
 
-Use this procedure for an installed Herdr profile on an explicitly authorized
-remote machine. The goal is **one visible cutover, none on a no-op**. The
-watched profile is not a staging area. Never switch layouts, restart the app,
-or close terminals to make an upgrade pass.
+Use this runbook for an explicitly authorized upgrade of an existing Herdr
+desktop over its `hc` connection. It does not install Herdr or change the
+Waystation daemon, store, HTTPS ingress, CLI, or OpenCode. Do not switch
+layouts, restart the desktop, or close terminals to make an upgrade pass.
 
-## Discover and plan without touching the live profile
+## Confirm the target and stage the release
 
-1. Run `hc --skill`, then `hc machine ls`. Match the requested machine to
-   a connected target. Use that connection, not a guessed SSH user. For example:
+- Run the updater from a trusted Waystation checkout on Linux with the
+  [release tooling's Node.js version](waystation-release.md#run-the-ci-gates-locally)
+  and `hc` on `PATH`. Run `hc --skill`, then `hc machine ls`. Match the
+  authorized machine by exact name or ID. The updater requires one
+  unambiguous, connected match and uses that connection, not a separate SSH
+  login. `hc` may show a target such as `user@192.0.2.44`; use the name or
+  ID for `--machine`. The remote Node process identifies its own platform.
+- The target must be native Linux or native Windows, with native `node`,
+  `herdr-app`, and `hc` on the remote execution account's `PATH`, not shell
+  aliases or Windows `.cmd` wrappers. Confirm that account is the
+  interactive desktop user and can see the running desktop. Read the
+  profile's `AGENTS.md` and local notes. Check `herdr-app status` for the
+  intended profile: layout `waystation` and no load errors. Both
+  `herdr-app ls` and `hc ls --json` must return valid desktop inventories
+  from that account. If the desktop is not visible, stop; do not launch
+  another instance.
+- Use the actual target profile path. If `--profile` is omitted, the updater
+  uses the target's `HERDR_APP_HOME`, then `.config/herdr-app` under the
+  target user's home. Prefer an explicit absolute path for all four
+  commands. On Windows use a local drive path such as
+  `C:\Users\operator\.config\herdr-app`, not a UNC share or a WSL path.
+  Profile and managed directories must be real directories, not links or
+  junctions; managed files must be regular files without hard links. On
+  Linux the desktop account must own the managed directories and files, and
+  they must not be group- or world-writable. On Windows restrict access
+  through filesystem permissions; the updater does not check Windows access
+  rules. The profile must not overlap `~/.waystation-herdr-remote` on the
+  target, where the updater keeps private releases, receipts, and backups.
+- The installed `layouts/waystation.json` must already have a Waystation
+  service configured in the Spaces block: an HTTPS origin (no credentials,
+  path other than `/`, query, or fragment), an absolute native Node
+  executable named `node`, `nodejs`, or `node.exe`, and one absolute adapter
+  script argument. The target must be able to reach and trust that origin.
+  Keep the existing adapter and its dependencies at their original paths.
+  Before any managed write, a changing apply requires that adapter to
+  answer the read-only `projects.list` request at the configured origin.
+  It must return a project list, nonempty if a project is configured.
+  The old adapter does not need to support `dashboard.latest`. If it
+  cannot pass `projects.list`, stop; rollback would not be verifiable.
 
-   ```sh
-   hc exec --on gsspace -- hostname
-   hc exec --on gsspace -- whoami
-   hc exec --on gsspace -- herdr-app status
-   ```
+The automated tests use Linux fixtures with stand-ins for Herdr and `hc`;
+native Windows operation has not been verified. Do not test the updater
+or simulate failures on a live profile.
 
-   Verify the interactive user, actual profile, native Node and Herdr paths,
-   versions, selected layout and existing errors. Read the profile's `AGENTS.md`
-   and local notes. If the command cannot see the desktop instance, stop and
-   resolve the context rather than launching a second instance.
-2. Pin one verified release and checksum. Identify the installed release and
-   rollback receipt. Reuse the maintained updater; do not run a hardcoded
-   prior-release script or invent a replacement during cutover. On supported
-   Linux hosts use the [standalone installer](waystation-installer.md).
-   Windows is a **client**, not a target for the Linux service installer.
-   Use its shared `planHerdr` logic on a private Linux snapshot of the managed
-   profile, preserving the Windows executable and argument paths in the final
-   client plan. A single reusable `hc` command is tracked in `ws-x3m`.
-3. Record the exact managed file diff and preimage hashes, including absent
-   files. Check individual managed paths, not whole directory hashes or
-   directory absence. Herdr may create `gpui-kit.d.ts` and `jsconfig.json`
-   inside a new mod directory. Leave app-generated files in place, including
-   on rollback. Stop on unknown conflicts or unexpected links.
-   Review the layout as JSON. Preserve the HTTPS origin, project pin,
-   custom blocks and dimensions unless explicitly changing them. Never replace
-   an installed layout with the stock one. Keep the daemon, ingress, CLI and
-   OpenCode outside a client-only update.
-4. Stage the adapter and its dependencies in a versioned directory. Rehearse
-   the planned profile in isolation, run `herdr-app check` on changed mods,
-   and exercise a read-only request such as `dashboard.latest` with the
-   staged adapter on the target. Do not trigger generation. Re-plan against
-   the result: expect zero changes. Stop before publication on failure.
+Pin one release and verify its archive against the release checksum. Use
+the [standalone installer's staging procedure](waystation-installer.md#prepare-the-payload)
+on the Linux controller, not its host activation commands. If the release is
+not already staged, stage the verified, expanded `app/` and `herdr/` trees
+from that release:
 
-## Publish once and verify
+```sh
+artifact='/absolute/releases/waystation-REPLACE_WITH_VERSION'
+node scripts/waystation-install.mjs stage \
+  --artifact /absolute/path/to/verified-expanded-release \
+  --destination "$artifact"
+```
 
-- Keep a private recovery receipt outside watched folders. Record release,
-  machine, profile, managed before/after hashes, backups and verification
-  results. Check for concurrent deployments and recheck preimages immediately
-  before writing. Leave identical files alone.
-- Install new dependencies, icons and complete mod folders before code that
-  uses them. Atomically replace each changed file on its own filesystem.
-  Publish the layout **last**, only when its planned content changes.
-- **Herdr owns `layouts/.state/`, window state and sessions.** Never publish
-  or restore these files. Herdr can rewrite them during hot reload. A changed
-  hash is not an installation failure. Compare the selected layout, settings
-  and existing terminal/session identities before and after instead.
-- Allow a bounded reload interval. Verify managed hashes, native status,
-  preserved user settings and sessions, and a read through the installed
-  adapter. After a lost acknowledgment, inspect the receipt and target first.
-  Do not replay an apply to find out whether it succeeded.
-- Stop and report unexplained user-visible changes. For a confirmed deployment
-  failure, roll back only files this transaction changed and that still match
-  its published hashes. Refuse to overwrite intervening edits. Verify recovery;
-  do not automatically apply again. Clean up private scratch, retaining the
-  receipt, backups and referenced releases.
+Keep that staged directory unchanged. `--artifact` is its absolute Linux
+path, not a tarball, a symlink, or a path on the desktop. The updater reads
+only the packaged layout, listed mod files and assets, the package version,
+and the adapter and its approved local imports. It does not copy
+`node_modules`. Limits are 99 managed files, 8 MiB per file, and 24 MiB for
+the changed-file transfer before compression, including encoding overhead.
 
-## Regression check for every updater
+## Plan, approve, and apply
 
-In a disposable profile, start with only Herdr-generated editor files in the
-target mod directory. Simulate Herdr rewriting `layouts/.state/waystation.json`
-between publication and verification. Assert preserved editor files, one layout publication, no
-rollback, preserved terminals and settings, and zero writes on a second run.
-Also test an interrupted acknowledgment, a concurrent managed edit and a
-broken mod. Only the last case should require restoring an unchanged, known
-bad publication.
+Set the machine and native profile below, and set `artifact` to your staged
+release path. Run only one upgrade or recovery at a time. Pause other
+writers to the managed files, including dotfiles deployment and manual edits.
+
+```sh
+machine='REPLACE_WITH_CONNECTED_MACHINE_NAME_OR_ID'
+profile='/absolute/target/path/to/herdr-app'
+# Windows example: profile='C:\Users\operator\.config\herdr-app'
+node scripts/waystation-herdr-remote.mjs plan \
+  --machine "$machine" --profile "$profile" --artifact "$artifact"
+```
+
+`plan` is read-only. Its JSON lists `changes` (native paths and SHA-256
+hashes before and after; `null` means absent), `digest`, and `receipt`. It
+does not show a text diff or check desktop health. Review the paths and
+hashes against the intended release and profile. **Save the receipt ID
+before apply.** It is the same string as the approval digest. Planning does
+not create the receipt file. If `changes` is empty, there is no update to apply.
+Stop on unexpected paths, layout structure, or file conflicts.
+
+After explicit approval of that exact plan, copy the two values:
+
+```sh
+digest='REPLACE_WITH_PLAN_DIGEST'
+receipt='REPLACE_WITH_PLAN_RECEIPT'
+node scripts/waystation-herdr-remote.mjs apply \
+  --machine "$machine" --profile "$profile" --artifact "$artifact" \
+  --approve "$digest"
+```
+
+Apply recalculates the plan and rejects the approval if the target,
+client payload, managed hashes, or approved Linux file permissions
+changed. It records the desktop baseline and checks the previous adapter,
+then runs `herdr-app check` on changed mods and a read-only
+`dashboard.latest` through the candidate adapter in private scratch
+outside the watched profile.
+
+After backing up changed files, apply replaces them one at a time.
+Adapter imports precede its entry point, assets precede code, and the
+Wick icon and complete dashboard mod (including its manifest) precede the
+Creations sidebar that uses them. The layout is replaced once, last, and
+only if changed. Apply merges the installed layout rather than copying
+the stock one. It preserves the HTTPS origin, optional project, and
+unrelated local blocks and sizes.
+
+**Herdr owns** `layouts/.state/`, window and session state, and generated
+editor files such as `gpui-kit.d.ts` and `jsconfig.json`. The updater never
+publishes or restores them. A rewrite of Herdr's layout state is not a
+failure. The updater checks `settings.json` without changing it.
+
+## Verify and recover
+
+```sh
+node scripts/waystation-herdr-remote.mjs verify \
+  --machine "$machine" --profile "$profile" --receipt "$receipt"
+```
+
+Commands print JSON on success and exit nonzero on rejection. Successful
+apply and verify report `phase: "verified"`; verify after rollback
+reports `phase: "rolled-back"`. Verify does not write or advance the
+receipt. It checks managed hashes and, on Linux, file permissions. After
+publication, apply allows a short reload interval. The updater samples
+`herdr-app status` up to five times, waiting 400 ms after a sample with
+errors before trying again. Each sample must report layout `waystation`;
+only errors on all five count as repeated load errors. A status command
+failure is not a load error.
+
+Apply and verify also check unchanged `settings.json` and the continued
+presence of each original space, tab, and terminal listed by `herdr-app ls`
+and each original live terminal address still marked `live` in `hc ls --json`.
+A replacement terminal does not count. Unrecognized inventories fail
+the check. A read-only `dashboard.latest` confirms the installed adapter
+responds; it need not find a dashboard. These checks do not prove rendered
+UI behavior or uninterrupted terminal processes. Native commands have a
+10-second timeout and each `hc` worker request has a 120-second timeout.
+
+**If an apply or rollback reply is lost, run `verify` with the saved
+receipt. Do not reapply or roll back to find out what happened.** A
+successful verification is enough; a receipt still marked `publishing`
+does not by itself mean the write was incomplete. If verify cannot
+establish the result, inspect the desktop, managed files, and any reported
+transfer directory. A missing receipt or held lock does not prove nothing
+was written. Look for
+`~/.waystation-herdr-remote/<profile-hash>/receipts/<receipt>/receipt.json`
+on the target, with backups in the same directory. Keep them private and
+do not edit them. The updater checks that the receipt matches this
+connection and the approved plan, including write order, original
+hashes, permissions, and the recorded progress.
+
+### Roll back after a confirmed failure
+
+Rollback requires separate authorization. It can recover either:
+
+- **A confirmed partial publication.** A `publishing` receipt records
+  completed writes and the next write in progress. Rollback checks the
+  files and can include that last rename even if the worker stopped before
+  recording its completion. It restores only the files proven to have
+  been written at the start of the approved write order. All remaining
+  managed files must still match their original state.
+- **A complete publication with repeated native load errors.** If all
+  changes landed, even if the receipt still says `publishing`, rollback
+  requires errors on all five status samples. A lost reply alone, failed
+  adapter read, or changed selected layout does not qualify.
+
+In both cases rollback refuses changed settings, missing session
+identities, managed-file drift, or invalid backups. It undoes completed
+writes in reverse order, restoring the layout and sidebar, if changed,
+before reverting their dependencies. The candidate adapter's imports go
+last. It removes a file only if this publication created it and the file
+still matches the plan.
+
+If `verify` reports an interrupted rollback (receipt phase `rolling-back`
+or `rollback-interrupted`), inspect the receipt. To resume the authorized
+rollback, rerun `rollback` with the same receipt. The updater checks
+every managed file against the recorded progress, including whether the
+last pending restore already happened. It continues from there without
+requiring new load errors. If the files or backups do not match, stop for
+manual review.
+
+```sh
+node scripts/waystation-herdr-remote.mjs rollback \
+  --machine "$machine" --profile "$profile" --receipt "$receipt"
+```
+
+After rollback, run `verify` again with the same receipt. Recovery checks
+the restored files and desktop, then uses `projects.list` through the
+restored adapter, not `dashboard.latest`.
+
+### Handle abandoned locks and new attempts
+
+A later authorized apply or rollback can reclaim a lock only after its
+recorded worker has exited. For a receipt marked `publishing`, `published`,
+or `verified`, the updater must confirm that every planned write landed
+and the publication passes the normal health checks. This includes a
+final rename that landed before its completion was recorded. For a
+`rolled-back` receipt, it must verify the restored files, desktop, and
+previous adapter. Rollback can also reclaim the lock for its own
+incomplete receipt, then check that recovery is safe.
+
+`verify` is read-only: it does not reclaim the lock or advance the receipt,
+even when it reports a healthy publication. Do not replay apply just to
+clear a lock. If the updater refuses a lock, stop. Do not remove it manually
+or clean up scratch while a worker may still be running.
+
+After a verified rollback, run `plan` again before another attempt, even
+for the same staged release. Get explicit approval for the new digest and
+save the new receipt ID before `apply`. The file changes may be identical,
+but the old approval cannot be reused. Keep the old receipt, backups, and
+referenced releases intact.

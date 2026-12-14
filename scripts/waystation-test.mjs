@@ -10,6 +10,7 @@ const tests = [
   "tests/installer-fresh-plan.test.mjs",
   "tests/installer-fresh.test.mjs",
   "tests/installer-herdr.test.mjs",
+  "tests/herdr-remote.test.mjs",
   "tests/installer-runtime.test.mjs",
   "tests/herdr-identity.test.mjs",
   "tests/release-artifact.test.mjs",

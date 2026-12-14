@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { cleanAbsolute, PlanError, validClientService } from "./waystation-install.mjs";
 
-const layoutPath = "layouts/waystation.json";
+export const layoutPath = "layouts/waystation.json";
 const modFiles = {
   "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
@@ -19,8 +19,8 @@ const modFiles = {
   ],
   "wick-dashboard": [],
 };
-const managedMods = Object.entries(modFiles).flatMap(([mod, files]) =>
-  ["mod.json", "main.js", ...files].map((file) => `mods/${mod}/${file}`));
+export const managedMods = Object.freeze(Object.entries(modFiles).flatMap(([mod, files]) =>
+  ["mod.json", "main.js", ...files].map((file) => `mods/${mod}/${file}`)));
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const artifactError = "artifact_incompatible";
 const targetError = "target_drift";
@@ -208,30 +208,19 @@ function configureClient(props, service, path) {
   return true;
 }
 
-export function planHerdr({ artifact, herdrHome, waystationService }) {
-  if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
-  if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
-  if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
-    fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
-  }
-  if (waystationService !== undefined &&
-      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
-        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
-        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
-    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
-  }
+export function installedHerdrRouting(bytes, path) {
+  const layout = parseLayout({ bytes }, path, targetError);
+  return layoutAnchors(layout, path, targetError, false).spaces.content.props.waystationService;
+}
 
-  const payload = join(artifact, "herdr");
-  const sourcePath = join(payload, layoutPath);
-  const path = join(herdrHome, layoutPath);
-  const source = managedFile(sourcePath);
-  const before = managedFile(path, herdrHome);
-  const packaged = parseLayout(source, sourcePath, artifactError);
+// The caller inspects files and validates routing for its own platform.
+export function planHerdrLayout({ source, sourcePath, before, path, waystationService }) {
+  const packaged = parseLayout({ bytes: source }, sourcePath, artifactError);
   const packagedAnchors = layoutAnchors(packaged, sourcePath, artifactError, true);
   if ([...legacyRouting, "waystationService"].some((key) => Object.hasOwn(packagedAnchors.spaces.content.props, key))) {
     fail(artifactError, sourcePath, "A packaged Herdr profile must not seed host-specific routing.");
   }
-  const layout = before ? parseLayout(before, path, targetError) : packaged;
+  const layout = before ? parseLayout({ bytes: before }, path, targetError) : packaged;
   const anchors = before ? layoutAnchors(layout, path, targetError, false) : packagedAnchors;
   let edited = configureClient(anchors.spaces.content.props, waystationService, path);
   const spaceMarks = packaged.options?.space_marks;
@@ -259,14 +248,32 @@ export function planHerdr({ artifact, herdrHome, waystationService }) {
     edited = true;
   }
 
+  return edited ? Buffer.from(`${JSON.stringify(layout, null, 2)}\n`).toString("base64") : (before ?? source);
+}
+
+export function planHerdr({ artifact, herdrHome, waystationService }) {
+  if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
+  if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
+  if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
+    fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
+  }
+  if (waystationService !== undefined &&
+      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
+        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
+        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
+    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
+  }
+  const payload = join(artifact, "herdr");
+  const sourcePath = join(payload, layoutPath);
+  const path = join(herdrHome, layoutPath);
+  const source = managedFile(sourcePath);
+  const before = managedFile(path, herdrHome);
+  const nextBytes = planHerdrLayout({ source: source.bytes, sourcePath, before: before?.bytes, path, waystationService });
   const changes = [];
   for (const modFile of managedMods) {
     const targetPath = join(herdrHome, modFile);
     addChange(changes, targetPath, managedFile(targetPath, herdrHome), managedFile(join(payload, modFile)));
   }
-  const nextBytes = edited
-    ? Buffer.from(`${JSON.stringify(layout, null, 2)}\n`).toString("base64")
-    : (before ?? source).bytes;
   addChange(changes, path, before, source, nextBytes);
   return { changes };
 }
