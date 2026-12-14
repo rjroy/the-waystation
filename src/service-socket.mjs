@@ -702,7 +702,7 @@ export async function startService({
   const wickConfig = wickOptions(wick, ({ project }) => wickPool.run("wick-checkout", undefined, undefined, { project }).promise);
   const wickPool = wickConfig ? workers(store) : null;
   const pool = workers(store, foregroundPendingLimit);
-  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null);
+  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null, workers(store));
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
   // A stale guard is deliberately not removed automatically.
@@ -1011,6 +1011,7 @@ export async function startService({
     }
     chmodSync(socket, 0o600);
     if (signal?.aborted) throw new Error("Service startup cancelled");
+    dashboardHandler.startRetention();
     if (wickConfig) {
       wickWorker = startWickWorker(store, wickConfig, (operation, request) =>
         wickPool.run(`wick-${operation}`, undefined, undefined, request).promise);

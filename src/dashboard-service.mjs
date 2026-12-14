@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
 import { dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
 import { validInvestigation } from "./dashboard-investigation.mjs";
-import { openDashboardLock } from "./dashboard-store.mjs";
+import { hasDashboardArchive, openDashboardLock } from "./dashboard-store.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { defaultWickModel } from "./wick-worker.mjs";
 
@@ -17,6 +17,8 @@ const denied = { status: 403, body: { error: "investigation_unavailable" } };
 const exhausted = { status: 429, body: { error: "investigation_limit" } };
 const cleanupBudgetMs = 3000;
 const shutdownBudgetMs = cleanupBudgetMs + 500;
+const retentionPollMs = 60_000;
+const retentionRescanMs = 60 * retentionPollMs;
 
 function validRequest(operation, input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
@@ -68,17 +70,60 @@ function validateOptions(options) {
   }
 }
 
-export function dashboardService(store, options, pool, background) {
+export function dashboardService(store, options, pool, background, maintenance) {
   validateOptions(options);
   const { runner, clock = Date.now, cancel, model = defaultWickModel, freshnessMs = 3_600_000 } = options ?? {};
   const enabled = !!runner;
   const shutdown = new AbortController();
   let active;
+  let retentionTimer;
+  let scannedUntil = 0;
+  let publicationDueAt = Infinity;
+  let retentionRound;
 
   function perform(operation, input, { worker = pool, fd, ...fields } = {}) {
     const now = options?.clock ? clock() : undefined;
     if (now !== undefined && (!Number.isSafeInteger(now) || now < 0)) throw new Error("Invalid dashboard clock");
     return worker.run(`dashboard/${operation}`, undefined, undefined, { input, now, enabled, ...fields }, undefined, fd);
+  }
+
+  function scheduleRetention(delayMs) {
+    if (shutdown.signal.aborted) return;
+    retentionTimer = setTimeout(() => { void sweepInBackground(); }, delayMs);
+    retentionTimer.unref();
+  }
+
+  async function sweepInBackground() {
+    let delayMs = retentionPollMs;
+    try {
+      if (shutdown.signal.aborted) return;
+      if (!retentionRound) {
+        const startedAt = clock();
+        if (startedAt < Math.min(scannedUntil, publicationDueAt) || !hasDashboardArchive(store)) return;
+        publicationDueAt = Infinity;
+        retentionRound = { after: null, nextAt: startedAt + retentionRescanMs, incomplete: false };
+      }
+      const round = retentionRound;
+      const result = await perform("prune", {}, {
+        worker: maintenance, after: round.after, reportFailures: true,
+      }).promise;
+      if (result.failed) log("retention_unavailable", { scope: result.lineage });
+      if (result.removed) log("retention_pruned", { scope: result.lineage, editions: result.removed });
+      round.nextAt = Math.min(round.nextAt, result.nextAt ?? Infinity);
+      round.incomplete ||= !!result.incomplete;
+      if (result.more) {
+        round.after = result.lineage;
+        delayMs = 100;
+      } else {
+        scannedUntil = round.incomplete ? 0 : round.nextAt;
+        retentionRound = undefined;
+        if (round.incomplete) delayMs = 100;
+      }
+    } catch {
+      retentionRound = undefined;
+      scannedUntil = 0;
+      if (!shutdown.signal.aborted) log("retention_unavailable", {});
+    } finally { scheduleRetention(delayMs); }
   }
 
   async function confirm(runId, binding, interruptedAttempt) {
@@ -227,10 +272,12 @@ export function dashboardService(store, options, pool, background) {
       const result = await perform("finish", input, {
         ...fields, cleanup, ...(!signal.aborted && clock() < deadline ? publication : {}),
       }).promise;
+      publicationDueAt = Math.min(publicationDueAt, result.retentionDueAt ?? Infinity);
       log(result.status, { runId, editionId: result.editionId, elapsedMs: Math.round(performance.now() - start) });
     } catch {
       // runs.json and the committed head, not a lost worker acknowledgment,
       // determine the outcome on the next request.
+      if (stage === "publication") publicationDueAt = 0;
       log("unconfirmed", { runId, stage });
     } finally {
       clearTimeout(timeout);
@@ -301,6 +348,14 @@ export function dashboardService(store, options, pool, background) {
   }
 
   return {
+    startRetention() {
+      try {
+        scheduleRetention(hasDashboardArchive(store) ? 100 : retentionPollMs);
+      } catch {
+        log("retention_unavailable", {});
+        scheduleRetention(retentionPollMs);
+      }
+    },
     async handle(operation, input, response) {
       if (!validRequest(operation, input)) return { status: 400, body: { error: "invalid_request" } };
       if (shutdown.signal.aborted) return unavailable;
@@ -318,6 +373,8 @@ export function dashboardService(store, options, pool, background) {
     stop() {
       if (shutdown.signal.aborted) return;
       shutdown.abort();
+      clearTimeout(retentionTimer);
+      maintenance.stop();
       if (!active) {
         background?.stop();
         return;

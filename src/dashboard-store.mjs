@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
   renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -14,12 +14,15 @@ import { readStoreEpoch, withStoreLockTimeout } from "./store-init.mjs";
 import { projectRecords } from "./work-query.mjs";
 
 const minute = 60_000;
+const archiveLifetime = 7 * 24 * 60 * minute;
+const pruneBatch = 64;
 const maxBytes = 1024 * 1024;
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const hash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const uuid = (value) => typeof value === "string" && uuidPattern.test(value);
 const now = (request) => request.now ?? Date.now();
 const directory = (store) => join(dirname(store), `.${basename(store)}.dashboard`);
+export const hasDashboardArchive = (store) => privateDirectory(directory(store), false);
 const invalid = () => { throw new Error("Invalid dashboard state"); };
 const missing = { status: 404, body: { error: "project_unregistered" } };
 
@@ -130,18 +133,45 @@ function head(dir, lineage) {
   const entry = read(dir, `head-${lineage}.json`);
   if (entry !== null && (!uuid(entry.id) || !uuid(entry.runId) || !hash(entry.key) ||
       !Number.isSafeInteger(entry.publishedAt))) invalid();
+  if (entry?.retention !== undefined) {
+    const { links, pending } = entry.retention ?? {};
+    if (!links || typeof links !== "object" || Array.isArray(links) || !Array.isArray(pending)) invalid();
+    if (Object.hasOwn(entry.retention, "nextAt") && entry.retention.nextAt !== null &&
+        !Number.isSafeInteger(entry.retention.nextAt)) invalid();
+    for (const [from, edge] of Object.entries(links)) {
+      if (!uuid(from) || !Array.isArray(edge) || edge.length !== 2 || !uuid(edge[0]) ||
+          !(edge[1] === null || uuid(edge[1])) || from === edge[0] ||
+          from === edge[1] || edge[0] === edge[1]) invalid();
+    }
+    const ids = new Set();
+    for (const item of pending) {
+      if (!Array.isArray(item) || item.length !== 2 || !uuid(item[0]) ||
+          !Number.isSafeInteger(item[1]) || ids.has(item[0])) invalid();
+      ids.add(item[0]);
+    }
+  }
   return entry;
 }
 
-function bundle(view, id) {
+const editionFile = (id) => `edition-${id}.json`;
+
+function readBundle(dir, lineage, id, allowMissing = false) {
   if (!uuid(id)) invalid();
-  const saved = read(view.dir, `edition-${id}.json`);
+  const saved = read(dir, editionFile(id));
+  if (saved === null && allowMissing) return null;
   const edition = saved?.edition;
-  if (saved?.lineage !== view.lineage || edition?.id !== id || !uuid(edition.runId) ||
+  if (saved?.lineage !== lineage || edition?.id !== id || !uuid(edition.runId) ||
       !(edition.previousEditionId === null || uuid(edition.previousEditionId)) ||
-      !Number.isSafeInteger(edition.publishedAt) ||
-      (view.scope.project === null ? edition.scope.project !== null :
-        resolveProjectId(view.projects, edition.scope.project) !== view.scope.project)) invalid();
+      !Number.isSafeInteger(edition.publishedAt) || Math.abs(edition.publishedAt) > 8.64e15 ||
+      !(edition.scope?.project === null || typeof edition.scope?.project === "string") ||
+      !Array.isArray(edition.scope.projects)) invalid();
+  return edition;
+}
+
+function bundle(view, id) {
+  const edition = readBundle(view.dir, view.lineage, id);
+  if (view.scope.project === null ? edition.scope.project !== null :
+    resolveProjectId(view.projects, edition.scope.project) !== view.scope.project) invalid();
   return edition;
 }
 
@@ -150,21 +180,214 @@ function validateEdition({ document, evidence, scope }) {
   validateDashboardDocument(document, evidence, { requireRefs: true, capturedProjects: scope.projects });
 }
 
-function replay(view, input, entry) {
+function previous(entry, edition) {
+  const link = entry.retention?.links[edition.id];
+  if (!link) return edition.previousEditionId;
+  if (link[0] !== edition.previousEditionId) invalid();
+  return link[1];
+}
+
+function deletionSeal(lineage, { links, pending }, cutoff) {
+  return digest([lineage, links, pending, cutoff]);
+}
+
+class RetentionWriteError extends Error {
+  constructor(cause) {
+    super("Dashboard retention could not write archive state", { cause });
+  }
+}
+
+function retentionWrite(action) {
+  try { return action(); }
+  catch (error) {
+    if (typeof error?.code === "string") throw new RetentionWriteError(error);
+    throw error;
+  }
+}
+
+function validateDeletion(lineage, entry) {
+  const { pending, links, deletion } = entry.retention;
+  if (!Number.isSafeInteger(deletion?.cutoff) || !pending.length || pending.length > pruneBatch ||
+      deletion.seal !== deletionSeal(lineage, entry.retention, deletion.cutoff)) invalid();
+  const boundaries = new Set([entry.id, ...Object.keys(links), ...Object.values(links).map((edge) => edge[1])]);
+  for (const [id, publishedAt] of pending) {
+    if (boundaries.has(id) || publishedAt >= deletion.cutoff) invalid();
+  }
+}
+
+function drainExpired(dir, lineage, entry) {
+  validateDeletion(lineage, entry);
+  const files = [];
+  for (const [id, publishedAt] of entry.retention.pending) {
+    const edition = readBundle(dir, lineage, id, true);
+    if (edition && edition.publishedAt !== publishedAt) invalid();
+    if (edition) files.push(editionFile(id));
+  }
+  // If the previous worker died after rename, the boundary may be visible
+  // but not durable yet. Sync it even when every pending file is already gone.
+  retentionWrite(() => {
+    syncDirectory(dir);
+    for (const file of files) unlinkSync(join(dir, file));
+    syncDirectory(dir);
+  });
+  entry.retention.pending = [];
+  delete entry.retention.deletion;
+  retentionWrite(() => replace(dir, `head-${lineage}.json`, entry));
+  return files.length;
+}
+
+function startScan(entry, time) {
+  return { phase: "verify", cutoff: time - archiveLifetime, cursor: entry.id,
+    root: [entry.id, entry.runId, entry.publishedAt], appendedDueAt: null,
+    checkpoint: entry.id, span: 0, power: 1, linksSeen: 0 };
+}
+
+function scanSeal(entry, state) {
+  return digest([entry.id, entry.retention.links, state]);
+}
+
+function savedScan(entry) {
+  if (entry.retention.scan === undefined) return null;
+  const { state, seal } = entry.retention.scan ?? {};
+  if (!state || seal !== scanSeal(entry, state) || !["verify", "prune"].includes(state.phase) ||
+      !uuid(state.cursor) || !Number.isSafeInteger(state.cutoff) ||
+      !Array.isArray(state.root) || state.root.length !== 3 || !uuid(state.root[0]) ||
+      !uuid(state.root[1]) || !Number.isSafeInteger(state.root[2]) ||
+      !(state.appendedDueAt === null || Number.isSafeInteger(state.appendedDueAt))) invalid();
+  return state;
+}
+
+function verifyBatch(dir, lineage, entry, scan) {
+  const { links } = entry.retention;
+  const skipped = new Set(Object.values(links).map((edge) => edge[0]));
+  const [rootId, rootRun, rootTime] = scan.root;
+  for (let count = 0; scan.cursor && count < pruneBatch; count++) {
+    const edition = readBundle(dir, lineage, scan.cursor);
+    if (skipped.has(edition.id) || (edition.id === rootId &&
+        (edition.runId !== rootRun || edition.publishedAt !== rootTime))) invalid();
+    if (links[edition.id]) scan.linksSeen++;
+    scan.cursor = previous(entry, edition);
+    // Brent's cycle detection can be resumed with constant-sized state.
+    if (scan.cursor === scan.checkpoint) invalid();
+    if (++scan.span === scan.power) {
+      scan.checkpoint = scan.cursor;
+      scan.power *= 2;
+      scan.span = 0;
+    }
+  }
+  if (scan.cursor) return scan;
+  if (scan.linksSeen !== Object.keys(links).length) invalid();
+  const { root, cutoff, appendedDueAt } = scan;
+  return { phase: "prune", root, cutoff, appendedDueAt, cursor: rootId, anchor: null, nextAt: null };
+}
+
+function collectExpired(dir, lineage, entry, scan) {
+  const { links, pending } = entry.retention;
+  let anchor;
+  if (scan.anchor) {
+    anchor = readBundle(dir, lineage, scan.anchor);
+    if (previous(entry, anchor) !== scan.cursor) invalid();
+  }
+  const seen = new Set();
+  for (let count = 0; scan.cursor && count < pruneBatch; count++) {
+    const edition = readBundle(dir, lineage, scan.cursor);
+    if (seen.has(edition.id) || edition.id === scan.anchor) invalid();
+    seen.add(edition.id);
+    scan.cursor = previous(entry, edition);
+    if (anchor && edition.publishedAt < scan.cutoff) {
+      if (!anchor.previousEditionId) invalid();
+      delete links[edition.id];
+      links[anchor.id] = [anchor.previousEditionId, scan.cursor];
+      pending.push([edition.id, edition.publishedAt]);
+    } else {
+      if (anchor) {
+        const due = edition.publishedAt + archiveLifetime + 1;
+        scan.nextAt = Math.min(scan.nextAt ?? Infinity, due);
+      }
+      anchor = edition;
+    }
+  }
+  scan.anchor = anchor?.id ?? null;
+}
+
+function pruneLineage(dir, lineage, entry, time, force = false) {
+  const retention = entry.retention ??= { links: {}, pending: [] };
+  let removed = retention.pending.length ? drainExpired(dir, lineage, entry) : 0;
+  if (retention.deletion !== undefined) invalid();
+  if (!force && !retention.scan && Object.hasOwn(retention, "nextAt") &&
+      (retention.nextAt === null || time < retention.nextAt)) {
+    return { removed, nextAt: retention.nextAt, incomplete: false };
+  }
+  let scan = savedScan(entry);
+  if (!scan || scan.cutoff > time - archiveLifetime) scan = startScan(entry, time);
+  if (scan.phase === "verify") scan = verifyBatch(dir, lineage, entry, scan);
+  if (scan.phase === "prune") collectExpired(dir, lineage, entry, scan);
+  const nextAt = Math.min(scan.nextAt ?? Infinity, scan.appendedDueAt ?? Infinity);
+  const incomplete = scan.cursor !== null || nextAt <= time;
+  if (scan.cursor) retention.scan = { state: scan, seal: scanSeal(entry, scan) };
+  else {
+    delete retention.scan;
+    retention.nextAt = Number.isFinite(nextAt) ? nextAt : null;
+  }
+  if (retention.pending.length) {
+    retention.deletion = { cutoff: scan.cutoff, seal: deletionSeal(lineage, retention, scan.cutoff) };
+  }
+  // Publish the verified cursor, new links and the certified deletion batch
+  // together. Unlinking is retryable and never advances the cursor itself.
+  retentionWrite(() => replace(dir, `head-${lineage}.json`, entry));
+  if (retention.pending.length) removed += drainExpired(dir, lineage, entry);
+  return { removed, nextAt: retention.nextAt ?? null, incomplete };
+}
+
+function pruneArchive(store, request) {
+  const dir = directory(store);
+  if (!privateDirectory(dir, false)) return {};
+  const lineages = readdirSync(dir).filter((file) => /^head-[a-f0-9]{64}\.json$/.test(file))
+    .map((file) => file.slice(5, -5)).sort();
+  if (!lineages.length) return {};
+  return withStoreLockTimeout(store, () => {
+    // Persist round-robin position for standalone passes too. Advance it
+    // before touching the lineage so damage does not starve its neighbors.
+    const hasCursor = Object.hasOwn(request, "after");
+    const state = hasCursor ? (request.after === null ? null : { after: request.after }) :
+      read(dir, "retention-cursor.json");
+    if (state !== null && !hash(state.after)) invalid();
+    const next = lineages.find((id) => state === null || id > state.after);
+    if (hasCursor && !next) return {};
+    const lineage = next ?? lineages[0];
+    const more = lineage !== lineages.at(-1);
+    if (!hasCursor) replace(dir, "retention-cursor.json", { after: lineage });
+    try {
+      const entry = head(dir, lineage);
+      return { more, lineage, ...(entry ? pruneLineage(dir, lineage, entry, now(request), !hasCursor) : {}) };
+    } catch (error) {
+      if (!request.reportFailures) throw error instanceof RetentionWriteError ? error.cause : error;
+      return { more, lineage, failed: true };
+    }
+  }, 1);
+}
+
+function replay(view, input, entry, time) {
   const editions = [];
   const seen = new Set();
   for (let id = entry?.id; id; ) {
     if (seen.has(id)) invalid();
     seen.add(id);
     const edition = bundle(view, id);
-    if (id === input.editionId) {
-      validateEdition(edition);
-      return result(view, { edition });
+    if (id === entry.id && (edition.runId !== entry.runId || edition.publishedAt !== entry.publishedAt)) invalid();
+    const next = previous(entry, edition);
+    if (seen.has(next)) invalid();
+    // Another listener may have published since our last maintenance sweep.
+    if (id === entry.id || edition.publishedAt >= time - archiveLifetime) {
+      if (id === input.editionId) {
+        validateEdition(edition);
+        return result(view, { edition });
+      }
+      if (input.date && new Date(edition.publishedAt).toISOString().slice(0, 10) === input.date) {
+        editions.push({ id, publishedAt: edition.publishedAt });
+      }
     }
-    if (input.date && new Date(edition.publishedAt).toISOString().slice(0, 10) === input.date) {
-      editions.push({ id, publishedAt: edition.publishedAt });
-    }
-    id = edition.previousEditionId;
+    id = next;
   }
   return input.date ? result(view, { editions }) : { status: 404, body: { error: "edition_unavailable" } };
 }
@@ -298,6 +521,26 @@ function admit(store, view, request, state, current, time) {
   return answer;
 }
 
+function publicationHead(lineage, edition, key, current) {
+  const next = { id: edition.id, runId: edition.runId, key, publishedAt: edition.publishedAt };
+  if (!current?.retention) return next;
+  const retention = next.retention = { ...current.retention };
+  if (retention.pending.length) validateDeletion(lineage, current);
+  else if (retention.deletion !== undefined) invalid();
+  const due = current.publishedAt + archiveLifetime + 1;
+  const scan = savedScan(current);
+  if (scan) {
+    // The append adds no retention links and cannot change the verified
+    // suffix. Keep the scan rooted at the old head and schedule the prepended
+    // range for a later pass, including the just-superseded head.
+    const state = { ...scan, appendedDueAt: Math.min(scan.appendedDueAt ?? Infinity, due) };
+    retention.scan = { state, seal: scanSeal(next, state) };
+  } else if (Object.hasOwn(retention, "nextAt")) {
+    retention.nextAt = Math.min(retention.nextAt ?? Infinity, due);
+  }
+  return next;
+}
+
 function finish(store, view, request, state, current) {
   const { active } = state;
   const time = now(request);
@@ -313,11 +556,11 @@ function finish(store, view, request, state, current) {
       schemaVersion: 1, rendererVersion: 1, promptVersion: 2, model, durationMs: time - capturedAt,
       usage, evidence, document,
     };
-    replace(view.dir, `edition-${edition.id}.json`, { lineage: view.lineage, edition });
+    const next = publicationHead(view.lineage, edition, active.key, current);
+    replace(view.dir, editionFile(edition.id), { lineage: view.lineage, edition });
     // The temporary head's fsync can consume the remaining lease. Gate the
     // rename itself; an unlinked bundle is never part of replay history.
-    const committed = replace(view.dir, `head-${view.lineage}.json`,
-      { id: edition.id, runId: active.id, key: active.key, publishedAt: time },
+    const committed = replace(view.dir, `head-${view.lineage}.json`, next,
       () => now(request) < active.deadline);
     if (committed) {
       editionId = edition.id;
@@ -326,12 +569,32 @@ function finish(store, view, request, state, current) {
   }
   complete(state, status, status === "published" ? time : now(request), { editionId, fence: request.cleanup });
   replace(directory(store), "runs.json", state);
-  return { status, editionId };
+  return { status, editionId, retentionDueAt: editionId && current ? current.publishedAt + archiveLifetime + 1 : null };
+}
+
+function replayHead(view, current, time) {
+  if (!current) return null;
+  try {
+    pruneLineage(view.dir, view.lineage, current, time);
+  } catch (error) {
+    if (!(error instanceof RetentionWriteError)) throw error;
+    // A failed replace may already have renamed the head, and failed
+    // cleanup may have unlinked part of its batch. Use only the on-disk
+    // boundary, not the in-memory draft. Replay applies the age rule itself.
+    current = head(view.dir, view.lineage) ?? invalid();
+  }
+  // Replay must not expose a head left visible by an interrupted publication
+  // until the directory sync succeeds, even when cleanup failed.
+  syncDirectory(view.dir);
+  return current;
 }
 
 // All live state transitions are serialized by the canonical store lock.
 // No worker waits for a producer or for inference while holding that lock.
 export function dashboardOperation(store, operation, request) {
+  if (operation === "prune") {
+    return pruneArchive(store, request);
+  }
   const archive = operation === "history" || operation === "edition";
   const internal = ["capture", "bind", "finish", "investigate"].includes(operation);
   const response = withStoreLockTimeout(store, () => {
@@ -343,8 +606,7 @@ export function dashboardOperation(store, operation, request) {
     const time = now(request);
     if (archive) {
       // Replay depends only on the immutable chain, not the admission ledger.
-      if (current) syncDirectory(dir);
-      return { view, current };
+      return { view, current: replayHead(view, current, time), time };
     }
     const state = loadState(dir);
     reconcile(dir, state, current, view, operation === "refresh", time);
@@ -386,8 +648,27 @@ export function dashboardOperation(store, operation, request) {
     }, 1);
   }
   if (!archive || !response.view) return response;
-  // Bundles are immutable. Don't hold up issue writes during a history walk.
-  const answer = replay(response.view, request.input, response.current);
-  return withStoreLockTimeout(store, () =>
-    resolveView(store, request.input.project)?.key === response.view.key ? answer : missing, 3);
+  // Don't hold up issue writes during a replay walk. A concurrent retention
+  // commit can make the snapshot obsolete, including a bundle it referenced.
+  let { current } = response;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let answer;
+    let failure;
+    try { answer = replay(response.view, request.input, current, response.time); }
+    catch (error) { failure = error; }
+    const recheck = withStoreLockTimeout(store, () => {
+      if (resolveView(store, request.input.project)?.key !== response.view.key) return missing;
+      const latest = head(response.view.dir, response.view.lineage);
+      const changed = JSON.stringify(latest?.retention?.links) !== JSON.stringify(current?.retention?.links);
+      if (changed && latest) syncDirectory(response.view.dir);
+      return { latest, changed };
+    }, 3);
+    if (recheck === missing) return missing;
+    if (!recheck.changed) {
+      if (failure) throw failure;
+      return answer;
+    }
+    current = recheck.latest;
+  }
+  invalid();
 }
