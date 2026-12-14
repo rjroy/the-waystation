@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { creationRequest } from "../src/creation-client.mjs";
 import { validDashboardInput } from "../src/dashboard-client.mjs";
-import { requireServiceConfig, serviceDashboard, serviceObservation, serviceWick } from "../src/service-client.mjs";
+import { requireServiceConfig, serviceDashboard, serviceObservation, serviceSettings, serviceWick } from "../src/service-client.mjs";
 
 const fields = new Map([
   ["creation.list", []],
@@ -14,6 +14,8 @@ const fields = new Map([
   ["observation.get", ["project", "id"]],
   ["observation.create", ["project", "text"]],
   ["observation.patch", ["project", "id", "revision"]],
+  ["settings.get", []],
+  ["settings.update", ["wickModel"]],
   ["wick.latest", ["project"]],
   ["wick.issue", ["project", "id"]],
 ]);
@@ -77,6 +79,7 @@ async function dispatch(operation, params, env) {
   if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
   if (resource === "dashboard") return serviceDashboard(action, params, env);
+  if (resource === "settings") return serviceSettings(action, params, env);
   return serviceWick(action, params, env);
 }
 
@@ -106,9 +109,16 @@ async function reply(args) {
       case "ECONNREFUSED":
         return failure("service_unreachable", "The Waystation service refused the connection.");
       case "service_busy":
-        return failure(error.code, "The Waystation service is busy and did not start the checkout write.");
+        return failure(error.code, request.operation === "settings.update"
+          ? "The Waystation service is busy and did not start the settings save."
+          : "The Waystation service is busy and did not start the checkout write.");
       case "write_disabled":
         return failure("writes_disabled", "Writes are disabled on the Waystation service.");
+      case "invalid_request":
+        if (request.operation === "settings.update") {
+          return failure(error.code, "Enter a model as provider/model[#variant], up to 256 characters.");
+        }
+        return failure("service_error", `The Waystation service could not complete ${request.operation}.`);
       case "project_unregistered":
       case "project_unavailable":
         return failure("unregistered", "No registered project is available for this request.");
@@ -126,7 +136,8 @@ async function reply(args) {
         if (request.operation === "dashboard.refresh") {
           return failure(error.code, "The dashboard refresh may have started. Check its outcome before trying again.");
         }
-        const resource = request.operation === "creation.remember" ? "checkout" : "observation";
+        const resource = request.operation === "creation.remember" ? "checkout" :
+          request.operation === "settings.update" ? "settings" : "observation";
         return failure(error.code, `The ${resource} write may have succeeded. Check the service before trying again.`);
       }
       default:

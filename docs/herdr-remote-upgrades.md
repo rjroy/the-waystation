@@ -36,14 +36,19 @@ layouts, restart the desktop, or close terminals to make an upgrade pass.
   rules. The profile must not overlap `~/.waystation-herdr-remote` on the
   target, where the updater keeps private releases, receipts, and backups.
 - The installed `layouts/waystation.json` must already have a Waystation
-  service configured in the Spaces block: an HTTPS origin (no credentials,
-  path other than `/`, query, or fragment), an absolute native Node
+  service configured in the Spaces block: a default HTTPS origin (no
+  credentials, path other than `/`, query, or fragment), an absolute native Node
   executable named `node`, `nodejs`, or `node.exe`, and one absolute adapter
-  script argument. The target must be able to reach and trust that origin.
-  Keep the existing adapter and its dependencies at their original paths.
-  Before any managed write, a changing apply requires that adapter to
-  answer the read-only `projects.list` request at the configured origin.
-  It must return a project list, nonempty if a project is configured.
+  script argument. Confirm the effective URL under
+  [Waystation settings](../herdr/README.md#change-the-service-url-for-this-profile).
+  An existing `<profile>/waystation-local-service.json` overrides the layout
+  URL, not the project pin. If absent, the layout URL applies. An invalid,
+  unsafe, or unreadable file stops the plan rather than falling back. The
+  target must reach and trust the effective origin.
+- Keep the existing adapter and its dependencies at their original paths.
+  Before any managed write, a changing apply requires that adapter to return
+  a project list from the effective origin via read-only `projects.list`,
+  nonempty if a project is configured.
   The old adapter does not need to support `dashboard.latest`. If it
   cannot pass `projects.list`, stop; rollback would not be verifiable.
 
@@ -76,6 +81,8 @@ the changed-file transfer before compression, including encoding overhead.
 Set the machine and native profile below, and set `artifact` to your staged
 release path. Run only one upgrade or recovery at a time. Pause other
 writers to the managed files, including dotfiles deployment and manual edits.
+Do not save a service URL change while an approved upgrade or recovery is
+in progress.
 
 ```sh
 machine='REPLACE_WITH_CONNECTED_MACHINE_NAME_OR_ID'
@@ -93,6 +100,12 @@ before apply.** It is the same string as the approval digest. Planning does
 not create the receipt file. If `changes` is empty, there is no update to apply.
 Stop on unexpected paths, layout structure, or file conflicts.
 
+The digest also binds whether the local URL file exists and its saved URL and
+revision. The file is not listed under `changes` because the updater never
+writes it. Saving even the current layout URL as an override can change the
+digest without changing the list of files. If the preference changes before
+apply, make a new plan and get approval for the new digest.
+
 After explicit approval of that exact plan, copy the two values:
 
 ```sh
@@ -104,19 +117,22 @@ node scripts/waystation-herdr-remote.mjs apply \
 ```
 
 Apply recalculates the plan and rejects the approval if the target,
-client payload, managed hashes, or approved Linux file permissions
-changed. It records the desktop baseline and checks the previous adapter,
-then runs `herdr-app check` on changed mods and a read-only
+client payload, managed hashes, approved Linux file permissions, or local URL
+preference changed. It records the desktop baseline and checks the previous
+adapter, then runs `herdr-app check` on changed mods and a read-only
 `dashboard.latest` through the candidate adapter in private scratch
-outside the watched profile.
+outside the watched profile. Both probes use the approved effective URL and
+the layout pin. The worker checks the preference around probes and before
+managed writes.
 
 After backing up changed files, apply replaces them one at a time.
 Adapter imports precede its entry point, assets precede code, and the
 Wick icon and complete dashboard mod (including its manifest) precede the
 Creations sidebar that uses them. The layout is replaced once, last, and
 only if changed. Apply merges the installed layout rather than copying
-the stock one. It preserves the HTTPS origin, optional project, and
-unrelated local blocks and sizes.
+the stock one. It preserves the layout's default HTTPS origin, optional
+project, and unrelated local blocks and sizes. The profile override remains
+separate and does not affect any other profile or client.
 
 **Herdr owns** `layouts/.state/`, window and session state, and generated
 editor files such as `gpui-kit.d.ts` and `jsconfig.json`. The updater never
@@ -144,9 +160,11 @@ Apply and verify also check unchanged `settings.json` and the continued
 presence of each original space, tab, and terminal listed by `herdr-app ls`
 and each original live terminal address still marked `live` in `hc ls --json`.
 A replacement terminal does not count. Unrecognized inventories fail
-the check. A read-only `dashboard.latest` confirms the installed adapter
-responds; it need not find a dashboard. These checks do not prove rendered
-UI behavior or uninterrupted terminal processes. Native commands have a
+the check. A read-only `dashboard.latest` at the approved effective URL
+confirms the installed adapter responds; it need not find a dashboard.
+Verify rejects preference drift even if the managed files are unchanged.
+These checks do not prove rendered UI behavior or uninterrupted terminal
+processes. Native commands have a
 10-second timeout and each `hc` worker request has a 120-second timeout.
 
 **If an apply or rollback reply is lost, run `verify` with the saved
@@ -160,7 +178,10 @@ was written. Look for
 on the target, with backups in the same directory. Keep them private and
 do not edit them. The updater checks that the receipt matches this
 connection and the approved plan, including write order, original
-hashes, permissions, and the recorded progress.
+hashes, permissions, and the recorded progress. If preference drift blocks
+verification after apply may have started, stop and inspect the profile and
+receipt. Do not reapply, reset the preference, or edit the receipt to bypass
+the check.
 
 ### Roll back after a confirmed failure
 
@@ -177,8 +198,9 @@ Rollback requires separate authorization. It can recover either:
   requires errors on all five status samples. A lost reply alone, failed
   adapter read, or changed selected layout does not qualify.
 
-In both cases rollback refuses changed settings, missing session
-identities, managed-file drift, or invalid backups. It undoes completed
+In both cases rollback refuses changed settings, including the recorded URL
+preference, missing session identities, managed-file drift, or invalid backups.
+It never restores or removes the URL preference file. It undoes completed
 writes in reverse order, restoring the layout and sidebar, if changed,
 before reverting their dependencies. The candidate adapter's imports go
 last. It removes a file only if this publication created it and the file
@@ -199,7 +221,7 @@ node scripts/waystation-herdr-remote.mjs rollback \
 
 After rollback, run `verify` again with the same receipt. Recovery checks
 the restored files and desktop, then uses `projects.list` through the
-restored adapter, not `dashboard.latest`.
+restored adapter at the same approved effective URL, not `dashboard.latest`.
 
 ### Handle abandoned locks and new attempts
 

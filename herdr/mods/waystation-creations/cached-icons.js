@@ -9,6 +9,7 @@ const hash = value => createHash("sha256").update(JSON.stringify(value)).digest(
 
 export const iconScope = service => service && hash([
   shared("layout") ?? "waystation", service.command, service.args, service.url, service.project ?? null,
+  ...(service.revision ? [service.revision] : []),
 ]);
 export const spaceIconKey = space => hash([space.machine ?? null, space.id, space.folder]);
 export const projectIconAsset = digest => `data/waystation-project-icons/v1-${digest}.svg`;

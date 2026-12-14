@@ -4,6 +4,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
+const { domainToUnicode } = require("node:url");
 const { gunzipSync } = require("node:zlib");
 const { isDeepStrictEqual } = require("node:util");
 
@@ -15,6 +16,8 @@ const maxFile = 8 * 1024 * 1024;
 const maxPayload = 24 * 1024 * 1024;
 const chunkSize = 48 * 1024;
 const layoutPath = "layouts/waystation.json";
+const preferencePath = "waystation-local-service.json";
+const preferenceLimit = 512;
 const adapterPath = "app/bin/waystation-herdr.mjs";
 const managedPath = /^(?:app\/(?:bin|src)|mods\/[a-z0-9-]+(?:\/(?:fonts|icons))?)\/[\w.-]+\.(?:mjs|js|json|svg|ttf|txt|md)$|^mods\/[a-z0-9-]+\/LICENSE$/;
 
@@ -163,6 +166,55 @@ function inspect(ctx, releaseRoot, relative, bytes = false) {
   return fileImage(file, owned, maxFile, bytes);
 }
 
+// Match the Herdr mods' HTTPS origin and [url, revision] wire format.
+function validPreference(preference) {
+  if (preference === null) return true;
+  if (!Array.isArray(preference) || preference.length !== 2) return false;
+  const [url, revision] = preference;
+  if (typeof url !== "string" ||
+      (revision !== null && (typeof revision !== "string" || !/^[0-9a-f-]{36}$/.test(revision)))) return false;
+  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d+))?\/?(?![\s\S])/i.exec(url);
+  if (!match || (match[2] && (+match[2] === 0 || +match[2] > 65535))) return false;
+  try {
+    const { hostname } = new URL(url);
+    const host = match[1].toLowerCase();
+    if (host.startsWith("[")) return hostname.startsWith("[");
+    const labels = host.split(".");
+    if (host !== hostname || host.length > 253 ||
+        !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false;
+    // URL parsing alone can pass malformed ASCII A-labels through unchanged.
+    const unicode = labels.map(label => {
+      if (!label.startsWith("xn--")) return label;
+      const decoded = domainToUnicode(label);
+      return decoded === label ? "" : decoded;
+    });
+    return unicode.every(Boolean) && new URL(`https://${unicode.join(".")}`).hostname === host;
+  } catch {
+    return false;
+  }
+}
+
+function readPreference(ctx) {
+  const file = path.join(ctx.profile, preferencePath);
+  let image;
+  try { image = fileImage(file, ctx.profile, preferenceLimit, true); }
+  catch (error) { throw new Error(`Cannot read the Herdr service preference: ${error.message}`); }
+  if (!image) return null;
+  const raw = image.bytes.toString("utf8");
+  let preference;
+  try { preference = JSON.parse(raw); } catch { /* Reject malformed text below. */ }
+  insist(preference !== null && validPreference(preference) && JSON.stringify(preference) === raw,
+    `Invalid Herdr service preference: ${file}`);
+  return preference;
+}
+
+function checkPreference(ctx, intent) {
+  // Legacy receipts authorized the layout default, never a profile override.
+  // Treat omission as absence without changing the digest-bound intent.
+  insist(isDeepStrictEqual(readPreference(ctx), intent.preference ?? null),
+    "Herdr service preference changed since planning; inspect the profile before proceeding.");
+}
+
 function snapshot(ctx, { releaseKey, paths }) {
   const releaseRoot = releaseDirectory(ctx, releaseKey);
   insist(Array.isArray(paths) && paths.length < 100, "Invalid remote managed manifest.");
@@ -170,7 +222,8 @@ function snapshot(ctx, { releaseKey, paths }) {
   const layout = inspect(ctx, releaseRoot, layoutPath, true);
   insist((layout?.hash ?? null) === (files[layoutPath]?.hash ?? null) && layout?.mode === files[layoutPath]?.mode,
     "Managed layout changed during remote inspection.");
-  return { identity: ctx.identity, profile: ctx.profile, releaseRoot, files, layout: layout?.bytes.toString("base64") };
+  return { identity: ctx.identity, profile: ctx.profile, releaseRoot, files, layout: layout?.bytes.toString("base64"),
+    preference: readPreference(ctx) };
 }
 
 function transferDirectory(ctx, id) {
@@ -269,10 +322,12 @@ async function withLock(ctx, receipt, fn, { resumeRollback = false } = {}) {
   }
 }
 
-function validatePlan(ctx, { digest, intent }) {
+function validatePlan(ctx, { digest, intent }, { allowLegacyReceipt = false } = {}) {
   insist(hex.test(digest) && sha256(JSON.stringify(intent)) === digest &&
     isDeepStrictEqual(intent.identity, ctx.identity) && intent.profile === ctx.profile &&
     intent.releaseRoot === releaseDirectory(ctx, intent.releaseKey), "Receipt or plan identity does not match this connection.");
+  insist(validPreference(intent.preference) || (allowLegacyReceipt && !Object.hasOwn(intent, "preference")),
+    "Invalid Herdr service preference in receipt or plan.");
   insist(intent.priorReceipt === null || hex.test(intent.priorReceipt), "Invalid previous attempt ID.");
   insist(Array.isArray(intent.entries) && intent.entries.length < 100 &&
     intent.entries.at(-1)?.relative === layoutPath &&
@@ -287,6 +342,7 @@ function validatePlan(ctx, { digest, intent }) {
 }
 
 function currentAttempt(ctx, { priorReceipt: ignored, ...base }) {
+  checkPreference(ctx, base);
   let priorReceipt = null;
   // Follow only the exact same plan's completed recovery chain. In-progress
   // or verified attempts keep their identity; a rolled-back one never reopens.
@@ -382,16 +438,19 @@ function assertDesktop(ctx, before) {
     "Herdr settings or existing session identities changed; inspect the desktop. Do not roll back on session churn.");
 }
 
-function adapterRead(ctx, service, { script = service.args[0], operation = "dashboard.latest" } = {}) {
+function adapterRead(ctx, intent, service, { script = service.args[0], operation = "dashboard.latest" } = {}) {
+  checkPreference(ctx, intent);
   insist(path.isAbsolute(service.command) && /^node(?:js|\.exe)?$/i.test(path.basename(service.command)),
     "The configured Herdr adapter command is not native Node.");
-  const { url, project } = service;
+  const url = intent.preference?.[0] ?? service.url;
+  const { project } = service;
   const reply = jsonCommand(service.command, [script, JSON.stringify({ url, project, operation, params: {} })],
     liveEnv(ctx), `Read-only ${operation}`);
   const result = reply?.result;
   insist(reply?.ok === true && (operation === "projects.list"
     ? Array.isArray(result?.projects) && result.projects.every(identifier) && (!project || result.projects.length > 0)
     : typeof result?.available === "boolean"), `Read-only ${operation} did not succeed.`);
+  checkPreference(ctx, intent);
 }
 
 function changedEntries(intent) {
@@ -428,7 +487,7 @@ function rehearse(ctx, intent, changes, updates, transfer) {
       insist(report.ok !== false && !report.errors?.length, `Native Herdr check rejected ${mod}.`);
     }
   }
-  adapterRead(ctx, intent.service, { script: path.join(dir, adapterPath) });
+  adapterRead(ctx, intent, intent.service, { script: path.join(dir, adapterPath) });
 }
 
 function receiptFile(ctx, digest) {
@@ -446,7 +505,7 @@ function readReceipt(ctx, digest, { optional = false } = {}) {
   insist(image, `No remote receipt ${digest} for this profile.`);
   const receipt = JSON.parse(image.bytes);
   insist(receipt.plan.digest === digest, "Receipt ID does not match its contents.");
-  validatePlan(ctx, receipt.plan);
+  validatePlan(ctx, receipt.plan, { allowLegacyReceipt: true });
   insist(isDeepStrictEqual(receipt.changes, changedEntries(receipt.plan.intent)),
     "Receipt changes differ from the approved publication order, preimages or modes.");
   insist(["publishing", "published", "verified", "broken", "rolling-back", "rollback-interrupted", "rolled-back"]
@@ -503,12 +562,14 @@ async function reloadStatus(ctx) {
 
 async function verifyPublication(ctx, receipt) {
   const { intent } = receipt.plan;
+  checkPreference(ctx, intent);
   checkImages(ctx, intent, entry => entry.after);
   const healthy = await reloadStatus(ctx);
   assertDesktop(ctx, receipt.baseline);
   checkImages(ctx, intent, entry => entry.after);
+  checkPreference(ctx, intent);
   if (!healthy) return false;
-  adapterRead(ctx, intent.service);
+  adapterRead(ctx, intent, intent.service);
   checkImages(ctx, intent, entry => entry.after);
   return true;
 }
@@ -533,7 +594,7 @@ async function applyRelease(ctx, { plan, payload }) {
         if (!changedEntries(intent).length && existing.phase === "verified") {
           checkImages(ctx, intent, entry => entry.after);
           requireHealthyBaseline(ctx);
-          adapterRead(ctx, intent.service);
+          adapterRead(ctx, intent, intent.service);
           return { receipt: digest, phase: "verified" };
         }
         throw new Error(`Receipt ${digest} already exists; verify it instead of replaying.`);
@@ -543,10 +604,11 @@ async function applyRelease(ctx, { plan, payload }) {
       const updates = transferBytes(ctx, payload, intent.entries.filter(entry => entry.before !== entry.after));
       const baseline = requireHealthyBaseline(ctx);
       if (changes.length) {
-        adapterRead(ctx, intent.previousService, { operation: "projects.list" });
+        adapterRead(ctx, intent, intent.previousService, { operation: "projects.list" });
         rehearse(ctx, intent, changes, updates, payload.transfer);
       }
       checkImages(ctx, intent, entry => entry.before);
+      checkPreference(ctx, intent);
       const backups = prepareBackups(ctx, plan, changes);
       receipt = { plan, baseline, changes: backups, published: 0, pending: null, phase: "publishing" };
       writeReceipt(ctx, receipt);
@@ -555,6 +617,7 @@ async function applyRelease(ctx, { plan, payload }) {
         if (entry.relative === layoutPath) {
           checkImages(ctx, intent, candidate => candidate.relative === layoutPath ? candidate.before : candidate.after);
         }
+        checkPreference(ctx, intent);
         receipt.pending = receipt.published;
         writeReceipt(ctx, receipt);
         atomicFile(file, updates.get(entry.relative), owned,
@@ -597,10 +660,11 @@ async function verify(ctx, digest) {
 
 async function verifyRecovery(ctx, receipt) {
   const { intent } = receipt.plan;
+  checkPreference(ctx, intent);
   checkImages(ctx, intent, entry => entry.before);
   insist(await reloadStatus(ctx), "Native Herdr load errors remain after rollback.");
   assertDesktop(ctx, receipt.baseline);
-  adapterRead(ctx, intent.previousService, { operation: "projects.list" });
+  adapterRead(ctx, intent, intent.previousService, { operation: "projects.list" });
 }
 
 function publicationPrefix(ctx, receipt) {
@@ -648,6 +712,7 @@ async function rollback(ctx, digest) {
   return withLock(ctx, digest, async () => {
     const receipt = readReceipt(ctx, digest);
     const { intent } = receipt.plan;
+    checkPreference(ctx, intent);
     if (receipt.phase === "rolled-back") {
       await verifyRecovery(ctx, receipt);
       return { receipt: digest, phase: receipt.phase };
@@ -673,6 +738,7 @@ async function rollback(ctx, digest) {
     } else {
       insist(isDeepStrictEqual(publicationPrefix(ctx, receipt), prefix), "Publication changed during rollback inspection.");
     }
+    checkPreference(ctx, intent);
     receipt.published = prefix.length;
     receipt.pending = null;
     receipt.recovery = { restored, pending: null };
@@ -683,6 +749,7 @@ async function rollback(ctx, digest) {
         const entry = restore[index];
         const bytes = originals.get(entry.relative);
         const { file, owned } = target(ctx, intent.releaseRoot, entry.relative);
+        checkPreference(ctx, intent);
         receipt.recovery.pending = index;
         writeReceipt(ctx, receipt);
         if (bytes !== null) {

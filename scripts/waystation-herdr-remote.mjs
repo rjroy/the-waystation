@@ -17,7 +17,7 @@ const adapter = "app/bin/waystation-herdr.mjs";
 const adapterModules = new Set([
   adapter,
   ...["creation-client", "dashboard-client", "dashboard-document", "github-repository", "issue-list",
-    "knowledge-transaction", "project-records", "service-client"].map(name => `app/src/${name}.mjs`),
+    "knowledge-transaction", "project-records", "service-client", "wick-model"].map(name => `app/src/${name}.mjs`),
 ]);
 const worker = readFileSync(new URL("./waystation-herdr-remote-worker.cjs", import.meta.url), "utf8");
 
@@ -161,7 +161,7 @@ function prepare(remote, artifact) {
   const releaseKey = `${version}-${content}`;
   const paths = [...files.keys()];
   const snapshot = remote("snapshot", { releaseKey, paths });
-  const { identity, profile, releaseRoot, files: preimages, layout } = snapshot;
+  const { identity, profile, releaseRoot, files: preimages, layout, preference } = snapshot;
   const native = identity.platform === "win32" ? win32 : posix;
   const path = native.join(profile, layoutPath);
   if (!layout) throw new Error(`Expected an installed Waystation layout: ${path}`);
@@ -188,7 +188,7 @@ function prepare(remote, artifact) {
     }
     return { relative, before, after, mode };
   });
-  const intent = { identity, profile, releaseKey, releaseRoot, service, previousService: routing, entries };
+  const intent = { identity, profile, releaseKey, releaseRoot, service, previousService: routing, preference, entries };
   const plan = remote("attempt", { intent });
   const { digest } = plan;
   const changes = entries.filter(entry => entry.before !== entry.after)
@@ -230,7 +230,7 @@ function main() {
   const { plan, files, result } = prepare(remote, options.artifact);
   if (options.operation === "plan") return result;
   if (options.approve !== plan.digest) {
-    throw new Error("Approval does not match the current machine, release or managed preimages. Plan again and review.");
+    throw new Error("Approval does not match the current machine, release, managed preimages or service preference. Plan again and review.");
   }
   return { ...result, ...apply(remote, plan, files) };
 }

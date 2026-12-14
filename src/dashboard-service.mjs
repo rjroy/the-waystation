@@ -6,7 +6,7 @@ import { dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
 import { validInvestigation } from "./dashboard-investigation.mjs";
 import { hasDashboardArchive, openDashboardLock } from "./dashboard-store.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
-import { defaultWickModel } from "./wick-worker.mjs";
+import { validWickModel } from "./wick-model.mjs";
 
 const log = (event, fields) => console.error(`waystation-dashboard ${JSON.stringify({ event, ...fields })}`);
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
@@ -63,16 +63,15 @@ function validateOptions(options) {
       typeof options.runner !== "function" ||
       (options.clock !== undefined && typeof options.clock !== "function") ||
       (options.cancel !== undefined && typeof options.cancel !== "function") ||
-      (options.model !== undefined && (typeof options.model !== "string" || options.model.length > 256 ||
-        !/^[a-z0-9_.-]+\/[a-z0-9_.:/-]+(?:#[a-z0-9_.-]+)?$/i.test(options.model))) ||
+      (options.model !== undefined && !validWickModel(options.model)) ||
       (options.freshnessMs !== undefined && (!Number.isSafeInteger(options.freshnessMs) || options.freshnessMs < 0))) {
     throw new Error("Invalid dashboard configuration");
   }
 }
 
-export function dashboardService(store, options, pool, background, maintenance) {
+export function dashboardService(store, options, pool, background, maintenance, fallbackModel) {
   validateOptions(options);
-  const { runner, clock = Date.now, cancel, model = defaultWickModel, freshnessMs = 3_600_000 } = options ?? {};
+  const { runner, clock = Date.now, cancel, freshnessMs = 3_600_000 } = options ?? {};
   const enabled = !!runner;
   const shutdown = new AbortController();
   let active;
@@ -195,7 +194,7 @@ export function dashboardService(store, options, pool, background, maintenance) 
   }
 
   async function generate(input, job, fd) {
-    const { id: runId, deadline, controller } = job;
+    const { id: runId, deadline, controller, model } = job;
     const { signal } = controller;
     const timeout = setTimeout(() => controller.abort(), Math.max(0, deadline - clock()));
     timeout.unref();
@@ -236,7 +235,7 @@ export function dashboardService(store, options, pool, background, maintenance) 
           let output;
           try {
             attempt = Promise.resolve().then(() =>
-              runner({ evidence: structuredClone(evidence), evidenceToken, runId, deadline, signal, onGuardBinding }));
+              runner({ evidence: structuredClone(evidence), evidenceToken, runId, deadline, model, signal, onGuardBinding }));
             output = await Promise.race([attempt, interrupted]);
           } finally {
             delete job.investigation;
@@ -290,20 +289,21 @@ export function dashboardService(store, options, pool, background, maintenance) 
     const fd = enabled ? openDashboardLock(store) : undefined;
     let transferred = false;
     try {
-      let response = await perform("refresh", input, { fd, freshnessMs }).promise;
+      const admission = { fd, freshnessMs, fallbackModel };
+      let response = await perform("refresh", input, admission).promise;
       if (response.cleanup) {
         const { runId, binding } = response.cleanup;
         const confirmed = await confirm(runId, binding);
         log("cleanup", { runId, confirmed });
         if (confirmed && !shutdown.signal.aborted) {
-          response = await perform("refresh", input, { fd, freshnessMs, confirmed: response.cleanup }).promise;
+          response = await perform("refresh", input, { ...admission, confirmed: response.cleanup }).promise;
         }
       }
       const { status, run, latestEditionId } = response.body;
       log("refresh", { requestId: input.requestId, trigger: input.trigger, scope: response.fingerprint,
         status, runId: run?.id, latestEditionId });
       if (status === "started" && !shutdown.signal.aborted) {
-        const job = { ...run, controller: new AbortController() };
+        const job = { ...run, model: response.model, controller: new AbortController() };
         active = job;
         transferred = true;
         job.done = generate(input, job, fd);

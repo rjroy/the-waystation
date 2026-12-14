@@ -11,6 +11,7 @@ import vm from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = "/fixture/herdr-profile";
+const profilePreferencePath = `${profile}/waystation-local-service.json`;
 const layout = JSON.parse(await readFile(resolve(root, "layouts/waystation.json"), "utf8"));
 function find(node, id) {
   return node.id === id ? node : node.children?.map(n => find(n, id)).find(Boolean);
@@ -72,10 +73,10 @@ test("the agent area is replaced rather than retaining the generic Agents list",
   assert.ok(custom, "the agents area must render Ready for you and Possibilities, not the generic Agents list");
 });
 
-function makeElement() {
+function makeElement(kind = "element") {
   const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
     boxSize: null, borderWidth: null, borderColor: null,
-    tabStop: false, focusHandle: null, keyDown: null, isDisabled: false };
+    tabStop: kind === "button", focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -153,7 +154,7 @@ async function host(state, target = mod) {
   const pending = [];
   const timers = new Set();
   let elapsed = 0;
-  const epoch = Date.now();
+  const epoch = state.timeOrigin ?? Date.now();
   function timer(ms, task, repeat) {
     const entry = { at: elapsed + ms, ms, task, repeat };
     timers.add(entry);
@@ -161,11 +162,15 @@ async function host(state, target = mod) {
   }
   const storage = state.storage ?? new Map();
   const context = vm.createContext({
-    console: state.console ?? console, Math, JSON,
+    console: state.console ?? console, Math, JSON, URL,
     Date: class extends Date { static now() { return state.now?.() ?? epoch + elapsed; } },
-    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: key => storage.delete(key),
+    },
   });
-  const isCreations = target === "waystation-creations";
+  const viewProps = state.creationProps ?? (target === "waystation-creations" ? { part: "spaces" } : block.content.props ?? {});
   let rendering = false;
   let focusedHandle = null;
   const cx = {
@@ -199,11 +204,12 @@ async function host(state, target = mod) {
     spaces: () => state.spaces,
     terminals: () => state.terminals,
     panes: () => state.panes ?? [],
-    props: () => isCreations ? { part: "spaces", ...state.creationProps } : block.content.props ?? {},
+    props: () => target === "waystation-creations" ? { part: "spaces", ...viewProps } : viewProps,
     layout: () => state.layout ?? layout,
     layoutOptions: () => state.layoutOptions ?? {},
+    settings: () => ({ zoom: 1 }),
     theme: () => new Proxy({}, { get: (_, key) => String(key) }),
-    checking: () => isCreations && !state.liveCreations,
+    checking: () => target === "waystation-creations" && !state.liveCreations,
     focused: () => state.focused ?? null,
     // `shared` persists JSON values across mods. Each read crosses into the
     // view's runtime by value, not by JS reference.
@@ -222,7 +228,7 @@ async function host(state, target = mod) {
     closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
-    appHome: () => profile,
+    appHome: () => state.appHome ?? profile,
     readTextFile: async (path, options) => state.readTextFile?.(path, options) ?? null,
     writeTextFile: async (path, value, expected) => state.writeTextFile(path, value, expected),
     hc: args => state.hc?.(args) ?? null,
@@ -233,7 +239,7 @@ async function host(state, target = mod) {
   const ui = { View: class {}, div: makeElement, h_flex: makeElement,
     v_flex: makeElement, image: path => { const element = makeElement(); element.imagePath = path; return element; },
     svg: path => { const element = makeElement(); element.svgPath = path; return element; },
-    Button: { new: makeElement },
+    Button: { new: () => makeElement("button") },
     TextView: {
       html: (_id, source) => makeElement().child(source.replace(/<[^>]*>/g, "")),
       markdown: (_id, source) => makeElement().child(source),
@@ -261,7 +267,9 @@ async function host(state, target = mod) {
     }
     return sources.get(path);
   }
-  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui, crypto: { createHash } }).map(([name, exports]) =>
+  let sequence = 100;
+  const randomUUID = () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`;
+  const builtins = new Map(Object.entries({ herdr: api, "gpui-kit": ui, "gpui-base": ui, crypto: { createHash, randomUUID } }).map(([name, exports]) =>
     [name, new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context, identifier: name })]));
@@ -1349,8 +1357,8 @@ test("Saved observation detail exposes its ID and copies only a reference", asyn
 });
 
 test("Observation sidebar rejects an in-flight overview invalidated by a modal save", async () => {
-  let resolveOverview;
-  const delayedOverview = new Promise(resolve => { resolveOverview = resolve; });
+  const overviewStarted = Promise.withResolvers();
+  const delayedOverview = Promise.withResolvers();
   const sharedState = {};
   const win = { platform: "linux", active: true, visible: true };
   const configuredLayout = withService(linuxService);
@@ -1367,7 +1375,11 @@ test("Observation sidebar rejects an in-flight overview invalidated by a modal s
     exec: serviceExec(linuxService, invocations, ({ operation, params }) => {
       if (operation === "observation.overview") {
         overviewReads++;
-        return overviewReads === 1 ? delayedOverview : serviceResult({ observations: [saved], total: 1 });
+        if (overviewReads === 1) {
+          overviewStarted.resolve();
+          return delayedOverview.promise;
+        }
+        return serviceResult({ observations: saved ? [saved] : [], total: saved ? 1 : 0 });
       }
       if (operation === "projects.list") return serviceResult({ projects: ["orchard", "mill"] });
       if (operation === "observation.list") return serviceResult({ observations: saved ? [saved] : [] });
@@ -1381,26 +1393,34 @@ test("Observation sidebar rejects an in-flight overview invalidated by a modal s
   };
   const sidebar = await host({ ...state, creationProps: { part: "observation-sidebar" } }, "waystation-creations");
   sidebar.view.render();
-  assert.equal(overviewReads, 1, "the initial snapshot is in flight");
+  const initialTasks = sidebar.settle();
+  let dialog;
+  try {
+    const dispatched = await Promise.race([overviewStarted.promise.then(() => true), initialTasks.then(() => false)]);
+    assert.ok(dispatched, "the sidebar dispatched the initial snapshot after reading the profile");
+    assert.equal(overviewReads, 1, "the initial snapshot is still in flight");
 
-  const dialog = await openObservationCapture(state, sidebar);
-  dialog.view.render();
-  await dialog.tick();
-  const project = clickable(dialog.view.render(), "orchard");
-  assert.ok(project);
-  await project.click({}, dialog.cx);
-  await dialog.settle();
-  const input = findInput(dialog.view.render(), "Observation text");
-  assert.ok(input);
-  input.type("Freshly saved note");
-  const save = clickable(dialog.view.render(), "Save observation");
-  assert.ok(save);
-  await save.click({}, dialog.cx);
-  await dialog.settle();
-  assert.ok(saved, "the other view saved before the older snapshot completed");
-  assert.ok(Object.keys(sharedState).length, "the successful save publishes an invalidation marker");
-
-  resolveOverview(serviceResult({ observations: [stale], total: 1 }));
+    dialog = await openObservationCapture(state, sidebar);
+    dialog.view.render();
+    await dialog.tick();
+    const project = clickable(dialog.view.render(), "orchard");
+    assert.ok(project);
+    await project.click({}, dialog.cx);
+    await dialog.settle();
+    const input = findInput(dialog.view.render(), "Observation text");
+    assert.ok(input);
+    input.type("Freshly saved note");
+    const save = clickable(dialog.view.render(), "Save observation");
+    assert.ok(save);
+    await save.click({}, dialog.cx);
+    await dialog.settle();
+    assert.ok(saved, "the other view saved before the older snapshot completed");
+    assert.ok(sharedState["waystation.observations.changed"], "the successful save publishes an invalidation marker");
+    assert.equal(overviewReads, 1, "the old response is still held when the save invalidates it");
+  } finally {
+    delayedOverview.resolve(serviceResult({ observations: [stale], total: 1 }));
+    await initialTasks;
+  }
   await sidebar.settle();
   assert.ok(overviewReads >= 2, "the sidebar rereads after the in-flight snapshot becomes stale");
   const output = text(sidebar.view.render());
@@ -1594,6 +1614,537 @@ async function visit(h, turns = 5) {
   }
   return h.view.render();
 }
+
+const localSettingsUrl = "https://workstation-waystation.example.test:8443";
+const reinstalledUrl = "https://installer-default.example.test";
+const settingsProject = repo.project;
+const settingsScope = { project: settingsProject, projects: [settingsProject] };
+const settingsTab = "settings-fixture-dashboard";
+const settingsPane = "settings-fixture-dashboard-pane";
+const settingsDashboardId = "00000000-0000-4000-8000-000000000001";
+const settingsRunId = "00000000-0000-4000-8000-000000000002";
+const settingsEpoch = Date.parse("2026-12-13T12:00:00Z");
+const invalidPunycodeOrigin = "https://xn--a.test";
+const settingsContent = variant => ({
+  creation: `${variant} service checkout`,
+  observation: `${variant} service observation`,
+  wick: `${variant} service recommendation`,
+  dashboard: `${variant} service briefing`,
+});
+
+function settingsSession(profileHome, { files = new Map(), modStorage = new Map() } = {},
+  { installerUrl = linuxService.url, intercept } = {}) {
+  const installed = { ...linuxService, url: installerUrl, project: settingsProject };
+  const configured = withService(installed);
+  const wick = find(configured, "wick");
+  wick.size.px = wick.min + 100;
+  const calls = [], closedOverlays = [];
+  const state = {
+    appHome: profileHome, layout: configured, liveCreations: true, shared: {}, timeOrigin: settingsEpoch,
+    agents: [{ ...agent("settings-agent", "blocked", "Inspect the fixture checkout"), space: "settings-space" }],
+    terminals: [], machines: [{ name: null, layout: "ready" }],
+    spaces: [nativeSpace("settings-space", repo.folder, null, {
+      active: true, tabs: [{ id: settingsTab, active: true, name: "Wick Dashboard" }],
+    })],
+    panes: [{ pane: settingsPane, mod: "wick-dashboard", tab: settingsTab, terminal: null, focused: true }],
+    hc: args => [...args].includes("status")
+      ? json({ core: { id: repo.systemId, name: "fixture-workstation" } }) : json({ machines: [] }),
+    onCloseOverlay: id => { closedOverlays.push(id); },
+    readTextFile(path, options) {
+      assert.equal(options?.on ?? null, null, "fixture reads are local");
+      return path === orchardIconPath ? orchardIcon : files.get(path) ?? null;
+    },
+    writeTextFile(path, value, expected) {
+      assert.ok(path.startsWith(`${profileHome}/`) && !path.split("/").includes(".."),
+        "local settings may not write outside this profile");
+      assert.equal(typeof value, "string");
+      assert.equal(files.get(path) ?? null, expected ?? null);
+      files.set(path, value);
+      return null;
+    },
+    exec(file, args, options) {
+      if (file === "git") return { code: 128, stdout: "", stderr: "not a fixture repository" };
+      const { url } = JSON.parse(args.at(-1));
+      return serviceExec({ ...installed, url }, calls, request => {
+        assert.ok([installerUrl, localSettingsUrl].includes(url), `unexpected origin ${url}`);
+        const { operation, params } = request;
+        const content = settingsContent(url === localSettingsUrl ? "Saved" : "Installer");
+        const observation = { id: "orchard-1", project: settingsProject,
+          name: content.observation, status: "observation", revision: "fixture-rev" };
+        const held = intercept?.(request);
+        if (held !== undefined) return held;
+        switch (operation) {
+          case "creation.list": return serviceResult({
+            checkouts: [repo], projectNames: { [settingsProject]: content.creation },
+          });
+          case "creation.identify": return params.folder === repo.folder
+            ? serviceResult({ project: settingsProject, root: repo.folder })
+            : serviceError("unregistered", "Not a fixture repository.");
+          case "creation.remember": return serviceError("unregistered", "Not a fixture repository.");
+          case "settings.get":
+            assert.deepEqual(params, {});
+            return serviceResult({ wickModel: "fixture/wick-default", canWrite: false });
+          case "projects.list": return serviceResult({ projects: [settingsProject] });
+          case "observation.overview": return overview(observation);
+          case "observation.list": return serviceResult({ observations: [observation] });
+          case "observation.get": return serviceResult(observation);
+          case "wick.latest": return serviceResult({
+            project: settingsProject, answer: { text: content.wick, issueIds: [] },
+          });
+          case "dashboard.latest": return serviceResult({
+            scope: settingsScope, available: true, run: null, outcome: null,
+            edition: {
+              id: settingsDashboardId, scope: settingsScope, capturedAt: settingsEpoch - 200, publishedAt: settingsEpoch - 100,
+              document: { version: 1, brief: { text: content.dashboard, refs: [] }, blocks: [] },
+              evidence: { projects: [{ project: settingsProject }], issues: [], series: [] },
+            },
+          });
+          case "dashboard.refresh": return serviceResult({
+            scope: settingsScope, status: "fresh", run: null, latestEditionId: settingsDashboardId,
+          });
+          default: assert.fail(`Unexpected operation: ${operation}`);
+        }
+      })(file, args, options);
+    },
+  };
+  async function mount(id, overlay) {
+    const content = overlay ?? (id === "dashboard"
+      ? { mod: "wick-dashboard", props: { tab: settingsTab, pane: settingsPane } }
+      : find(configured, id).content);
+    if (!modStorage.has(content.mod)) modStorage.set(content.mod, new Map());
+    const creationProps = overlay ? { ...content.props, overlay: "fixture-overlay" } : content.props;
+    return host({ ...state, storage: modStorage.get(content.mod), creationProps }, content.mod);
+  }
+  return { state, installed, files, modStorage, calls, closedOverlays, mount };
+}
+
+function settingsAction(tree, label) {
+  return elements(tree, node => node.click && (label.test(node.label ?? "") || label.test(text(node)))).at(-1);
+}
+
+async function openSettings(session, sidebar) {
+  const action = settingsAction(sidebar.view.render(), /^Waystation settings$/i);
+  assert.ok(action, "Creations offers Waystation settings");
+  assert.match(action.label ?? "", /^Waystation settings$/i, "name the settings action for assistive technology");
+  assert.ok(action.tabStop && !action.isDisabled, "the settings action is keyboard reachable");
+  const before = sidebar.calls.length;
+  await clickRow(sidebar, action);
+  const opened = sidebar.calls.slice(before);
+  assert.deepEqual(opened.map(({ command, args }) => [command, args?.kind]), [["overlay", "dialog"]],
+    "opening settings only opens a Herdr dialog");
+  const dialog = await session.mount(null, opened[0].args);
+  await visit(dialog, 2);
+  return dialog;
+}
+
+function settingsInput(dialog) {
+  const tree = dialog.view.render();
+  const input = elements(tree, node => node.input && /Waystation service URL/i.test(node.label ?? "")).at(-1);
+  assert.ok(input, "the URL input has an accessible Waystation service URL label");
+  return input.input;
+}
+
+const saveUrlLabel = /^Save(?: (?:local )?URL| settings)?$/i;
+const saveModelLabel = /^Save (?:Wick )?model$/i;
+
+async function saveSettings(dialog, value) {
+  settingsInput(dialog).type(value);
+  const save = settingsAction(dialog.view.render(), saveUrlLabel);
+  assert.ok(save && !save.isDisabled, "an HTTPS origin can be saved");
+  await clickRow(dialog, save);
+}
+
+async function openSettingsConsumer(session, sidebar, label) {
+  const row = clickable(sidebar.view.render(), label);
+  assert.ok(row, `expected a row for ${label}`);
+  const before = sidebar.calls.length;
+  await clickRow(sidebar, row);
+  const opened = sidebar.calls.slice(before).find(call => call.command === "overlay");
+  assert.equal(opened?.args.kind, "dialog");
+  const dialog = await session.mount(null, opened.args);
+  assert.ok(text(await visit(dialog)).includes(label), `the detail dialog shows ${label}`);
+  return dialog;
+}
+
+test("Local Waystation settings names its scope, rejects invalid HTTPS origins, and cancels without applying", async () => {
+  const session = settingsSession(profile);
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  const dialog = await openSettings(session, sidebar);
+  const description = text(dialog.view.render());
+  assert.match(description, /Waystation settings/i);
+  assert.match(description, /Waystation service URL/i, "the field has a visible label as well");
+  assert.match(description, /\blocal\b|only (?:on|for|to) this/i);
+  assert.match(description, /Herdr|installation|profile/i);
+  assert.equal(settingsInput(dialog).value(), linuxService.url, "initially show the installer default");
+  const writesBefore = [...session.files];
+  const storageBefore = [...session.modStorage.values()].map(storage => [...storage]);
+  for (const invalid of [
+    "http://fixture.example.test", "https://name:password@fixture.example.test",
+    "https://fixture.example.test/service", "https://fixture.example.test/?tenant=test",
+    "https://fixture.example.test/#section", "https://fixture.example.test:70000",
+    "https://fixture.example.test:0", "https://fixture.example.test:000000",
+    invalidPunycodeOrigin,
+  ]) {
+    settingsInput(dialog).type(invalid);
+    const tree = dialog.view.render();
+    const save = settingsAction(tree, saveUrlLabel);
+    if (save && !save.isDisabled) await clickRow(dialog, save);
+    assert.match(text(dialog.view.render()), /HTTPS.*(?:origin|URL)|(?:origin|URL).*HTTPS/i,
+      `explain how to fix an invalid origin: ${invalid}`);
+    assert.equal(settingsInput(dialog).value(), invalid, "keep the draft editable");
+    assert.deepEqual(session.closedOverlays, [], "invalid drafts cannot close the editor");
+    assert.deepEqual([...session.files], writesBefore, "invalid drafts do not write profile files");
+    assert.deepEqual([...session.modStorage.values()].map(storage => [...storage]), storageBefore,
+      "invalid drafts do not write profile storage");
+  }
+  settingsInput(dialog).type(localSettingsUrl);
+  const cancel = settingsAction(dialog.view.render(), /^Cancel$/i);
+  assert.ok(cancel && !cancel.isDisabled, "Cancel is available without committing a valid draft");
+  await clickRow(dialog, cancel);
+  const reopened = await openSettings(session, sidebar);
+  assert.equal(settingsInput(reopened).value(), linuxService.url, "neither invalid nor canceled drafts become effective");
+  assert.ok(session.calls.length > 0);
+  assert.ok(session.calls.every(({ url }) => url === linuxService.url));
+});
+
+test("Local Waystation settings survives restart and a new installer default, without affecting another profile", async () => {
+  const files = new Map();
+  const launch = settingsSession(profile, { files });
+  const sidebar = await launch.mount("spaces");
+  await visit(sidebar);
+  await saveSettings(await openSettings(launch, sidebar), localSettingsUrl);
+  assert.deepEqual(find(launch.state.layout, "spaces").content.props.waystationService, launch.installed,
+    "saving cannot mutate the installer-owned adapter, pin, or default URL");
+
+  const restarted = settingsSession(profile, { files, modStorage: launch.modStorage }, { installerUrl: reinstalledUrl });
+  const otherProfile = settingsSession(`${profile}-other`, { files }, { installerUrl: reinstalledUrl });
+  for (const [session, expectedUrl] of [[restarted, localSettingsUrl], [otherProfile, reinstalledUrl]]) {
+    // Start the dashboard before the Creations view. A startup coordination
+    // path may defer requests, but must not send to an obsolete installer URL.
+    const dashboard = await session.mount("dashboard");
+    dashboard.view.render();
+    await dashboard.tick();
+    const owner = await session.mount("spaces");
+    await visit(owner);
+    await visit(dashboard);
+    assert.ok(session.calls.some(({ operation }) => operation === "dashboard.latest"), "the dashboard reads on restart");
+    assert.ok(session.calls.some(({ operation }) => operation === "creation.list"), "Creations reads on restart");
+    assert.deepEqual([...new Set(session.calls.map(({ url }) => url))], [expectedUrl]);
+    assert.equal(settingsInput(await openSettings(session, owner)).value(), expectedUrl);
+    assert.deepEqual(find(session.state.layout, "spaces").content.props.waystationService, session.installed);
+  }
+});
+
+test("Local Waystation settings does not dispatch from a malformed stored preference", async () => {
+  const files = new Map([[profilePreferencePath, JSON.stringify([invalidPunycodeOrigin, settingsRunId])]]);
+  const session = settingsSession(profile, { files });
+  const panels = await Promise.all(["spaces", "observations", "wick", "dashboard"].map(id => session.mount(id)));
+  await Promise.all(panels.map(panel => visit(panel)));
+  assert.deepEqual(session.calls, [], "a present but invalid origin must not dispatch to itself or the installer fallback");
+});
+
+test("Local Waystation settings persists the unchanged installer URL without replaying an uncertain Creations write", async () => {
+  const pendingFolder = "/checkout/pending-settings";
+  const session = settingsSession(profile, {}, {
+    intercept({ operation, params }) {
+      if (operation === "creation.remember" && params.folder === pendingFolder) {
+        return serviceError("write_outcome_unknown", "The checkout write was dispatched but not confirmed.");
+      }
+    },
+  });
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  session.state.spaces.push(nativeSpace("pending-settings", pendingFolder, null, { name: "Pending settings checkout" }));
+  await visit(sidebar);
+  const attempts = () => session.calls.filter(({ operation, params }) =>
+    operation === "creation.remember" && params.folder === pendingFolder);
+  assert.equal(attempts().length, 1, "the open Space has an uncertain write before the first Save");
+  assert.equal(session.files.has(profilePreferencePath), false, "the installer URL is still implicit");
+
+  const dialog = await openSettings(session, sidebar);
+  assert.equal(settingsInput(dialog).value(), linuxService.url);
+  await saveSettings(dialog, linuxService.url);
+  assert.equal(JSON.parse(session.files.get(profilePreferencePath))[0], linuxService.url,
+    "the first Save persists even an unchanged effective origin");
+  assert.deepEqual(find(session.state.layout, "spaces").content.props.waystationService, session.installed);
+
+  const before = session.calls.length;
+  await sidebar.tick(31_000);
+  const tree = await visit(sidebar);
+  assert.ok(session.calls.slice(before).some(({ operation }) => operation === "creation.list"),
+    "inventory ran again while the Space remained open");
+  assert.ok(actionableRows(tree, "Pending settings checkout").some(row => row.down.right),
+    "the native Space remains available");
+  assert.equal(attempts().length, 1, "persisting the same authority cannot reissue an uncertain write");
+});
+
+test("Local Waystation settings does not replay an uncertain Creations write on returning to an earlier origin", async () => {
+  const pendingFolder = "/checkout/uncertain-round-trip";
+  const session = settingsSession(profile, {}, {
+    intercept({ operation, params }) {
+      if (operation === "creation.remember" && params.folder === pendingFolder) {
+        return serviceError("write_outcome_unknown", "The checkout write was dispatched but not confirmed.");
+      }
+    },
+  });
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  session.state.spaces.push(nativeSpace("uncertain-round-trip", pendingFolder, null, { name: "Round-trip checkout" }));
+  await visit(sidebar);
+  const attemptsAtA = () => session.calls.filter(({ operation, url, params }) =>
+    operation === "creation.remember" && url === linuxService.url && params.folder === pendingFolder);
+  assert.equal(attemptsAtA().length, 1, "the original authority has an uncertain write before leaving it");
+
+  for (const origin of [localSettingsUrl, linuxService.url]) {
+    const before = session.calls.length;
+    await saveSettings(await openSettings(session, sidebar), origin);
+    const tree = await visit(sidebar);
+    assert.ok(session.calls.slice(before).some(({ operation, url }) => operation === "creation.list" && url === origin),
+      `Creations actually loads inventory at ${origin}`);
+    assert.ok(actionableRows(tree, "Round-trip checkout").some(row => row.down.right),
+      "the same native Space stays open throughout the round trip");
+  }
+  await sidebar.tick(31_000);
+  assert.equal(attemptsAtA().length, 1, "returning to A cannot reissue its uncertain write");
+});
+
+for (const [name, installerUrl] of [
+  ["zero-padded port", "https://waystation.fixture.invalid:000443"],
+  ["empty port", "https://waystation.fixture.invalid:"],
+]) {
+  test(`Local Waystation settings routes the installed HTTPS fallback in Creations and Wick Dashboard: ${name}`, async () => {
+    const session = settingsSession(profile, {}, { installerUrl });
+    const [creations, dashboard] = await Promise.all(["spaces", "dashboard"].map(id => session.mount(id)));
+    const [creationTree, dashboardTree] = await Promise.all([visit(creations), visit(dashboard)]);
+    const expected = settingsContent("Installer");
+    assert.ok(text(creationTree).includes(expected.creation), "Creations loads the installed origin");
+    assert.ok(text(dashboardTree).includes(expected.dashboard), "Wick Dashboard loads the same installed origin");
+    for (const operation of ["creation.list", "dashboard.latest"]) {
+      assert.deepEqual([...new Set(session.calls.filter(call => call.operation === operation).map(call => call.url))],
+        [installerUrl], `${operation} uses the same origin spelling as the installed adapter`);
+    }
+    assert.equal(session.files.has(profilePreferencePath), false, "the installed fallback needs no saved preference");
+  });
+}
+
+test("Local Waystation settings retargets live consumers and discards late results from the old URL", async () => {
+  const lateObservation = Promise.withResolvers();
+  const lateDashboard = Promise.withResolvers();
+  const old = settingsContent("Installer");
+  const current = settingsContent("Saved");
+  let oldOverviewReads = 0, oldDashboardRefreshes = 0;
+  const session = settingsSession(profile, {}, {
+    intercept({ url, operation }) {
+      if (url !== linuxService.url) return;
+      if (operation === "observation.overview" && ++oldOverviewReads > 1) return lateObservation.promise;
+      if (operation === "dashboard.refresh") {
+        oldDashboardRefreshes++;
+        return lateDashboard.promise;
+      }
+    },
+  });
+  const [creations, observations, wick, dashboard, activity] = await Promise.all(
+    ["spaces", "observations", "wick", "dashboard", "agents"].map(id => session.mount(id)),
+  );
+  const panels = [[creations, "creation"], [observations, "observation"], [wick, "wick"], [dashboard, "dashboard"]];
+  const activityRow = () => clickable(activity.view.render(), "Inspect the fixture checkout");
+  await visit(creations);
+  await Promise.all([visit(observations), visit(wick)]);
+  for (let turn = 0; turn < 6 && !oldDashboardRefreshes; turn++) {
+    dashboard.view.render();
+    await dashboard.tick(100, { settleTasks: false });
+  }
+  assert.equal(oldDashboardRefreshes, 1, "hold a dashboard refresh from the old URL in flight");
+  for (const [panel, key] of panels) assert.ok(text(panel.view.render()).includes(old[key]), `fixture renders old ${key}`);
+  assert.ok(markImages(activityRow()).length, "fixture renders an Activity icon from the old authority");
+  const oldWickDialog = await openSettingsConsumer(session, wick, old.wick);
+  const oldObservationDialog = await openSettingsConsumer(session, observations, old.observation);
+  await observations.tick(30_000, { settleTasks: false });
+  assert.equal(oldOverviewReads, 2, "hold an Observations refresh from the old URL in flight");
+  const oldObservation = clickable(observations.view.render(), old.observation);
+  assert.ok(oldObservation);
+
+  let beforeSave;
+  try {
+    const dialog = await openSettings(session, creations);
+    beforeSave = session.calls.length;
+    await saveSettings(dialog, localSettingsUrl);
+    for (const [panel, key] of panels) assert.ok(!text(panel.view.render()).includes(old[key]), `hide stale ${key}`);
+    assert.deepEqual(markImages(activityRow()), [], "Activity cannot keep an icon scoped to the old URL");
+    assert.ok(!text(oldWickDialog.view.render()).includes(old.wick), "an open Wick dialog cannot expose the old answer");
+    assert.ok(!text(oldObservationDialog.view.render()).includes(old.observation),
+      "an open Observation dialog cannot expose the old observation");
+    const oldActions = observations.calls.length;
+    await oldObservation.click({}, observations.cx);
+    assert.equal(observations.calls.length, oldActions, "the obsolete row cannot open a dialog");
+  } finally {
+    lateObservation.resolve(overview({
+      id: "orchard-2", project: settingsProject, name: "Late old observation", status: "observation", revision: "old",
+    }));
+    lateDashboard.resolve(serviceResult({
+      scope: settingsScope, status: "started",
+      run: { id: settingsRunId, deadline: settingsEpoch + 60_000 }, latestEditionId: settingsDashboardId,
+    }));
+    await Promise.all([observations.settle(), dashboard.settle()]);
+  }
+  assert.doesNotMatch(text(observations.view.render()), /Late old observation/);
+  assert.doesNotMatch(text(dashboard.view.render()), /Installer service briefing|new edition ready/i);
+  for (const [panel, key] of panels) {
+    const tree = await visit(panel);
+    assert.ok(text(tree).includes(current[key]), `display ${key} from the saved URL`);
+    assert.ok(!text(tree).includes(old[key]), `late replies cannot restore old ${key}`);
+    assert.doesNotMatch(text(tree), /Late old observation|new edition ready/i);
+  }
+  await openSettingsConsumer(session, wick, current.wick);
+  await openSettingsConsumer(session, observations, current.observation);
+  assert.deepEqual([...new Set(session.calls.slice(beforeSave).map(({ url }) => url))], [localSettingsUrl]);
+  assert.ok(!session.calls.some(({ operation }) => operation === "dashboard.wait"),
+    "the obsolete refresh cannot start a follow-up dashboard wait");
+  assert.deepEqual(find(session.state.layout, "spaces").content.props.waystationService, session.installed);
+});
+
+const modelA = "fixture/wick-original";
+const modelB = "fixture/wick-other-service";
+const modelDraft = "fixture/wick-new";
+
+function sharedSettingsRequests(session, operation) {
+  return session.calls.filter(call => call.operation === `settings.${operation}`)
+    .map(({ url, params }) => ({ url, params }));
+}
+
+function wickModelField(tree) {
+  return elements(tree, node => node.input && /^Wick model$/i.test(node.label ?? "")).at(-1);
+}
+
+function assertShownWickModel(dialog, value) {
+  const tree = dialog.view.render();
+  assert.match(text(tree), /Wick model/i, "the shared setting has a visible label");
+  const field = wickModelField(tree);
+  if (field) assert.equal(field.input.value(), value);
+  else assert.ok(text(tree).includes(value), "the read-only model is visible as text");
+}
+
+function draftWickModel(dialog, value) {
+  const field = wickModelField(dialog.view.render());
+  assert.ok(field && !field.isDisabled, "an authorized user can edit the accessible Wick model field");
+  field.input.type(value);
+  const save = settingsAction(dialog.view.render(), saveModelLabel);
+  assert.ok(save && !save.isDisabled, "the model has its own enabled Save action");
+  return save;
+}
+
+function sharedModelSession({ canWrite = true } = {}) {
+  const models = new Map([[linuxService.url, modelA], [localSettingsUrl, modelB]]);
+  return settingsSession(profile, {}, {
+    intercept({ url, operation, params }) {
+      if (operation === "settings.get") {
+        assert.deepEqual(params, {});
+        return serviceResult({ wickModel: models.get(url), canWrite });
+      }
+      if (operation === "settings.update") {
+        assert.ok(canWrite, "the dialog may not dispatch a write without permission");
+        assert.deepEqual(params, { wickModel: params.wickModel });
+        assert.equal(typeof params.wickModel, "string");
+        models.set(url, params.wickModel);
+        return serviceResult({ wickModel: models.get(url), canWrite });
+      }
+    },
+  });
+}
+
+test("Shared Wick model settings display the named authority and save separately from the local URL", async () => {
+  const session = sharedModelSession();
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  const dialog = await openSettings(session, sidebar);
+  const tree = dialog.view.render();
+  const description = text(tree);
+  assert.match(description, /\blocal\b.*(?:Herdr|profile|installation)|only (?:on|for|to) this/i);
+  assert.match(description, /\bshared\b|all (?:users|clients)|everyone/i, "explain that the model is shared");
+  assert.ok(description.includes(linuxService.url), "name the active service that receives shared changes");
+  assertShownWickModel(dialog, modelA);
+  assert.ok(sharedSettingsRequests(session, "get").some(call => call.url === linuxService.url));
+  assert.ok(sharedSettingsRequests(session, "get").every(({ params }) => Object.keys(params).length === 0));
+
+  settingsInput(dialog).type(localSettingsUrl);
+  const modelSave = draftWickModel(dialog, modelDraft);
+  const urlSave = settingsAction(dialog.view.render(), saveUrlLabel);
+  assert.ok(urlSave && !urlSave.isDisabled, "the local URL draft has a separate Save action");
+  assert.notEqual(urlSave.click, modelSave.click);
+  await clickRow(dialog, modelSave);
+  assert.deepEqual(sharedSettingsRequests(session, "update"), [{ url: linuxService.url, params: { wickModel: modelDraft } }],
+    "send the model to the active authority, not to the URL draft");
+  assert.equal(session.files.has(profilePreferencePath), false, "saving the shared model cannot save the local URL draft");
+  const reopened = await openSettings(session, sidebar);
+  assertShownWickModel(reopened, modelDraft);
+  assert.equal(settingsInput(reopened).value(), linuxService.url, "the local preference did not change");
+});
+
+test("Shared Wick model settings respect read-only capability without asking for credentials", async () => {
+  const session = sharedModelSession({ canWrite: false });
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  const dialog = await openSettings(session, sidebar);
+  const tree = dialog.view.render();
+  assertShownWickModel(dialog, modelA);
+  assert.match(text(tree), /read[- ]only|not (?:authorized|permitted)|permission|cannot (?:edit|change)/i);
+  const field = wickModelField(tree);
+  assert.ok(!field || field.isDisabled, "a read-only result cannot enable model input");
+  const save = settingsAction(tree, saveModelLabel);
+  assert.ok(!save || save.isDisabled, "a read-only result cannot enable model saving");
+  const inputs = elements(tree, item => Object.hasOwn(item, "input"));
+  assert.ok(inputs.some(node => /Waystation service URL/i.test(node.label ?? "")),
+    "the local URL remains an actual input in the read-only shared dialog");
+  for (const node of inputs) {
+    assert.match(node.label ?? "", /^(?:Wick model|.*Waystation service URL.*)$/i, "there is no credential input");
+  }
+  assert.deepEqual(sharedSettingsRequests(session, "update"), []);
+});
+
+test("Shared Wick model settings errors do not block saving a local URL", async t => {
+  for (const [name, failure] of [
+    ["offline", { code: 1, stdout: "", stderr: "fixture transport disconnected" }],
+    ["service error", serviceError("unavailable", "fixture shared setting unavailable")],
+  ]) {
+    await t.test(name, async () => {
+      const session = settingsSession(profile, {}, {
+        intercept: ({ operation }) => operation === "settings.get" ? failure : undefined,
+      });
+      const sidebar = await session.mount("spaces");
+      await visit(sidebar);
+      const dialog = await openSettings(session, sidebar);
+      assert.ok(sharedSettingsRequests(session, "get").some(({ url }) => url === linuxService.url), "exercise the failed read");
+      const tree = dialog.view.render();
+      assert.match(text(tree), /unavailable|offline|could(?: not|n.t)|failed|unable/i, "show a shared-service read error");
+      assert.ok(!wickModelField(tree) || wickModelField(tree).isDisabled);
+      await saveSettings(dialog, localSettingsUrl);
+      assert.equal(JSON.parse(session.files.get(profilePreferencePath))[0], localSettingsUrl);
+      assert.deepEqual(sharedSettingsRequests(session, "update"), [], "saving the local URL never writes the shared model");
+    });
+  }
+});
+
+test("Shared Wick model settings cannot save a stale editor after the local authority changes", async () => {
+  const session = sharedModelSession();
+  const sidebar = await session.mount("spaces");
+  await visit(sidebar);
+  const stale = await openSettings(session, sidebar);
+  assertShownWickModel(stale, modelA);
+  const staleSave = draftWickModel(stale, "fixture/stale-draft");
+  await saveSettings(await openSettings(session, sidebar), localSettingsUrl);
+
+  // An event already queued from the old frame must be guarded even before
+  // the old editor has described a new frame under the changed authority.
+  await clickRow(stale, staleSave);
+  assert.deepEqual(sharedSettingsRequests(session, "update"), [], "do not send the stale draft to either authority");
+  const fresh = await openSettings(session, sidebar);
+  assertShownWickModel(fresh, modelB);
+  assert.ok(text(fresh.view.render()).includes(localSettingsUrl));
+  await clickRow(fresh, draftWickModel(fresh, modelDraft));
+  assert.deepEqual(sharedSettingsRequests(session, "update"), [{ url: localSettingsUrl, params: { wickModel: modelDraft } }],
+    "a freshly loaded editor can save to the new active service");
+});
 
 const wickIssue = "orchard-1";
 const wickUnresolved = "orchard-missing";
@@ -3387,6 +3938,18 @@ function stagedMark(h, row) {
   return { path, content };
 }
 
+async function holdNextIconRead(h, entered) {
+  // Inventory and icon polling have separate timers. Step through the next
+  // few icon ticks, stopping at the actual file read rather than assuming
+  // its first eligible tick also dispatches it.
+  for (let turn = 0; turn < 3; turn++) {
+    const completion = h.tick(1_000);
+    const dispatched = await Promise.race([entered.then(() => true), completion.then(() => false)]);
+    if (dispatched) return { completion };
+  }
+  return null;
+}
+
 function foldProjectMarks(h) {
   const rail = structuredClone(h.state.layout);
   const sidebar = find(rail, "sidebar");
@@ -3436,7 +3999,11 @@ async function cachedIconViews() {
       ],
       machines: [{ name: null, layout: "ready" }, { name: "other-machine", layout: "ready" }],
       hc(args) { io.push([id, "hc", [...args]]); },
-      readTextFile(path) {
+      readTextFile(path, options) {
+        if (path === profilePreferencePath) {
+          assert.equal(options?.on ?? null, null, "the service preference is local");
+          return null;
+        }
         io.push([id, "read", path]);
         return creation?.files.get(path) ?? null;
       },
@@ -3841,7 +4408,9 @@ test("Space marks looks up every eligible checkout even when earlier entries are
       ? serviceResult({ project: repo.project, root: folder })
       : serviceError("unregistered", "The live directory is not this registered repository."),
     readTextFile(path) {
-      const folder = path.slice(0, -"/.waystation/icon.svg".length);
+      const iconSuffix = "/.waystation/icon.svg";
+      if (!path.endsWith(iconSuffix)) return null;
+      const folder = path.slice(0, -iconSuffix.length);
       if (folders.has(folder)) reads.set(folder, (reads.get(folder) ?? 0) + 1);
       return null;
     },
@@ -3980,7 +4549,14 @@ test("Cached project icons stay on the verified Open Space and Activity during a
     agents: [{ ...agent(address, "blocked", title), space: "marked-id" }],
     hc(args) { consumerIO.push(["hc", args]); },
     exec(file) { consumerIO.push(["exec", file]); },
-    readTextFile(path) { consumerIO.push(["read", path]); },
+    readTextFile(path, options) {
+      if (path === profilePreferencePath) {
+        assert.equal(options?.on ?? null, null, "the service preference is local");
+        return null;
+      }
+      consumerIO.push(["read", path]);
+      return null;
+    },
     writeTextFile(path) { consumerIO.push(["write", path]); },
   });
   const activityRow = () => {
@@ -4080,10 +4656,10 @@ test("Space marks discards cached and in-flight artwork when discovery verifies 
   // Separate the inventory poll from the icon refresh that will be held open.
   await h.tick(28_000);
   blockRead = true;
-  const inFlight = h.tick(1_000);
+  let inFlight;
   try {
-    await Promise.race([entered.promise, inFlight]);
-    assert.equal(blockRead, false, "the old project's icon read is in flight");
+    inFlight = await holdNextIconRead(h, entered.promise);
+    assert.ok(inFlight, "the old project's icon read is in flight");
     project = replacement.project;
     await h.tick(31_000);
     const tree = await visit(h, 2);
@@ -4092,7 +4668,7 @@ test("Space marks discards cached and in-flight artwork when discovery verifies 
     assert.equal(markImages(markedOpenRow(tree)).length, 0, "the new Open project must not inherit the old mark");
   } finally {
     oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
-    await inFlight;
+    await inFlight?.completion;
   }
   const tree = h.view.render();
   assert.equal(markImages(closedProjectRow(tree, repo)).length, 0, "the old result cannot restore the revoked Closed mark");
@@ -4153,10 +4729,10 @@ test("Space marks ignores an in-flight icon read from before a route outage", as
   // loaded one tick later, so only its read should be in flight at the outage.
   await h.tick(28_000);
   blockRead = true;
-  const inFlight = h.tick(1_000);
+  let inFlight;
   try {
-    await Promise.race([entered.promise, inFlight]);
-    assert.equal(blockRead, false, "the remote icon read has begun");
+    inFlight = await holdNextIconRead(h, entered.promise);
+    assert.ok(inFlight, "the remote icon read has begun");
     h.state.remote = [{ ...remote, state: "asleep" }];
     h.state.machines = h.state.machines.filter(slot => slot.name !== remote.name);
     assert.match(row(h.view.render()).label, /Unavailable/);
@@ -4167,7 +4743,7 @@ test("Space marks ignores an in-flight icon read from before a route outage", as
     assert.doesNotMatch(row(h.view.render()).label, /Unavailable/, "the same core is back before the old read finishes");
   } finally {
     oldRead.resolve(orchardIcon.replace("#d16c31", "#121212"));
-    await inFlight;
+    await inFlight?.completion;
   }
   assert.equal(stagedMark(h, row(h.view.render())).path, original.path,
     "a response started on the old route cannot replace the verified cached icon");
