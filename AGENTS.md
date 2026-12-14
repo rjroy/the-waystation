@@ -41,6 +41,9 @@ cp -rf source dest          # NOT: cp -r source dest
   orchestration must call the installer, not duplicate it. Use disposable
   environments for development and CI. Do not deploy to `gsai` or change
   live services or ingress as part of a test, merge, or release.
+- **Remote Herdr clients:** Follow the [hc upgrade procedure](docs/herdr-remote-upgrades.md).
+  Use the connected machine, stage before publishing, and never roll back
+  solely because Herdr rewrites its own layout state.
 
 <!-- BEGIN WAYSTATION INTEGRATION v:2 -->
 ## Waystation
