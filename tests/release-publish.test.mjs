@@ -22,14 +22,14 @@ function write(path, content, mode) {
 
 function writeArtifact(directory, source, { packageVersion, validShape = true, marker, variant = "original" }) {
   const bin = Object.fromEntries(
-    ["waystation", "waystation-service", "waystation-backup", "waystation-migrate", "waystation-herdr"]
+    ["waystation", "waystation-service", "waystation-migrate", "waystation-herdr"]
       .map((name) => [name, `./bin/${name}.mjs`]),
   );
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   write(join(source, "app/package.json"), JSON.stringify({
     name: "the-waystation", type: "module", version: packageVersion, bin, exports,
   }));
-  for (const path of [...Object.values(bin), ...Object.values(exports)]) {
+  for (const path of [...Object.values(bin), ...Object.values(exports), "scripts/waystation-nightly.mjs"]) {
     write(join(source, "app", path), `import { writeFileSync } from "node:fs";
 // ${variant} payload
 writeFileSync(${JSON.stringify(marker)}, "unexpected execution");

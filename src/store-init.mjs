@@ -7,7 +7,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
-import { recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
+import { knowledgeJournalPath, recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
 import { repositoryForGitDirectory } from "./github-repository.mjs";
 import { encodeProject, parseProject, readProject, readProjects, resolveProjectId, validProjectName } from "./project-records.mjs";
 import { renameProjectLocked, validateIssueImage } from "./issue-store.mjs";
@@ -39,7 +39,7 @@ function regularFile(path) {
   if (!stat.isFile() || stat.isSymbolicLink()) fail(`Invalid metadata or record: ${path}`);
 }
 
-function directory(path) {
+export function assertStoreDirectory(path) {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink()) fail(`Invalid store directory: ${path}`);
 }
@@ -79,18 +79,29 @@ export function readStoreEpoch(store) {
   const path = join(store, "epoch");
   regularFile(path);
   const match = /^# Store epoch\n\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\n$/.exec(readFileSync(path, "utf8"));
-  if (!match) fail("Invalid store epoch metadata");
+  if (!match) fail(`Invalid store epoch metadata: ${path}`);
   return match[1];
+}
+
+export function readStoreIssuedIds(store) {
+  const path = join(store, "issued-ids.md");
+  regularFile(path);
+  return parseIssuedIds(readFileSync(path, "utf8"));
+}
+
+export function readStoreWorkerRoster(store) {
+  const path = join(store, "workers.md");
+  regularFile(path);
+  return parseWorkerRoster(readFileSync(path));
 }
 
 export function validateControlRecords(store) {
   try {
-    directory(store);
-    for (const name of ["issued-ids.md", "workers.md"]) regularFile(join(store, name));
+    assertStoreDirectory(store);
     readStoreEpoch(store);
-    parseIssuedIds(readFileSync(join(store, "issued-ids.md"), "utf8"));
-    parseWorkerRoster(readFileSync(join(store, "workers.md")));
-    directory(join(store, "projects"));
+    readStoreIssuedIds(store);
+    readStoreWorkerRoster(store);
+    assertStoreDirectory(join(store, "projects"));
   } catch (error) {
     if (error.code === "ENOENT") fail(`Store missing or damaged; initialize a new store or recover missing metadata: ${store}`);
     throw error;
@@ -100,6 +111,17 @@ export function validateControlRecords(store) {
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const isDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const journalPath = (store) => join(dirname(store), `.${basename(store)}.waystation-journal`);
+
+export function pendingStoreTransactions(store) {
+  return [journalPath(store), knowledgeJournalPath(store)].filter((path) => {
+    try { lstatSync(path); }
+    catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    return true;
+  });
+}
 
 function currentBytes(path) {
   try { regularFile(path); return readFileSync(path); }
@@ -117,8 +139,8 @@ function journalEntries(store, journal) {
   if (!(transfer || reservation || projectUpdate || rename) || !Array.isArray(journal.entries) ||
       (reservation ? journal.entries.length !== 2 : projectUpdate ? journal.entries.length !== 1 : journal.entries.length === 0) ||
       (rename && (namedRename ? !validProjectName(journal.name) : journal.name !== undefined))) fail("Invalid transaction journal");
-  directory(store);
-  directory(join(store, projectUpdate || rename ? "projects" : "issues"));
+  assertStoreDirectory(store);
+  assertStoreDirectory(join(store, projectUpdate || rename ? "projects" : "issues"));
   if (!reservation && journal.epoch !== readStoreEpoch(store)) fail("Transaction epoch conflict; operator recovery required");
   const paths = new Set();
   const entries = journal.entries.map((entry) => {
@@ -157,7 +179,7 @@ function journalEntries(store, journal) {
   });
   if (reservation && !paths.has("issued-ids.md")) fail("Invalid transaction journal paths");
   if (rename) {
-    if (entries.some(({ path }) => path.startsWith("issues/"))) directory(join(store, "issues"));
+    if (entries.some(({ path }) => path.startsWith("issues/"))) assertStoreDirectory(join(store, "issues"));
     const oldPath = `projects/${journal.oldId}.md`, newPath = `projects/${journal.newId}.md`;
     const projects = entries.filter(({ path }) => path.startsWith("projects/"));
     const removed = projects.find(({ path, after }) => path === oldPath && after === null);
@@ -381,8 +403,8 @@ export function gitCommonDirectory(repo) {
 function recoverRegistrationTemps(store) {
   const projects = join(store, "projects");
   try {
-    directory(store);
-    directory(projects);
+    assertStoreDirectory(store);
+    assertStoreDirectory(projects);
   } catch (error) {
     if (error.code === "ENOENT") return;
     throw error;

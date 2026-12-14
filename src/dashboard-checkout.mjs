@@ -263,13 +263,13 @@ function contains(parent, child) {
   return path !== ".." && !path.startsWith(`..${sep}`);
 }
 
-export function checkoutExcerpt(store, archive, checkout, tool, params, redact) {
+export function checkoutExcerpt(store, archiveRoots, checkout, tool, params, redact) {
   try {
     const root = dirname(checkout.common);
     if (realpathSync(root) !== root || !lstatSync(checkout.common).isDirectory()) return;
     // An overlapping checkout could bypass scoped store reads, including
     // via Git history. Reject the whole checkout before any tool runs.
-    for (const path of [store, archive]) {
+    for (const path of new Set([store, ...archiveRoots])) {
       const privateRoot = realpathSync(path);
       if (contains(root, privateRoot) || contains(privateRoot, root)) return;
     }

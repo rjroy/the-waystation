@@ -7,7 +7,6 @@ import { ArtifactError, inventoryApplication, inventoryArtifact, stageArtifact }
 export const appBins = {
   waystation: "./bin/waystation.mjs",
   "waystation-service": "./bin/waystation-service.mjs",
-  "waystation-backup": "./bin/waystation-backup.mjs",
   "waystation-migrate": "./bin/waystation-migrate.mjs",
   "waystation-herdr": "./bin/waystation-herdr.mjs",
 };
@@ -643,7 +642,7 @@ function inspectManagedCli(path, currentApp, nextApp) {
   return { path, state, nextTarget };
 }
 
-const backupBin = appBins["waystation-backup"];
+const backupBin = "./bin/waystation-backup.mjs";
 
 function backupLinkState(path) {
   const code = "target_drift";
@@ -731,13 +730,11 @@ async function inspectActivation(artifact, manifest, manifestDigest, host, confi
     current.appDir, next.appDir, waystationService);
   let backupCli;
   let previousBackup;
-  if (activation.backupCli) {
+  if (activation.backupCli && inspectPath(activation.backupCli, "symlink", { code: "target_drift", optional: true })) {
     const path = activation.backupCli;
     const state = backupLinkState(path);
-    const nextTarget = join(next.appDir, backupBin);
-    inspectExecutableCli(nextTarget, "artifact_incompatible");
     previousBackup = retainedBackup(path, state, (directory) => permittedPreviousBackup(directory, host, config, artifact.directory));
-    backupCli = { path, state, nextTarget };
+    backupCli = { path, state };
   }
   return {
     preview: { current, next, components: ["service", "cli", ...(openCode ? ["opencode"] : [])] },
@@ -765,14 +762,14 @@ function upgradeChanges(record, openCode, cli, nextApp, backupCli) {
       ...record.state, text: replaceSpan(record.state.text, record.entryOffset, record.entry.length, nextService),
     } },
     ...(openCode ? [openCode] : []),
-    ...[cli, ...(backupCli ? [backupCli] : [])].map(({ path, state, nextTarget }) =>
-      ({ path, kind: "link", before: state, after: { ...state, target: nextTarget } })),
+    { path: cli.path, kind: "link", before: cli.state, after: { ...cli.state, target: cli.nextTarget } },
+    ...(backupCli ? [{ path: backupCli.path, kind: "link", before: backupCli.state, after: null }] : []),
   ];
 }
 
 // Re-derive the only permitted edits from the receipt preimages and freshly
 // authorized paths, without reading files at any path named by those preimages.
-export async function receiptMatchesUpgrade(host, artifactDirectory, changes, readiness) {
+export async function receiptMatchesUpgrade(host, artifactDirectory, changes, readiness, previousBackup) {
   const { appDir, service, openCodeConfig, activation, waystationService } = host;
   const nextApp = join(artifactDirectory, "app");
   const record = linkedUnitImage(service.unitSource, changes[0].before,
@@ -780,10 +777,9 @@ export async function receiptMatchesUpgrade(host, artifactDirectory, changes, re
   inspectIngress(service, record);
   const openCode = waystationService
     ? await openCodePluginChange(openCodeConfig, changes[1].before, appDir, nextApp, waystationService) : null;
-  const cli = { path: activation.cli, state: changes.at(activation.backupCli ? -2 : -1).before,
+  const cli = { path: activation.cli, state: changes.at(previousBackup ? -2 : -1).before,
     nextTarget: join(nextApp, appBins.waystation) };
-  const backupCli = activation.backupCli ? { path: activation.backupCli, state: changes.at(-1).before,
-    nextTarget: join(nextApp, backupBin) } : undefined;
+  const backupCli = previousBackup ? { path: activation.backupCli, state: changes.at(-1).before } : undefined;
   return fingerprint(changes) === fingerprint(upgradeChanges(record, openCode, cli, nextApp, backupCli)) &&
     fingerprint(readiness ?? null) === fingerprint(upgradeReadiness(service, record, appDir, nextApp));
 }
@@ -854,13 +850,13 @@ export function activationApproval({ kind, config, configHash, registration, uni
     artifact, previousApp, changes, readiness, herdr ?? null, ...(previousBackup === undefined ? [] : [previousBackup])]);
 }
 
-function addBackupPreview(preview, path, nextApp, previousBackup, state) {
-  if (!path) return;
+function addBackupPreview(preview, backupCli, previousBackup) {
+  if (!backupCli) return;
+  const { path, state } = backupCli;
   preview.components.push("backup-cli");
-  preview.backupCli = { path, before: previousBackup ? {
+  preview.backupCli = { path, before: {
     target: state.target, resolved: join(previousBackup.directory, backupBin),
-  } : null,
-    after: join(nextApp, backupBin) };
+  }, after: null };
 }
 
 function addHerdrPreview(preview, herdr) {
@@ -879,7 +875,6 @@ async function freshPlan({ artifact, manifest, manifestDigest, config, host, sta
   const herdr = host.activation.herdr ? await prepareHerdr(artifact, host, candidate, readiness.node) : undefined;
   const components = ["service", "cli", ...(host.waystationService ? ["opencode"] : [])];
   const activation = { mode: "fresh", current: null, next: candidate.next, components };
-  addBackupPreview(activation, host.activation.backupCli, candidate.next.appDir);
   addHerdrPreview(activation, herdr);
   const transaction = {
     kind: "fresh", config, configHash: fingerprint(state), registration: null, unit: host.service.unit,
@@ -917,7 +912,7 @@ export async function inspectPlan(directory, config) {
   if (activation === undefined) return { preview };
   const intent = await inspectActivation(artifact, manifest, manifestDigest, host, config, current.version);
   const herdr = activation.herdr ? await prepareHerdr(artifact, host, intent, record.node) : undefined;
-  addBackupPreview(intent.preview, activation.backupCli, intent.preview.next.appDir, intent.previousBackup, intent.backupCli?.state);
+  addBackupPreview(intent.preview, intent.backupCli, intent.previousBackup);
   addHerdrPreview(intent.preview, herdr);
   const configHash = fingerprint(state);
   const registration = service.unitSource === undefined ? null : linkState(service.unit, "target_drift");

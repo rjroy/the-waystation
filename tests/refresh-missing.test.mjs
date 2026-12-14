@@ -253,7 +253,6 @@ test("refresh treats a lost issue record as a ledger hole, and git checkout rest
     return result.stdout;
   }
   const git = (...args) => run("git", args);
-  const cli = (name, ...args) => run(process.execPath, [join(root, "bin", `waystation-${name}.mjs`), ...args]);
   git("config", "user.name", "Restore Test");
   git("config", "user.email", "restore@example.invalid");
   writeFileSync(join(f.repo, "tracked.txt"), "fixture\n");
@@ -264,11 +263,12 @@ test("refresh treats a lost issue record as a ledger hole, and git checkout rest
   const guide = f.knowledge("add", {
     session: "session-a", scope: "alpha", path: "guide.md", content: "Surviving knowledge",
   });
-  cli("backup", "checkpoint");
+  git("add", "--all", "--", "data");
+  git("commit", "-qm", "Store fixture");
   rmSync(join(f.store, "issues", `${reserved.id}.md`));
   // A hole in the ledger is a hard error, not an availability category.
   assert.throws(() => f.refresh({ issueIds: [reserved.id, survivor.id] }), /ledger|missing|recover|invalid/i);
-  // Restore is plain git: the checkpointed record is ordinary committed content.
+  // Restore is plain Git: the missing record is ordinary committed content.
   git("checkout", "HEAD", "--", `data/issues/${reserved.id}.md`);
   const absent = ["alpha-000", "alpha-001", "alpha-002"].find((id) => ![survivor.id, reserved.id].includes(id));
   const result = f.refresh({ issueIds: [reserved.id, absent, survivor.id], knowledgePaths: [guide.path] });

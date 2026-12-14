@@ -12,7 +12,7 @@ opencode plugin add "github:rjroy/the-waystation#${WAYSTATION_RELEASE_TAG:?Set t
 
 An existing tag does not include later working-tree changes. The [OpenCode setup runbook](docs/ai-install.md) describes the HTTPS configuration for a compatible build. Use `serviceUrl` in the OpenCode plugin options and `WAYSTATION_URL` for application CLI commands. Use an HTTPS origin with a trusted certificate, without credentials, a path, a query, or a fragment. There is no socket or direct-store fallback.
 
-Only the daemon and authority-local commands need store access. On the authority, set `WAYSTATION_STORE` to the absolute store path alongside `WAYSTATION_URL` and leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET` unset. Administration (`waystation init`, `register`, `setup`, and related commands) and `waystation-backup` use the explicit local store. A URL-only shell cannot run those commands, and explicit `WAYSTATION_MODE=service` blocks them even when a store is set. Application commands use HTTPS only and ignore the store setting. `waystation-migrate` remains a separate local rehearsal command with its own staging safeguards.
+Only the daemon and authority-local commands need store access. On the authority, set `WAYSTATION_STORE` to the absolute store path alongside `WAYSTATION_URL` and leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET` unset. Administration (`waystation init`, `register`, `setup`, and related commands) uses the explicit local store. A URL-only shell cannot run those commands, and explicit `WAYSTATION_MODE=service` blocks them even when a store is set. Application commands use HTTPS only and ignore the store setting. `waystation-migrate` remains a separate local rehearsal command with its own staging safeguards. See [Waystation doctor](docs/waystation-doctor.md) for read-only checks of the local store.
 
 The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
 
@@ -58,11 +58,11 @@ waystation register alpha /tmp/opencode/project-A --name "Project Alpha"
 
 This rehearsal exercises generic Waystation setup only. The synthetic `project-A` repository has no GitHub origin, so it cannot run Wick on its own. Use the [Wick prerequisites](#wick-whats-next) for that integration.
 
-The installed package creates npm shims `waystation`, `waystation-backup`, and `waystation-migrate`. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+The installed package creates npm shims `waystation`, `waystation-service`, `waystation-migrate`, and `waystation-herdr`. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
 
 Run `waystation set-project-name <id> <display-name>` on the authority with `WAYSTATION_STORE` set to change only the display name. The command accepts the current project ID or a prior ID.
 
-Use `waystation rename-project <old-id> <new-id> [--name <display-name>]` to change the ID. By default the display name stays the same. Supply `--name` to change both in one recoverable update. The command changes issue prefixes while keeping their suffixes and updates structured references. Old project and issue IDs remain valid links, and the prior project IDs cannot be registered or used as rename destinations. Re-read an affected issue before patching it, since rewriting its metadata changes its revision. Project knowledge keeps its original storage scope so existing revisions and reviews remain valid; use the canonical project ID or an alias to access it through Waystation. Run `waystation-backup checkpoint` separately to save the change in Git.
+Use `waystation rename-project <old-id> <new-id> [--name <display-name>]` to change the ID. By default the display name stays the same. Supply `--name` to change both in one recoverable update. The command changes issue prefixes while keeping their suffixes and updates structured references. Old project and issue IDs remain valid links, and the prior project IDs cannot be registered or used as rename destinations. Re-read an affected issue before patching it, since rewriting its metadata changes its revision. Project knowledge keeps its original storage scope so existing revisions and reviews remain valid; use the canonical project ID or an alias to access it through Waystation. Save the change with [ordinary Git](#backup).
 
 ### Managed AGENTS.md block
 
@@ -220,7 +220,7 @@ On the shared OpenCode host, use a dedicated absolute directory outside every Gi
 
 The guard exposes ten scoped, read-only investigation tools for registered verified checkouts, Git, Waystation data, and the preceding edition. Evidence is requested only through `POST /v1/wick/dashboard/investigate` with an ephemeral token bound to that run; this is not arbitrary shell access or delegation. The guard denies all other tools and permissions, isolates the prompt and admitted investigation results from ambient session context, and limits a run to eight model steps, 24 tool calls, 16 KiB per tool result, and a five-minute lease. It refuses nonempty provider, model, or selected-variant request-body overlays, and defers if it cannot verify those settings. These are host-guard limits, not a promise of exactly one model request.
 
-The generated edition's `evidence.sources` registry retains every successful investigation result, including excerpts not cited by the generated prose, so the evidence trail can be inspected during replay. These results are archived and expire with the edition under the [archive retention policy](#wick-dashboard-archive). Retained editions created before live investigation remain replayable. Treat provider access, ingress reachability, and archive retention as privacy boundaries: the selected provider receives evidence returned during the run, and every client admitted by trusted HTTPS ingress can request the permitted portfolio and archive scope. Keep secrets and unrelated private data out of registered checkout and Waystation content. Keep the archive private and untracked: a Git ignore rule excluding it is being implemented. Saved editions and replay remain available with generation disabled.
+The generated edition's `evidence.sources` registry retains every successful investigation result, including excerpts not cited by the generated prose, so the evidence trail can be inspected during replay. These results are archived and expire with the edition under the [archive retention policy](#wick-dashboard-archive). Retained editions created before live investigation remain replayable. Treat provider access, ingress reachability, and archive retention as privacy boundaries: the selected provider receives evidence returned during the run, and every client admitted by trusted HTTPS ingress can request the permitted portfolio and archive scope. Keep secrets and unrelated private data out of registered checkout and Waystation content. If the authority opts in to tracking the archive in Git, keep the store repository and its remotes private. Saved editions and replay remain available with generation disabled.
 
 #### Limits and recovery
 
@@ -252,32 +252,29 @@ Prior disposable host checks are documented in `.lore/work/validation/projman-re
 
 ## Backup
 
-Backups are Git itself. `data/` is tracked on the checkout's branch; a checkpoint is a path-scoped commit of `data`; recovery is ordinary Git (`git checkout`, `git revert`, `git log`). The backup command binds to the Git checkout that contains `WAYSTATION_STORE`; it can be invoked from elsewhere, but running it from that checkout is recommended. Git checkpoints need a commit identity; set it **locally in the checkout only**, never globally:
+Backups are ordinary Git commits of `data/` on the store checkout's branch. For a manual snapshot, coordinate with writers so they do not change the store while you stage and commit. Configure the commit identity locally in that checkout, not globally:
 
 ```sh
-cd /tmp/opencode/waystation-checkout
+cd "$WAYSTATION_CHECKOUT"
 git config user.name "Waystation Fixture"
 git config user.email "fixture@example.invalid"
-waystation-backup checkpoint
+git add --all -- data
+git commit --only -m "Save Waystation data" -- data
 ```
 
-A checkpoint commits `data` on the current branch and leaves unrelated staged checkout state untouched. An unchanged data directory is a clean no-op. The allocator continuity guard refuses creation when committed history carries an issued ID that the live ledger no longer lists: Git history is the reservation evidence, so a rolled-back or reverted ledger must be reconciled with Git, not by deleting IDs.
+Publish explicitly with `git push origin HEAD:refs/heads/master` if that is the intended destination. Recovery uses ordinary Git (`git checkout`, `git revert`, `git log`). Git history also records issue ID reservations. Creation and project rename refuse to proceed if a historical reservation is missing from the live ledger. Reconcile a rolled-back ledger with Git history, not by deleting IDs.
 
-Publishing is a separate, explicit operation:
-
-```sh
-waystation-backup push --remote origin --branch master
-```
-
-Push publishes the current HEAD to the named branch of the configured remote. Nothing pushes automatically unless you schedule it.
+The [nightly runbook](docs/waystation-nightly.md) replaces the retired `waystation-backup` job. The job requires a local store and passing integrity checks before staging. It commits only `data/`, leaves unrelated staged files alone, and pushes to `origin/master` even on an unchanged run so failed pushes can be retried. Installing Waystation does not activate the timer.
 
 ### Wick Dashboard archive
 
-Committed editions and their evidence live in a private directory beside the store (`.data.dashboard` if the store directory is named `data`). The Waystation service prunes editions and their evidence once they are more than seven days past publication. It always keeps the latest committed edition for each project and for the portfolio, even if that scope is no longer active. The replay list's display limit does not control retention.
+Dashboard editions and evidence stay local unless the authority explicitly opts in to Git tracking. On an existing authority, [cut over the nightly job](docs/waystation-nightly.md) before retiring its launcher. Then upgrade and verify a dashboard-compatible daemon while the archive is still local-only. Keep the old daemon running until the installer takes over: it checks the active daemon and may restart it if the upgrade fails. Only after the new daemon is verified should an operator separately approve and follow the [dashboard migration runbook](docs/waystation-dashboard-migration.md) to move durable editions and evidence into `data/dashboard/`.
+
+The Waystation service prunes editions and their evidence once they are more than seven days past publication. It always keeps the latest committed edition for each project and for the portfolio, even if that scope is no longer active. The replay list's display limit does not control retention.
 
 Expired editions are unavailable for replay even if background cleanup has not yet removed their files. Cleanup runs in batches and can take several passes after an upgrade or restart.
 
-Keep the archive and its lock out of Git; `waystation-backup checkpoint` does not include them. Use a separate private backup if you need replay after store recovery, and keep the archive's head files and retained editions together. Replay requires the committed chain, the same store epoch, and the matching scope. After pruning, don't open the archive with an older service that does not understand retention metadata.
+After opting in, the durable archive is part of normal store commits. Keep the sibling dashboard runtime directory and lock out of Git. Replay requires the committed chain, the same store epoch, and the matching scope. Pruning removes expired files from the current archive, not from earlier Git commits or remotes. After pruning, don't open the archive with an older service that does not understand retention metadata.
 
 ### Observation reader rollout
 

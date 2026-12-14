@@ -28,12 +28,12 @@ function write(path, value, mode = 0o600) {
 function writeArtifact(path, marker) {
   const bin = {
     waystation: "./bin/waystation.mjs", "waystation-service": "./bin/waystation-service.mjs",
-    "waystation-backup": "./bin/waystation-backup.mjs", "waystation-migrate": "./bin/waystation-migrate.mjs",
+    "waystation-migrate": "./bin/waystation-migrate.mjs",
     "waystation-herdr": "./bin/waystation-herdr.mjs",
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   write(join(path, "app/package.json"), JSON.stringify({ name: "the-waystation", version: "3.1.0", type: "module", bin, exports }));
-  for (const entry of [...Object.values(bin), ...Object.values(exports)]) {
+  for (const entry of [...Object.values(bin), ...Object.values(exports), "scripts/waystation-nightly.mjs"]) {
     write(join(path, "app", entry), `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
@@ -226,7 +226,7 @@ for (const existingConfig of [false, true]) {
       ["absent", registration], ["absent", registration], ["start", expectedTarget(f), true],
     ]);
     assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
-    assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined, "fresh hosts must opt in");
+    assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined, "fresh install must not create a retired CLI");
     assert.match(readFileSync(f.service.unitSource, "utf8"), /^RuntimeDirectoryPreserve=yes$/m);
     const text = readFileSync(f.openCodeConfig, "utf8");
     const registered = jsonc.parse(text).plugins.find(({ package: path }) => path === f.app);
@@ -277,19 +277,18 @@ for (const existingConfig of [false, true]) {
   });
 }
 
-test("fresh opt-in installs and verifies both CLI links and rollback removes them", (t) => {
+test("fresh install tolerates an absent legacy backup target without creating a launcher", (t) => {
   const f = fixture(t, { backup: true, waystationService: null });
   const sibling = join(dirname(f.cli), "unrelated-cli");
   write(sibling, "fixture user-owned sibling\n", 0o700);
   const beforeSibling = snapshot(sibling);
-  const { digest, components } = plan(f);
-  assert.ok(components.some((component) => /backup/i.test(component)));
+  const { digest } = plan(f);
   assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined);
 
   const applied = command(f, "apply", digest);
   assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
   assert.equal(readlinkSync(f.cli), join(f.app, "bin/waystation.mjs"));
-  assert.equal(readlinkSync(f.backupCli), join(f.app, "bin/waystation-backup.mjs"));
+  assert.equal(lstatSync(f.backupCli, { throwIfNoEntry: false }), undefined);
   const installed = snapshot(f.dir);
   const verified = command(f, "verify", digest);
   assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
@@ -303,7 +302,7 @@ test("fresh opt-in installs and verifies both CLI links and rollback removes the
   assert.deepEqual(snapshot(sibling), beforeSibling);
 });
 
-test("fresh backup CLI opt-in does not overwrite an existing file", (t) => {
+test("fresh install will not treat a wrapper at the legacy backup path as a managed launcher", (t) => {
   const f = fixture(t, { backup: true, waystationService: null });
   write(f.backupCli, "fixture pre-existing file\n", 0o700);
   const before = snapshot(f.dir);

@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import jsonc from "jsonc-parser";
-import { appBins, appendJsonc, cleanAbsolute, desktopPluginOptions, fileState, inspectPath, PlanError } from "./waystation-install.mjs";
+import { appendJsonc, cleanAbsolute, desktopPluginOptions, fileState, inspectPath, PlanError } from "./waystation-install.mjs";
 
 const drift = "target_drift";
 const unitName = "waystation-service.service";
@@ -247,14 +247,13 @@ function unitImage({ store, runtimeName, readiness: { socket, node, entrypoint }
 }
 
 function coreChanges(paths, before, inspectLocal) {
-  const { openCodeConfig, app, cli, cliTarget, backupCli, unitSource, unit, wants, store, waystationService } = paths;
+  const { openCodeConfig, app, cli, cliTarget, unitSource, unit, wants, store, waystationService } = paths;
   const owner = { uid: process.geteuid(), gid: process.getegid() };
   const link = (path, target) => ({ kind: "link", path, before: null, after: { target, ...owner } });
   return [
     ...(waystationService ? [{ kind: "file", path: openCodeConfig, before,
       after: openCodeImage(openCodeConfig, before, app, store, owner, waystationService, inspectLocal) }] : []),
     link(cli, cliTarget),
-    ...(backupCli ? [link(backupCli, join(app, appBins["waystation-backup"]))] : []),
     { kind: "file", path: unitSource, before: null, after: { text: unitImage(paths), mode: 0o644, ...owner } },
     link(unit, unitSource),
     link(wants, unit),
@@ -265,10 +264,11 @@ export function planFreshCore(input) {
   const paths = freshPaths(input);
   const { app, openCodeConfig, cli, backupCli, unitSource, unit, wants, runtimeDir, store, socketParent,
     cliTarget, readiness, waystationService } = paths;
-  const absentTargets = [cli, unitSource, unit, wants, ...(backupCli ? [backupCli] : [])];
+  const absentTargets = [cli, unitSource, unit, wants];
   const targets = [...absentTargets, ...(waystationService ? [openCodeConfig] : [])];
   for (const parent of new Set(targets.map(dirname))) ownerDirectory(parent);
   for (const path of absentTargets) absent(path);
+  if (backupCli) absent(backupCli);
   ownerDirectory(store, { privateOnly: true });
   ownerDirectory(runtimeDir);
   const runtime = ownerDirectory(socketParent, { privateOnly: true, optional: true });
@@ -278,7 +278,6 @@ export function planFreshCore(input) {
   absent(readiness.socket);
   executable(readiness.node, drift);
   executable(cliTarget, "artifact_incompatible");
-  if (backupCli) executable(join(app, appBins["waystation-backup"]), "artifact_incompatible");
   const configEntry = waystationService && inspectPath(openCodeConfig, "file", { code: drift, optional: true });
   if (configEntry && configEntry.nlink !== 1) fail(drift, openCodeConfig, "Expected a single-link OpenCode file.");
   const before = configEntry ? fileState(openCodeConfig, drift) : null;
@@ -287,7 +286,7 @@ export function planFreshCore(input) {
 
 // Rebuild from the approved preimage, not from any current targets or artifact files.
 export function freshCoreChangesMatch({ host, config, directory, changes }) {
-  const expectedCount = 4 + Number(Boolean(host.waystationService)) + Number(Boolean(host.activation.backupCli));
+  const expectedCount = 4 + Number(Boolean(host.waystationService));
   if (!Array.isArray(changes) || changes.length !== expectedCount) return false;
   try {
     const before = host.waystationService ? changes[0]?.before : null;

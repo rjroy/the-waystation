@@ -15,6 +15,7 @@ export const hashPattern = /^[a-f0-9]{64}(?![\s\S])/;
 export const hashBytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const fingerprint = (file) => file === null ? null : hashBytes(file.bytes);
 const journalPath = (store) => join(dirname(store), `.${basename(store)}.waystation-knowledge-journal`);
+export { journalPath as knowledgeJournalPath };
 const descriptorPath = (fd, name) => join("/proc/self/fd", String(fd), name);
 
 export function validKnowledgePath(path) {

@@ -4,6 +4,7 @@ import { requireLocalCommandConfig, requireServiceConfig, serviceLookupSelection
 import { creationUsage, runCreation } from "../src/creation-client.mjs";
 import { runObservation } from "../src/observation-cli.mjs";
 import { issueListUsage, runIssueCommand } from "../src/issue-cli.mjs";
+import { doctorUsage, runDoctor } from "../src/doctor.mjs";
 
 const wickUsage = "Usage: waystation service wick latest|issue " +
   "(--project <slug> | --repository <identity>) [--id <id>] [--expected-project <slug>]";
@@ -30,10 +31,14 @@ try {
   const args = process.argv.slice(2);
   if (args.length === 1 && ["help", "--help", "-h"].includes(args[0])) {
     console.log(adminUsage);
+    console.log(doctorUsage);
     console.log("Usage: waystation selection --core <native-id> --terminal <native-id>");
     console.log(wickUsage);
     console.log(issueListUsage);
     console.log(creationUsage);
+  } else if (args[0] === "doctor") {
+    requireLocalCommandConfig("Doctor diagnostics");
+    process.exitCode = runDoctor(args.slice(1));
   } else if (args[0] === "selection") {
     if (args.length !== 5) throw new Error("Usage: waystation selection --core <native-id> --terminal <native-id>");
     const flags = new Map();

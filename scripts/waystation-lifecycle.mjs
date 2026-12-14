@@ -130,7 +130,7 @@ async function authorize(transaction, config, receipt) {
 
   const { changes, registration, artifact, previousApp, previousBackup } = transaction;
   const allowed = [[service.unitSource, "file"], ...(waystationService ? [[openCodeConfig, "file"]] : []),
-    [activation.cli, "link"], ...(activation.backupCli ? [[activation.backupCli, "link"]] : [])];
+    [activation.cli, "link"], ...(previousBackup ? [[activation.backupCli, "link"]] : [])];
   if (registration?.target !== service.unitSource ||
       !Array.isArray(changes) || changes.length !== allowed.length ||
       allowed.some(([path, kind], index) => changes[index]?.path !== path || changes[index].kind !== kind)) {
@@ -139,14 +139,14 @@ async function authorize(transaction, config, receipt) {
   if (previousApp?.directory !== appDir || !digestPattern.test(previousApp.digest)) {
     fail(invalidReceipt, receipt, "Receipt does not identify the authorized previous application.");
   }
-  if (activation.backupCli ? !previousBackup || !digestPattern.test(previousBackup.digest) ||
-      !permittedPreviousBackup(previousBackup.directory, host, config, artifact?.directory) : previousBackup !== undefined) {
+  if (previousBackup !== undefined && (!activation.backupCli || !digestPattern.test(previousBackup?.digest) ||
+      !permittedPreviousBackup(previousBackup.directory, host, config, artifact?.directory))) {
     fail(invalidReceipt, receipt, "Receipt does not identify the authorized previous backup application.");
   }
   authorizeTargets(host, transaction, config, receipt);
   const oldCli = join(appDir, "bin/waystation.mjs");
   const nextCli = join(artifact.directory, "app/bin/waystation.mjs");
-  const cli = changes.at(activation.backupCli ? -2 : -1);
+  const cli = changes.at(previousBackup ? -2 : -1);
   if (![oldCli, relative(dirname(cli.path), oldCli)].includes(cli.before?.target) ||
       cli.after?.target !== nextCli) {
     fail(invalidReceipt, receipt, "Receipt CLI targets do not match the authorized upgrade.");
@@ -155,9 +155,9 @@ async function authorize(transaction, config, receipt) {
   try {
     for (const { path, kind, before, after } of changes) {
       ownedState(path, kind, before);
-      ownedState(path, kind, after);
+      if (after !== null) ownedState(path, kind, after);
     }
-    matches = await receiptMatchesUpgrade(host, artifact.directory, changes, transaction.readiness) &&
+    matches = await receiptMatchesUpgrade(host, artifact.directory, changes, transaction.readiness, previousBackup) &&
       authorizeHerdr(host, transaction.herdr);
   } catch (error) {
     if (!(error instanceof PlanError)) throw error;
@@ -186,8 +186,9 @@ function ownedState(path, kind, state) {
 }
 
 function readTarget(change) {
-  const { path, kind, before } = change;
-  if (before === null && !inspectPath(path, kind === "file" ? "file" : "symlink", { code: drift, optional: true })) {
+  const { path, kind, before, after } = change;
+  if ((before === null || after === null) &&
+      !inspectPath(path, kind === "file" ? "file" : "symlink", { code: drift, optional: true })) {
     return null;
   }
   return ownedState(path, kind, kind === "file" ? fileState(path, drift) : linkState(path, drift));
@@ -330,7 +331,7 @@ function readJournal(path) {
   }
   if (record?.format !== 2 || !["applied", ...recoverablePhases].includes(record.phase) ||
       !Array.isArray(record.transaction?.changes) || !digestPattern.test(record.transaction.digest ?? "") ||
-      record.transaction.changes.some((change) => change?.before === undefined || !change?.after) ||
+      record.transaction.changes.some((change) => change?.before === undefined || change.after === undefined) ||
       (record.phase === "fresh_removing" && !isFresh(record.transaction))) {
     fail(invalidReceipt, path, "Receipt does not contain a recoverable upgrade.");
   }

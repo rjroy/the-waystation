@@ -31,7 +31,7 @@ opencode plugin list
 
 **Stop on a mismatch.** The installed package must be named `the-waystation` at the approved version. If `plugin add` reports a different name or version, report it instead of accepting it. Do not point the configuration at a tarball or an unrelated scratch directory.
 
-The command shims `waystation`, `waystation-backup` and `waystation-migrate` drive the store and the backups. If the install did not put them on `PATH`, install the same release globally:
+The `waystation` and `waystation-migrate` command shims support store administration and migration rehearsal. If the install did not put them on `PATH`, install the same release globally:
 
 ```bash
 npm install --global --ignore-scripts --no-audit --no-fund "$spec"
@@ -108,4 +108,4 @@ Preserve existing plugins, settings and comments; back up existing configuration
 3. Do not create a throwaway issue in my real store. Use a disposable project **and a separate disposable store** if a write smoke test is needed.
 4. Report the installed plugin version and spec, install path, HTTPS origin, project scope, files changed, checks passed, and any manual check remaining. Include the store path only if you administered it. For rollback, explain how to remove only the new managed entry or restore the prior config. Leave the store, backups, and project data intact.
 
-**Stop after the authorized setup.** Do not provision ingress, migrate live Beads data, change the authoritative tracker, commit or push, or configure a backup remote. Backups are Git-native and authority-local: `waystation-backup checkpoint` commits `data/` on the current branch; `waystation-backup push --remote <remote> --branch <branch>` publishes the current HEAD. Do not schedule or run either without explicit instruction.
+**Stop after the authorized setup.** Do not provision ingress, migrate live Beads data, change the authoritative tracker, commit or push, or configure a backup remote. Backups use ordinary Git in the authority checkout. Changes to the [nightly Git job](waystation-nightly.md), and any manual run that would commit or push, require separate authorization.

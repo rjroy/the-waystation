@@ -27,7 +27,9 @@ node scripts/waystation-release.mjs smoke --archive "$archive" --checksum "$arch
 ```
 
 The build uses the package's npm file selection and lockfile and bundles the
-Herdr payload. npm needs access to the locked dependencies for setup and the
+Herdr payload. The staged application includes the [nightly Git script](waystation-nightly.md)
+and [dashboard migration script](waystation-dashboard-migration.md) under `app/scripts/`.
+Packaging neither runs the scripts nor activates a timer. npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
 checksum, validates and stages the artifact through the installer, and
 checks the staged candidate in scratch space. It plans HTTPS settings for
