@@ -3714,6 +3714,52 @@ test("Space marks clears a Closed icon when the saved folder belongs to a differ
 
 const svgWith = content => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">${content}</svg>`;
 
+const exportSignature = "dGVzdC1zaWduYXR1cmU=";
+const exportMetadata = `<metadata><recraft-signature>{"signed_by": "recraft", "signature_b64": "${exportSignature}", ` +
+  '"signing_algo": "Ed25519", "generation_timestamp": 1, "identifier": "00000000-0000-0000-0000-000000000000"}' +
+  "</recraft-signature></metadata>";
+const withExportDisplay = svg => svg.replace(" viewBox=", ' style="display: block;" viewBox=');
+const appendSvgContent = (svg, markup) => svg.replace("</svg>", `${markup}</svg>`);
+
+test("Space marks stages only artwork from a supported SVG export", async t => {
+  for (const [name, source] of [
+    ["root display alone", withExportDisplay(orchardIcon)],
+    ["metadata and signature alone", appendSvgContent(orchardIcon, exportMetadata)],
+    ["root display and metadata together", appendSvgContent(withExportDisplay(orchardIcon), exportMetadata)],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(() => source, "icon");
+      const { path, content } = stagedMark(h, orchardRow(await visit(h, 2)));
+      assert.deepEqual(h.writes, [`${profile}/${path}`], "write only the profile asset used by the row");
+      assert.ok(content.includes(orchardIcon), "keep the original colors, geometry, opacity, and viewport");
+      assert.doesNotMatch(content, /\bstyle\s*=|<\/?(?:metadata|recraft-signature)\b/);
+      assert.ok(!content.includes(exportSignature), "no signature payload is staged");
+    });
+  }
+});
+
+test("Space marks rejects unsafe or malformed SVG export content", async t => {
+  const exported = appendSvgContent(withExportDisplay(orchardIcon), exportMetadata);
+  for (const [name, source] of [
+    ["different display value", exported.replace("display: block;", "display: none;")],
+    ["additional CSS declaration", exported.replace("display: block;", "display: block; opacity: .5;")],
+    ["style on a shape", exported.replace("<rect ", '<rect style="display: block;" ')],
+    ["script in metadata", exported.replace("</recraft-signature>", "<script>void 0</script></recraft-signature>")],
+    ["external image beside metadata", appendSvgContent(exported,
+      '<image href="https://example.invalid/icon.png" width="24" height="12"/>')],
+    ["malformed signature closing tag", exported.replace("</recraft-signature>", "</metadata>")],
+  ]) {
+    await t.test(name, async () => {
+      const h = await projectMarkHost(() => source, "icon");
+      const row = orchardRow(await visit(h, 2));
+      assert.ok(h.reads.length > 0, "exercise the icon lookup");
+      assert.deepEqual(h.writes, [], "do not stage rejected input");
+      assert.equal(markImages(row).length, 0);
+      assert.equal(glyphFill(row, "S"), "#7461e0");
+    });
+  }
+});
+
 test("Space marks falls back to Letter for missing, unreadable, or unsafe repository SVG", async t => {
   for (const [name, readIcon] of [
     ["absent", () => null],

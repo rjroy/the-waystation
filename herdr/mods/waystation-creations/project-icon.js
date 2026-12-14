@@ -2,11 +2,11 @@ import { createHash } from "crypto";
 import { projectIconAsset } from "./cached-icons.js";
 import { appHome, readTextFile, writeTextFile } from "herdr";
 
-// Accept static SVG artwork, not the full SVG document language. In particular
-// there is no CSS, scripting, hyperlinking, animation, XML entity declaration,
-// or external image/font/resource loading in this profile.
+// Stage static SVG artwork without CSS, scripting, hyperlinking, animation,
+// XML entity declarations, or external image/font/resource loading. A known
+// exporter style and signature may be validated and discarded at the root.
 const elements = new Set(`svg g defs title desc path rect circle ellipse line polygon polyline
-  linearGradient radialGradient stop clipPath mask`.split(/\s+/));
+  linearGradient radialGradient stop clipPath mask metadata recraft-signature`.split(/\s+/));
 const attributes = new Set(`id version viewBox width height preserveAspectRatio x y x1 y1 x2 y2
   cx cy fx fy fr r rx ry d points transform fill fill-rule fill-opacity opacity color
   stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-miterlimit
@@ -15,6 +15,7 @@ const attributes = new Set(`id version viewBox width height preserveAspectRatio 
 const paint = new Set(["fill", "stroke", "clip-path", "mask"]);
 const shapes = new Set(["path", "rect", "circle", "ellipse", "line", "polygon", "polyline"]);
 const xmlSpace = /^[ \t\r\n]*$/;
+const rootDisplay = /^[ \t\r\n]*display[ \t\r\n]*:[ \t\r\n]*block[ \t\r\n]*(?:;[ \t\r\n]*)?$/;
 const declaration = /^<\?xml[ \t\r\n]+version=(["'])1\.0\1(?:[ \t\r\n]+encoding=(["'])UTF-8\2)?(?:[ \t\r\n]+standalone=(["'])(?:yes|no)\3)?[ \t\r\n]*\?>/i;
 const safeText = /^(?:[^&]|&(?:amp|lt|gt|quot|apos);)*$/;
 const numeric = String.raw`[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?`;
@@ -38,6 +39,9 @@ function safeLabel(value) {
 
 function allowsChild(parent, child) {
   if (!parent) return child === "svg";
+  if (child === "metadata") return parent === "svg";
+  if (parent === "metadata") return child === "recraft-signature";
+  if (child === "recraft-signature" || parent === "recraft-signature") return false;
   if (child === "svg" || descriptive(parent) || parent === "stop") return false;
   if (descriptive(child)) return true;
   if (parent === "linearGradient" || parent === "radialGradient") return child === "stop";
@@ -139,6 +143,13 @@ function squareSvg(source) {
   const unresolvedReferences = new Set();
   let viewport;
   let drawable = false;
+  let exportMetadata;
+  let kept = "";
+  let keepFrom = 0;
+  function omit(start, stop) {
+    kept += xml.slice(keepFrom, start);
+    keepFrom = stop;
+  }
   for (let at = 0; at < xml.length;) {
     if (xml.startsWith("<!--", at)) {
       const stop = xml.indexOf("--", at + 4);
@@ -147,7 +158,7 @@ function squareSvg(source) {
       continue;
     }
     const parent = stack.at(-1);
-    const textOnly = descriptive(parent);
+    const textOnly = descriptive(parent) || parent === "recraft-signature";
     if (xml[at] !== "<") {
       const next = xml.indexOf("<", at);
       const stop = next < 0 ? xml.length : next;
@@ -160,13 +171,19 @@ function squareSvg(source) {
       close.lastIndex = at;
       const match = close.exec(xml);
       if (!match || match[1] !== parent) return false;
+      if (parent === "metadata") {
+        if (!exportMetadata.hasSignature) return false;
+        omit(exportMetadata.start, close.lastIndex);
+      }
       stack.pop();
       at = close.lastIndex;
       continue;
     }
+    const start = at;
     tag.lastIndex = at;
     const name = tag.exec(xml)?.[1];
     if (!elements.has(name) || (!parent && viewport) || !allowsChild(parent, name)) return false;
+    const exportTag = name === "metadata" || name === "recraft-signature";
     const attrs = new Map();
     at = tag.lastIndex;
     for (;;) {
@@ -175,9 +192,12 @@ function squareSvg(source) {
       if (!match) break;
       const [, key, doubleQuoted, singleQuoted] = match;
       const value = doubleQuoted ?? singleQuoted;
-      if (attrs.has(key)) return false;
+      if (exportTag || attrs.has(key)) return false;
       if (key === "xmlns") {
         if (parent || value !== "http://www.w3.org/2000/svg") return false;
+      } else if (!parent && key === "style") {
+        if (!rootDisplay.test(value)) return false;
+        omit(at, attr.lastIndex);
       } else if (!parent && key === "role") {
         if (value !== "img") return false;
       } else if (!parent && key === "aria-label") {
@@ -196,6 +216,16 @@ function squareSvg(source) {
     end.lastIndex = at;
     const match = end.exec(xml);
     if (!match) return false;
+    if (exportTag) {
+      if (match[1]) return false;
+      if (name === "metadata") {
+        if (exportMetadata) return false;
+        exportMetadata = { start, hasSignature: false };
+      } else {
+        if (exportMetadata.hasSignature) return false;
+        exportMetadata.hasSignature = true;
+      }
+    }
     if (attrs.has("id")) unresolvedReferences.delete(attrs.get("id"));
     if (!parent) {
       const intrinsic = attrs.has("viewBox") ? viewBoxDimensions(attrs.get("viewBox")) : [];
@@ -217,10 +247,11 @@ function squareSvg(source) {
     at = end.lastIndex;
   }
   if (!viewport || stack.length || !drawable || unresolvedReferences.size) return false;
+  const artwork = kept + xml.slice(keepFrom);
   // The native image loader uses the source's aspect ratio for its raster.
-  // A square outer viewport contains the unmodified art without forcing
+  // A square outer viewport contains the artwork without forcing
   // its own viewBox (or nondefault preserveAspectRatio) to stretch.
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 ${viewport.join(" ")}" preserveAspectRatio="xMidYMid meet">${xml}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 ${viewport.join(" ")}" preserveAspectRatio="xMidYMid meet">${artwork}</svg>`;
 }
 
 export async function loadProjectIcon(folder, machine, current) {
