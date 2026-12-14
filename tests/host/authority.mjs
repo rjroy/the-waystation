@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { startService } from "../../src/service-socket.mjs";
 import { startHttpsFixture } from "../https-fixture.mjs";
 
-export async function startHostAuthority(t, { store, applicationWrite = false, protectedKnowledge = false }) {
+export async function startHostAuthority(t, { store, applicationWrite = false, protectedKnowledge = false, dashboard }) {
   const directory = mkdtempSync("/tmp/opencode/ws-host-authority-");
   const socket = join(directory, "daemon.sock");
   const hostId = protectedKnowledge ? "native-fixture" : undefined;
@@ -17,19 +17,22 @@ export async function startHostAuthority(t, { store, applicationWrite = false, p
       for (const close of cleanup) await close();
     } finally {
       try {
-        if (daemon?.listening) await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        if (daemon?.listening) {
+          daemon.stopWorkers();
+          await new Promise((done, fail) => daemon.close((error) => error ? fail(error) : done()));
+        }
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
     }
   });
-  daemon = await startService({ store, socket, applicationWrite, knowledgeHosts });
+  daemon = await startService({ store, socket, applicationWrite, knowledgeHosts, dashboard });
   const { url, caFile } = await startHttpsFixture({ after: (close) => cleanup.push(close) }, directory, { socket });
   const knowledgeHostFile = protectedKnowledge ? join(directory, "host.json") : undefined;
   if (knowledgeHostFile) {
     writeFileSync(knowledgeHostFile, JSON.stringify({ hostId, token, serviceUrl: url }), { mode: 0o600 });
   }
-  return { url, caFile, hostId, knowledgeHostFile };
+  return { url, caFile, hostId, knowledgeHostFile, socket };
 }
 
 export function hostClientEnv(env, { url, caFile }) {

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseHostVersion, resolveHostBin } from "./host-bin.mjs";
 import { hostClientEnv, startHostAuthority } from "./host/authority.mjs";
+import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const model = { providerID: "wick-dashboard-native", id: "mock" };
@@ -22,6 +23,11 @@ const snapshotSentinel = "WICK_NATIVE_SUPPLIED_SNAPSHOT_DAA3";
 const snapshot = `Waystation work snapshot:\n${JSON.stringify({ summary: snapshotSentinel })}`;
 const apiOptions = () => ({ signal: AbortSignal.timeout(15_000) });
 const dashboardRpcID = "waystation-wick-dashboard";
+const handoff = "WICK_NATIVE_CHECKOUT_HANDOFF";
+const readCallId = "call_dashboard_read";
+const investigationTools = [
+  "git_diff", "git_log", "git_status", "issue", "knowledge", "observations", "prior_edition", "read", "search", "tree",
+].map((name) => `wick_dashboard_${name}`).sort();
 const overlayCases = ["provider", "model", "variant"].map((level) => ({
   level,
   marker: `WICK_NATIVE_${level.toUpperCase()}_BODY_OVERLAY`,
@@ -88,6 +94,7 @@ async function listen(server) {
 
 function startRecorder(t) {
   const requests = [];
+  let investigate = false;
   const server = createServer(async (request, response) => {
     const recording = { path: request.url, method: request.method, response };
     requests.push(recording);
@@ -111,7 +118,34 @@ function startRecorder(t) {
       id: "wick-native", object: "chat.completion.chunk", created: 1, model: body.model,
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`;
-    if (JSON.stringify(body.messages).includes(snapshotSentinel)) {
+    if (investigate) {
+      const observation = body.messages.find(({ role, content, tool_call_id: id }) =>
+        role === "tool" && id === readCallId && JSON.stringify(content).includes(handoff));
+      let payload;
+      if (observation) {
+        const text = typeof observation.content === "string" ? observation.content :
+          observation.content.find((part) => part.type === "text")?.text;
+        try { payload = JSON.parse(text); } catch { /* A malformed tool result cannot support a citation. */ }
+      }
+      if (typeof payload?.ref === "string") {
+        const document = {
+          version: 1,
+          brief: { text: "The checkout handoff was inspected.", refs: [payload.ref] },
+          blocks: [],
+        };
+        response.end(event({ role: "assistant", content: JSON.stringify(document) }, null) +
+          event({}, "stop") + "data: [DONE]\n\n");
+      } else if (body.messages.some(({ role }) => role === "tool")) {
+        response.end(event({ role: "assistant", content: "The tool result was not citable." }, null) +
+          event({}, "stop") + "data: [DONE]\n\n");
+      } else {
+        response.end(event({ role: "assistant", tool_calls: [{
+          index: 0, id: readCallId, type: "function", function: {
+            name: "wick_dashboard_read", arguments: JSON.stringify({ project: "wickfixture", path: "handoff.txt" }),
+          },
+        }] }, null) + event({}, "tool_calls") + "data: [DONE]\n\n");
+      }
+    } else if (JSON.stringify(body.messages).includes(snapshotSentinel)) {
       // Keep the model turn active until the host cancels it. No tools are
       // requested by the fixture and no final chunk is sent in this branch.
       response.write(event({ role: "assistant", content: "Started" }, null));
@@ -124,7 +158,26 @@ function startRecorder(t) {
     server.close(done);
     server.closeAllConnections();
   }));
-  return { server, requests };
+  return { server, requests, setInvestigation(value) { investigate = value; } };
+}
+
+function dashboardPost(socketPath, operation, body) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      socketPath, method: "POST", path: `/v1/wick/dashboard/${operation}`,
+      signal: AbortSignal.timeout(5_000), headers: { "content-type": "application/json" },
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        assert.equal(res.statusCode, 200, JSON.stringify(response));
+        resolve(response);
+      } catch (error) { reject(error); }
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
 }
 
 async function startHost(t, host, cwd, env) {
@@ -168,7 +221,7 @@ async function startHost(t, host, cwd, env) {
   return { baseUrl, headers: { authorization: `Basic ${credential}` }, tail };
 }
 
-test("native Wick dashboard sends only snapshot context and cancels the neutral session", {
+test("native Wick Dashboard isolates legacy runs and investigates a verified checkout in a protected turn", {
   skip: process.env.WAYSTATION_TEST_WICK_DASHBOARD_NATIVE !== "1" && "set WAYSTATION_TEST_WICK_DASHBOARD_NATIVE=1",
   timeout: 180_000,
 }, async (t) => {
@@ -181,6 +234,7 @@ test("native Wick dashboard sends only snapshot context and cancels the neutral 
       for (const close of cleanup.reverse()) await close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+      assert.equal(existsSync(dir), false, "native fixture removed");
     }
   });
   const resources = { after: (close) => cleanup.push(close) };
@@ -227,9 +281,22 @@ test("native Wick dashboard sends only snapshot context and cancels the neutral 
   writeFileSync(unrelatedFile, `${unrelatedSentinel}\n`);
   writeFileSync(join(project, "AGENTS.md"), `${projectSentinel}\n`);
   writeFileSync(join(config, "AGENTS.md"), `${globalSentinel}\n`);
+  writeFileSync(join(project, "handoff.txt"), `${handoff}\n`);
+  command("git", ["-C", project, "add", "handoff.txt"], dir, env);
 
-  const authority = await startHostAuthority(resources, { store: env.WAYSTATION_STORE });
-  const { server, requests } = startRecorder(resources);
+  let runner;
+  let investigationInput;
+  const authority = await startHostAuthority(resources, {
+    store: env.WAYSTATION_STORE,
+    dashboard: {
+      model: `${model.providerID}/${model.id}`,
+      runner(input) {
+        investigationInput = input;
+        return runner({ ...input, dashboardDirectory: neutral, model: `${model.providerID}/${model.id}` });
+      },
+    },
+  });
+  const { server, requests, setInvestigation } = startRecorder(resources);
   const providerPort = await listen(server);
   const providerURL = `http://127.0.0.1:${providerPort}/v1`;
   writeFileSync(join(provider, "package.json"), JSON.stringify({ type: "module" }));
@@ -245,6 +312,9 @@ test("native Wick dashboard sends only snapshot context and cancels the neutral 
     ...env, WICK_DASHBOARD_NATIVE_PROVIDER_URL: providerURL,
   }, authority));
   const client = OpenCode.make({ baseUrl, headers });
+  runner = createWickOpenCodeRunner({
+    discover: async () => ({ url: baseUrl }), headers: async () => headers, makeClient: async () => client,
+  });
   async function awaitPlugins(directory) {
     let inventory;
     const expected = new Map([["waystation", root], ["wick-dashboard-native-provider", provider]]);
@@ -379,6 +449,49 @@ test("native Wick dashboard sends only snapshot context and cancels the neutral 
     }
     await sessionMissing(sessionID);
     assert.deepEqual(await dashboardCancel(run), {}, "bound cleanup is idempotent");
+  });
+
+  await nativeCase("dashboard's real plugin returns a file to the next model step and archives its citation", async () => {
+    await awaitPlugins(neutral);
+    const post = (operation, input) => dashboardPost(authority.socket, operation, { ...input, project: "wickfixture" });
+    const before = requests.length;
+    const foregroundBefore = (await client.session.list({ location: { directory: neutral } }, apiOptions())).data
+      .map(({ id }) => id).sort();
+    setInvestigation(true);
+    try {
+      const refresh = await post("refresh", { trigger: "manual", requestId: "native-investigation" });
+      assert.equal(refresh.status, "started");
+      const outcome = await until(async () => {
+        const result = await post("wait", { runId: refresh.run.id });
+        return result.status === "pending" ? null : result;
+      }, "an investigated edition", 30_000);
+      assert.equal(outcome.status, "published");
+      const { edition } = await post("edition", { editionId: outcome.editionId });
+      const [ref] = edition.document.brief.refs;
+      assert.equal(edition.evidence.sources[ref].path, "handoff.txt");
+      assert.match(JSON.stringify(edition.evidence.sources[ref]), new RegExp(handoff));
+      const modelRequests = requests.slice(before).map(({ body }) => body);
+      assert.equal(modelRequests.length, 2, "one protected user turn, two primary model steps");
+      assert.doesNotMatch(JSON.stringify(modelRequests[0].messages), new RegExp(handoff));
+      assert.ok(modelRequests[1].messages.some(({ role, content }) =>
+        role === "tool" && JSON.stringify(content).includes(ref)));
+      for (const body of modelRequests) {
+        assert.deepEqual(body.tools.map(({ function: definition }) => definition.name).sort(), investigationTools);
+        assert.deepEqual(body.functions ?? [], []);
+        const serialized = JSON.stringify(body);
+        for (const forbidden of [projectSentinel, globalSentinel, unrelatedSentinel, project, unrelated,
+          "[Waystation context]", investigationInput.evidenceToken]) {
+          assert.ok(!serialized.includes(forbidden), "protected request leaked host data");
+        }
+      }
+      assert.deepEqual(
+        (await client.session.list({ location: { directory: neutral } }, apiOptions())).data.map(({ id }) => id).sort(),
+        foregroundBefore,
+        "cleanup removes the temporary session and leaves unrelated sessions alone",
+      );
+    } finally {
+      setInvestigation(false);
+    }
   });
 
   for (const overlay of overlayCases) {

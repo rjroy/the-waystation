@@ -1,7 +1,7 @@
 import { readIssues } from "./work-query.mjs";
 
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
-const budget = 64 * 1024;
+export const dashboardEvidenceBudget = 64 * 1024;
 const counts = () => ({ open: 0, "in-progress": 0, closed: 0, blocked: 0 });
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
@@ -21,7 +21,7 @@ function order(a, b) {
   return rank(a) - rank(b) || compare(b.created_at ?? "", a.created_at ?? "") || compare(a.id, b.id);
 }
 
-export function captureDashboardEvidence(store, projects, scope) {
+export function captureDashboardEvidence(store, projects, scope, budget = dashboardEvidenceBudget) {
   const inventory = new Map(projects.map((project) => [project.slug, project]));
   const groups = new Map(scope.projects.map((project) => [project, {
     summary: { project, name: title(inventory.get(project).name ?? project), counts: counts() }, rows: [],

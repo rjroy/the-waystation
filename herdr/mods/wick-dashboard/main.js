@@ -96,21 +96,52 @@ const exact = (value, ...keys) => object(value) && Object.keys(value).length ===
   keys.every(key => Object.hasOwn(value, key));
 const nonempty = value => typeof value === "string" && Boolean(value.trim());
 // Mirror the model-writable text rules in src/dashboard-document.mjs.
-const markup = /[\p{Cc}\p{Cs}\u2028\u2029\u202a-\u202e\u2066-\u2069<>`]|\]\s*\(|\*\*|^\s*#\s/u;
+const unsafeCharacters = /[\p{Cc}\p{Cs}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+const markup = /[<>`]|\]\s*\(|\*\*|^\s*#\s/u;
 const link = /\/\/|\b(?:javascript|mailto|file|data):\S|\bwww\./iu;
 const command = /\$\(|^\s*\$\s|(?:^|[;|&]\s*|\brun\s+)(?:sudo|bash|sh|curl|wget|rm|exec|powershell)\s/iu;
-const plain = value => nonempty(value) && !markup.test(value) && !link.test(value) && !command.test(value.trim());
+const plain = value => nonempty(value) && !unsafeCharacters.test(value) &&
+  !markup.test(value) && !link.test(value) && !command.test(value.trim());
 
-function withinBudget(value) {
-  const encoded = JSON.stringify(value);
-  if (encoded.length > DOCUMENT_BUDGET) return false;
+function fitsUtf8(text, limit) {
+  if (text.length > limit) return false;
   let bytes = 0;
-  for (const char of encoded) {
+  for (const char of text) {
     const code = char.codePointAt(0);
     bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-    if (bytes > DOCUMENT_BUDGET) return false;
+    if (bytes > limit) return false;
   }
   return true;
+}
+
+const withinBudget = value => fitsUtf8(JSON.stringify(value), DOCUMENT_BUDGET);
+
+// Herdr cannot import the shared Node validator from outside this mod.
+const sourceTools = new Set([
+  "wick_dashboard_tree", "wick_dashboard_read", "wick_dashboard_search", "wick_dashboard_git_status",
+  "wick_dashboard_git_diff", "wick_dashboard_git_log", "wick_dashboard_issue", "wick_dashboard_observations",
+  "wick_dashboard_knowledge", "wick_dashboard_prior_edition",
+]);
+const sourceRef = value => /^(?:source-|retrieved-source-)[A-Za-z0-9_-]{0,95}[A-Za-z0-9](?![\s\S])/.test(value);
+const sourceField = (value, limit) => typeof value === "string" && fitsUtf8(value, limit) && !unsafeCharacters.test(value);
+const sourcePath = value => sourceField(value, 512) && !/[\\:%<>`]|^~/u.test(value) &&
+  value.split("/").every(part => part.trim() && part !== "." && part !== "..");
+
+function editionSources(evidence, members, projects, issues) {
+  const sources = new Map();
+  if (!Object.hasOwn(evidence, "sources")) return sources;
+  check(object(evidence.sources));
+  for (const [ref, record] of Object.entries(evidence.sources)) {
+    check(sourceRef(ref) && !projects.has(ref) && !issues.has(ref) && object(record));
+    const hasProject = Object.hasOwn(record, "project");
+    const hasPath = Object.hasOwn(record, "path");
+    check(exact(record, "tool", "excerpt", ...(hasProject ? ["project"] : []), ...(hasPath ? ["path"] : [])) &&
+      sourceTools.has(record.tool) && sourceField(record.excerpt, 4096) &&
+      (hasProject ? members.has(record.project) : record.tool === "wick_dashboard_prior_edition") &&
+      (!hasPath || sourcePath(record.path)));
+    sources.set(ref, record);
+  }
+  return sources;
 }
 
 // The adapter verifies scope and aliases against the service. Recheck the
@@ -143,7 +174,8 @@ function validateEdition(edition, scope, replay = false) {
         exact(point, "label", "value") && nonempty(point.label) && Number.isFinite(point.value)));
     series.set(record.id, record);
   }
-  const refs = values => Array.isArray(values) && values.every(ref => projects.has(ref) || issues.has(ref));
+  const sources = editionSources(evidence, members, projects, issues);
+  const refs = values => Array.isArray(values) && values.every(ref => projects.has(ref) || issues.has(ref) || sources.has(ref));
   check(exact(document, "version", "brief", "blocks") && document.version === 1 &&
     Array.isArray(document.blocks) && withinBudget(document) &&
     exact(document.brief, "text", "refs") && plain(document.brief.text) && refs(document.brief.refs));
@@ -179,7 +211,7 @@ function validateEdition(edition, scope, replay = false) {
     }
   }
   for (const item of document.blocks) block(item, false);
-  return { ...edition, projects, issues, series };
+  return { ...edition, projects, issues, series, sources };
 }
 
 function latestResult(reply, requestId) {
@@ -227,7 +259,12 @@ function button(t, id, label, click, { disabled = false, primary = false } = {})
 }
 
 function sources(t, edition, refs) {
-  const labels = [...new Set(refs)].map(id => projectLabel(edition, id));
+  const labels = [...new Set(refs)].map(id => {
+    const record = edition.sources.get(id);
+    if (!record) return projectLabel(edition, id);
+    const label = record.path ?? record.tool.slice("wick_dashboard_".length).replaceAll("_", " ");
+    return record.project === undefined ? label : `${projectLabel(edition, record.project)}: ${label}`;
+  });
   return copy(`Sources: ${labels.join(" · ")}`, 12, t.muted);
 }
 

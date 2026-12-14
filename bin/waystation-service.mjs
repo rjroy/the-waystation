@@ -25,12 +25,12 @@ function wickDashboardConfiguration(model, getRunner) {
   return {
     model,
     ...(freshnessMs === undefined ? {} : { freshnessMs }),
-    async runner({ evidence, runId, deadline, signal, onGuardBinding }) {
+    async runner({ evidence, evidenceToken, runId, deadline, signal, onGuardBinding }) {
       if (typeof onGuardBinding !== "function") throw new Error("Wick Dashboard requires guard binding persistence");
       let usage;
       const run = await getRunner();
       const document = await run({
-        dashboardDirectory, evidence, runId, deadline, model, signal, onGuardBinding,
+        dashboardDirectory, evidence, evidenceToken, runId, deadline, model, signal, onGuardBinding,
         onUsage: (value) => { usage = value; },
       });
       return usage === undefined ? document : { document, usage };

@@ -764,6 +764,11 @@ test("Wick Dashboard replays an exact archived edition by UTC day without refres
   const archived = edition(21, original, "The old orchard names belong to this archived briefing.", [
     paragraph("Original first block."), bars, paragraph("Original last block."),
   ], counts);
+  const ref = "source-archived-read";
+  archived.document.brief.refs.push(ref);
+  archived.evidence.sources = {
+    [ref]: { tool: "wick_dashboard_read", project: "oldalpha", path: "docs/handoff.txt", excerpt: "Archived handoff." },
+  };
   const alternate = edition(22, alpha, "A different edition from the same UTC day.");
   const h = await host(({ operation, params }) => {
     switch (operation) {
@@ -793,6 +798,8 @@ test("Wick Dashboard replays an exact archived edition by UTC day without refres
   assert.match(h.painted(), /as of|captured/i);
   assert.match(h.painted(), /2026|Dec(?:ember)?\s+13|13\s+Dec(?:ember)?|12\/13|13\/12|12:00/i);
   assert.match(h.painted(), /oldalpha/i, "show the original scope, not today's pin");
+  assert.match(h.painted(), /docs\/handoff\.txt/, "resolve the citation to its archived file, not an opaque ref");
+  assert.doesNotMatch(h.painted(), new RegExp(ref));
   assert.match(h.painted(), /Original first block\..*Open.*Original last block\./s);
   assert.ok(saw(h, zeroLabel));
   assert.ok(!saw(h, alternate.document.brief.text));

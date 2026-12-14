@@ -73,7 +73,7 @@ function evidenceIssue(record, members, issueIds) {
 }
 
 function evidenceInScope(evidence, capturedScope) {
-  if (!fields(evidence, ["projects", "issues", "series"], ["totals", "coverage"]) ||
+  if (!fields(evidence, ["projects", "issues", "series"], ["totals", "coverage", "sources"]) ||
       !Array.isArray(evidence.projects) || !Array.isArray(evidence.issues) ||
       !Array.isArray(evidence.series) ||
       Buffer.byteLength(JSON.stringify(evidence)) > maxEvidenceBytes ||
@@ -99,7 +99,7 @@ function bundle(value, matchesScope) {
       !timestamp(value.capturedAt) || !timestamp(value.publishedAt) || value.publishedAt < value.capturedAt ||
       !evidenceInScope(value.evidence, value.scope)) return false;
   try {
-    validateDashboardDocument(value.document, value.evidence);
+    validateDashboardDocument(value.document, value.evidence, { capturedProjects: value.scope.projects });
     return true;
   } catch {
     return false;

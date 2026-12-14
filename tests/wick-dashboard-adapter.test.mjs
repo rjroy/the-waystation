@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,7 @@ async function fixture(t) {
       for (const close of disposers.reverse()) await close();
     } finally {
       await rm(cwd, { recursive: true, force: true });
+      await assert.rejects(access(cwd), { code: "ENOENT" });
     }
   });
   const requests = [];
@@ -77,6 +78,8 @@ async function fixture(t) {
   async function invoke(operation, params, { project, origin = url, trust = true } = {}) {
     const env = {
       PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: join(cwd, "config"),
+      XDG_CACHE_HOME: join(cwd, "cache"), XDG_DATA_HOME: join(cwd, "data"),
+      XDG_STATE_HOME: join(cwd, "state"), XDG_RUNTIME_DIR: cwd, TMPDIR: cwd,
       WAYSTATION_MODE: "local", WAYSTATION_URL: "not-an-origin", WAYSTATION_PROJECT: "ambient",
       ...(trust ? { NODE_EXTRA_CA_CERTS: caFile } : { NODE_TLS_REJECT_UNAUTHORIZED: "0" }),
     };
@@ -200,6 +203,29 @@ test("pinned dashboard reads preserve captured fields but omit unknown edition d
     post("latest", { project: "alpha" }),
     post("edition", { project: "alpha", editionId }),
   ]);
+});
+
+test("dashboard adapter preserves citable archived sources without widening a renamed pin", { timeout: 20_000 }, async (t) => {
+  const service = await fixture(t);
+  const edition = bundle(oldAlpha);
+  const ref = "source-archived-read";
+  edition.document.brief.refs = [ref];
+  edition.evidence.sources = {
+    [ref]: { tool: "wick_dashboard_read", project: "oldalpha", path: "docs/handoff.txt", excerpt: "Archived handoff." },
+  };
+  const headers = { "waystation-project-aliases": JSON.stringify([["oldalpha", "alpha"]]) };
+  const operation = "edition";
+  const params = { editionId };
+  const expected = { scope: alpha, edition };
+  service.replyWith({ body: expected, headers });
+  success(await service.invoke(operation, params, { project: "alpha" }), expected, "source survives archive selection");
+
+  for (const changes of [{ project: "beta" }, { path: "/tmp/private/handoff.txt" }]) {
+    const unsafe = structuredClone(expected);
+    Object.assign(unsafe.edition.evidence.sources[ref], changes);
+    service.replyWith({ body: unsafe, headers });
+    failure(await service.invoke(operation, params, { project: "alpha" }), "invalid cited provenance");
+  }
 });
 
 test("dashboard rejects invalid local parameters and cannot override or drop a configured pin", { timeout: 25_000 }, async (t) => {

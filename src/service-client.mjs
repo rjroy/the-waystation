@@ -1024,6 +1024,12 @@ export async function serviceDashboard(operation, input, env = process.env) {
   return result;
 }
 
+// Unlike the operator-facing Dashboard operations, investigation scope is
+// derived exclusively from the authority's run capability, not client config.
+export function serviceDashboardInvestigate(input, env, signal) {
+  return postService(serviceConfig(env), "/v1/wick/dashboard/investigate", input, signal);
+}
+
 function selectionScope(input, project) {
   if (!input || !identifier(input.coreId) || !identifier(input.terminalId)) {
     throw new Error("Invalid selection scope");

@@ -733,7 +733,7 @@ export async function startService({
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
-      const dashboardRoute = /^\/v1\/wick\/dashboard\/(latest|refresh|wait|history|edition)$/.exec(req.url)?.[1];
+      const dashboardRoute = /^\/v1\/wick\/dashboard\/(latest|refresh|wait|history|edition|investigate)$/.exec(req.url)?.[1];
       const creationRoute = /^\/v1\/creation\/(list|identify|remember|resolve)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
       const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" :

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { registerWorkRpc } from "./work-rpc.mjs";
 import { registerWickGuard } from "./wick-guard.mjs";
 import { knowledgeGetInput, knowledgeToolDefinitions } from "./host-knowledge.mjs";
-import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceRefresh, serviceWork } from "./service-client.mjs";
+import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceDashboardInvestigate, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceRefresh, serviceWork } from "./service-client.mjs";
 import { repositoryForLocation } from "./github-repository.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 
@@ -325,7 +325,11 @@ export default Plugin.define({
       if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
           repositoryForLocation(directory) !== repository) return null;
       return work.project;
-    }, configured.dashboardDirectory);
+    }, configured.dashboardDirectory, (input, signal) => {
+      const current = serviceEnvironment(ctx.options ?? {});
+      if (serviceConfigurationKey(current) !== hostConfigKey) throw new Error("Service configuration changed");
+      return serviceDashboardInvestigate(input, current, signal);
+    });
     await ctx.session.hook("context", async (event) => {
       if (wick?.isDashboard(event)) return;
       let state;

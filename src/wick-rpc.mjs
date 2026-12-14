@@ -7,6 +7,11 @@ const shape = (properties, required = Object.keys(properties)) => ({
 const unavailable = { guard_unavailable: shape({}) };
 const session = shape({ sessionID: key });
 const model = shape({ providerID: key, id: key, variant: key }, ["providerID", "id"]);
+const capabilityLength = 43;
+// OpenCode 2.5.1 disables JSON Schema patterns. Validate the alphabet at both runtime boundaries.
+const evidenceToken = { type: "string", minLength: capabilityLength, maxLength: capabilityLength };
+export const validDashboardEvidenceToken = (value) =>
+  typeof value === "string" && value.length === capabilityLength && !/[^A-Za-z0-9_-]/.test(value);
 
 export const wickRpc = Rpc.define({
   id: "waystation-wick",
@@ -26,7 +31,7 @@ export const dashboardRpc = Rpc.define({
   methods: {
     identity: { input: shape({}), output: shape({ binding: key }), errors: unavailable },
     open: {
-      input: shape({ runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key },
+      input: shape({ runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key, evidenceToken },
         ["runID", "deadline", "model"]),
       output: session,
       errors: unavailable,
