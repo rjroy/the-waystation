@@ -54,7 +54,8 @@ async function assistantUsage(client, params, firstPage, options) {
     if (cursors.has(cursor)) throw new Error("Wick OpenCode assistant history repeated its cursor");
     cursors.add(cursor);
     options.signal?.throwIfAborted();
-    page = await client.message.list({ ...params, cursor }, options);
+    const { sessionID, type, limit } = params;
+    page = await client.message.list({ sessionID, type, limit, cursor }, options);
   }
   if (tokens === undefined && cost === undefined) return;
   return { ...(tokens === undefined ? {} : { tokens }), ...(cost === undefined ? {} : { cost }) };

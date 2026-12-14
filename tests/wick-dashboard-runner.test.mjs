@@ -27,7 +27,7 @@ const cleanupUnavailable = { type: "guard_unavailable", message: "Fixture cleanu
 
 function fixture({
   service = true, response = reply, outcome = "succeeded", open, cancel, wait,
-  earlierAssistants = [], finalUsage,
+  earlierAssistants = [], finalUsage, assistantList,
 } = {}) {
   const calls = [];
   const openings = [];
@@ -111,6 +111,7 @@ function fixture({
               ],
             }];
             if (params.order !== "asc") messages.reverse();
+            if (assistantList) return assistantList(params, messages);
             return { data: messages.slice(0, params.limit ?? messages.length) };
           },
         },
@@ -224,6 +225,31 @@ test("Dashboard runner accounts for usage from tool and final assistant steps", 
     tokens: { input: 50, output: 11, reasoning: 3, cache: { read: 28, write: 8 } },
     cost: 0.375,
   }]);
+  assertCancellation(f);
+});
+
+test("Dashboard runner follows assistant cursors without resending order", async () => {
+  const cursor = "opaque-assistant-continuation";
+  const requests = [];
+  const usage = [];
+  const f = fixture({
+    earlierAssistants: [{
+      id: "msg_dashboard_previous", type: "assistant", time: { created: 1, completed: 2 }, finish: "tool-calls",
+      content: [], cost: 0.125,
+    }],
+    finalUsage: { cost: 0.25 },
+    assistantList(params, [final, previous]) {
+      requests.push(params);
+      if (params.cursor === undefined) return { data: [final], cursor: { next: cursor } };
+      assert.equal(params.cursor, cursor);
+      assert.equal(params.order, undefined, "OpenCode rejects cursor requests that also set order");
+      return { data: [previous], cursor: { next: null } };
+    },
+  });
+  assert.deepEqual(await f.runner(input({ onUsage: (value) => usage.push(value) })), document);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].order, "desc");
+  assert.deepEqual(usage, [{ cost: 0.375 }]);
   assertCancellation(f);
 });
 

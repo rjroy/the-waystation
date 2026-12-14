@@ -24,7 +24,12 @@ const snapshot = `Waystation work snapshot:\n${JSON.stringify({ summary: snapsho
 const apiOptions = () => ({ signal: AbortSignal.timeout(15_000) });
 const dashboardRpcID = "waystation-wick-dashboard";
 const handoff = "WICK_NATIVE_CHECKOUT_HANDOFF";
+const treeCallId = "call_dashboard_tree";
 const readCallId = "call_dashboard_read";
+const treeUsage = { input: 13, output: 3 };
+const readUsage = { input: 23, output: 5 };
+const finalUsage = { input: 47, output: 11 };
+const expectedStepUsage = [finalUsage, readUsage, treeUsage];
 const investigationTools = [
   "git_diff", "git_log", "git_status", "issue", "knowledge", "observations", "prior_edition", "read", "search", "tree",
 ].map((name) => `wick_dashboard_${name}`).sort();
@@ -118,9 +123,17 @@ function startRecorder(t) {
       id: "wick-native", object: "chat.completion.chunk", created: 1, model: body.model,
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`;
+    const usageEvent = ({ input, output }) => `data: ${JSON.stringify({
+      id: "wick-native", object: "chat.completion.chunk", created: 1, model: body.model,
+      choices: [], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output },
+    })}\n\n`;
     if (investigate) {
-      const observation = body.messages.find(({ role, content, tool_call_id: id }) =>
-        role === "tool" && id === readCallId && JSON.stringify(content).includes(handoff));
+      const findToolResult = (callId, marker) => body.messages.find(({ role, content, tool_call_id: id }) =>
+        role === "tool" && id === callId && JSON.stringify(content).includes(marker));
+      const requestTool = (id, name, input, usage) => response.end(event({ role: "assistant", tool_calls: [{
+        index: 0, id, type: "function", function: { name, arguments: JSON.stringify(input) },
+      }] }, null) + event({}, "tool_calls") + usageEvent(usage) + "data: [DONE]\n\n");
+      const observation = findToolResult(readCallId, handoff);
       let payload;
       if (observation) {
         const text = typeof observation.content === "string" ? observation.content :
@@ -134,16 +147,15 @@ function startRecorder(t) {
           blocks: [],
         };
         response.end(event({ role: "assistant", content: JSON.stringify(document) }, null) +
-          event({}, "stop") + "data: [DONE]\n\n");
+          event({}, "stop") + usageEvent(finalUsage) + "data: [DONE]\n\n");
+      } else if (!observation && findToolResult(treeCallId, "handoff.txt") &&
+                 !body.messages.some(({ tool_call_id: id }) => id === readCallId)) {
+        requestTool(readCallId, "wick_dashboard_read", { project: "wickfixture", path: "handoff.txt" }, readUsage);
       } else if (body.messages.some(({ role }) => role === "tool")) {
         response.end(event({ role: "assistant", content: "The tool result was not citable." }, null) +
           event({}, "stop") + "data: [DONE]\n\n");
       } else {
-        response.end(event({ role: "assistant", tool_calls: [{
-          index: 0, id: readCallId, type: "function", function: {
-            name: "wick_dashboard_read", arguments: JSON.stringify({ project: "wickfixture", path: "handoff.txt" }),
-          },
-        }] }, null) + event({}, "tool_calls") + "data: [DONE]\n\n");
+        requestTool(treeCallId, "wick_dashboard_tree", { project: "wickfixture" }, treeUsage);
       }
     } else if (JSON.stringify(body.messages).includes(snapshotSentinel)) {
       // Keep the model turn active until the host cancels it. No tools are
@@ -286,13 +298,23 @@ test("native Wick Dashboard isolates legacy runs and investigates a verified che
 
   let runner;
   let investigationInput;
+  const usagePages = [];
+  let messageReadFailure;
+  const modelSetting = `${model.providerID}/${model.id}`;
   const authority = await startHostAuthority(resources, {
     store: env.WAYSTATION_STORE,
     dashboard: {
-      model: `${model.providerID}/${model.id}`,
-      runner(input) {
+      model: modelSetting,
+      async runner(input) {
         investigationInput = input;
-        return runner({ ...input, dashboardDirectory: neutral, model: `${model.providerID}/${model.id}` });
+        const { evidence, evidenceToken, runId, deadline, signal, onGuardBinding } = input;
+        assert.equal(typeof onGuardBinding, "function");
+        let usage;
+        const document = await runner({
+          dashboardDirectory: neutral, evidence, evidenceToken, runId, deadline, model: modelSetting, signal, onGuardBinding,
+          onUsage: (value) => { usage = value; },
+        });
+        return usage === undefined ? document : { document, usage };
       },
     },
   });
@@ -313,7 +335,27 @@ test("native Wick Dashboard isolates legacy runs and investigates a verified che
   }, authority));
   const client = OpenCode.make({ baseUrl, headers });
   runner = createWickOpenCodeRunner({
-    discover: async () => ({ url: baseUrl }), headers: async () => headers, makeClient: async () => client,
+    discover: async () => ({ url: baseUrl }),
+    headers: async () => headers,
+    makeClient: async () => ({
+      ...client,
+      message: {
+        ...client.message,
+        async list(input, options) {
+          try {
+            if (input.type !== "assistant") return await client.message.list(input, options);
+            // Force real pagination without repairing or overriding the
+            // runner's other query fields. OpenCode validates its cursors.
+            const page = await client.message.list({ ...input, limit: 1 }, options);
+            usagePages.push({ input, page });
+            return page;
+          } catch (error) {
+            messageReadFailure = error;
+            throw error;
+          }
+        },
+      },
+    }),
   });
   async function awaitPlugins(directory) {
     let inventory;
@@ -451,7 +493,7 @@ test("native Wick Dashboard isolates legacy runs and investigates a verified che
     assert.deepEqual(await dashboardCancel(run), {}, "bound cleanup is idempotent");
   });
 
-  await nativeCase("dashboard's real plugin returns a file to the next model step and archives its citation", async () => {
+  await nativeCase("dashboard's real plugin retrieves evidence and accounts for paginated native assistant steps", async () => {
     await awaitPlugins(neutral);
     const post = (operation, input) => dashboardPost(authority.socket, operation, { ...input, project: "wickfixture" });
     const before = requests.length;
@@ -465,15 +507,29 @@ test("native Wick Dashboard isolates legacy runs and investigates a verified che
         const result = await post("wait", { runId: refresh.run.id });
         return result.status === "pending" ? null : result;
       }, "an investigated edition", 30_000);
+      if (messageReadFailure) throw messageReadFailure;
       assert.equal(outcome.status, "published");
       const { edition } = await post("edition", { editionId: outcome.editionId });
+      const nativeSteps = usagePages.flatMap(({ page }) => page.data);
+      assert.equal(nativeSteps.length, 3, "the runner reads three native assistant messages");
+      assert.equal(new Set(nativeSteps.map(({ id }) => id)).size, 3, "continuation advances to distinct messages");
+      assert.ok(usagePages.every(({ page }) => page.data.length <= 1));
+      assert.ok(usagePages.slice(1).every(({ input }, index) =>
+        input.cursor && input.cursor === usagePages[index].page.cursor?.next),
+        "each continuation uses the cursor returned by OpenCode");
+      assert.deepEqual(nativeSteps.map(({ tokens }) => ({ input: tokens?.input, output: tokens?.output })),
+        expectedStepUsage, "OpenCode returns usage for all native assistant pages");
+      assert.equal(edition.usage?.tokens?.input, expectedStepUsage.reduce((sum, step) => sum + step.input, 0));
+      assert.equal(edition.usage?.tokens?.output, expectedStepUsage.reduce((sum, step) => sum + step.output, 0));
       const [ref] = edition.document.brief.refs;
       assert.equal(edition.evidence.sources[ref].path, "handoff.txt");
       assert.match(JSON.stringify(edition.evidence.sources[ref]), new RegExp(handoff));
       const modelRequests = requests.slice(before).map(({ body }) => body);
-      assert.equal(modelRequests.length, 2, "one protected user turn, two primary model steps");
+      assert.equal(modelRequests.length, 3, "one protected user turn, three primary model steps");
       assert.doesNotMatch(JSON.stringify(modelRequests[0].messages), new RegExp(handoff));
-      assert.ok(modelRequests[1].messages.some(({ role, content }) =>
+      assert.ok(modelRequests[1].messages.some(({ role, content, tool_call_id: id }) =>
+        role === "tool" && id === treeCallId && JSON.stringify(content).includes("handoff.txt")));
+      assert.ok(modelRequests[2].messages.some(({ role, content }) =>
         role === "tool" && JSON.stringify(content).includes(ref)));
       for (const body of modelRequests) {
         assert.deepEqual(body.tools.map(({ function: definition }) => definition.name).sort(), investigationTools);
