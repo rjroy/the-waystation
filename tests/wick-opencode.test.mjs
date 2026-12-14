@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
@@ -220,6 +220,7 @@ async function mountPlugin(t, {
   beforeCreate,
   beforeRemove,
   returnedSession,
+  investigate,
 } = {}) {
   const dir = mkdtempSync("/tmp/opencode/wick-guard-test-");
   const repo = join(dir, "repo");
@@ -239,13 +240,19 @@ async function mountPlugin(t, {
       for (const key of Object.keys(process.env)) if (isFixtureEnv(key)) delete process.env[key];
       Object.assign(process.env, original);
       rmSync(dir, { recursive: true, force: true });
+      assert.equal(existsSync(dir), false, "plugin fixture removed");
     }
   });
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   process.env.GIT_CONFIG_GLOBAL = join(dir, "no-gitconfig");
   mkdirSync(repo);
   mkdirSync(neutral);
-  const command = (file, args) => execFileSync(file, args, { cwd: repo, timeout: 10_000 });
+  const profile = {
+    ...process.env, HOME: dir, TMPDIR: dir, XDG_CONFIG_HOME: join(dir, "config"),
+    XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"),
+    XDG_STATE_HOME: join(dir, "state"), XDG_RUNTIME_DIR: dir,
+  };
+  const command = (file, args) => execFileSync(file, args, { cwd: repo, env: profile, timeout: 10_000 });
   command("git", ["init", "-q"]);
   command("git", ["remote", "add", "origin", `git@github.com:fixture/${renameFixture ? "alpha" : project}.git`]);
   const neutralProjectDirectory = neutralGit === "ancestor" ? dir : neutral;
@@ -254,7 +261,7 @@ async function mountPlugin(t, {
   const store = join(dir, "store");
   const otherRepo = join(dir, "beta");
   const admin = (...args) => execFileSync(process.execPath, [cli, ...args], {
-    cwd: dir, timeout: 10_000, env: { ...process.env, WAYSTATION_MODE: "local", WAYSTATION_STORE: store },
+    cwd: dir, timeout: 10_000, env: { ...profile, WAYSTATION_MODE: "local", WAYSTATION_STORE: store },
   });
   const workReads = [];
   const mockWork = (req, res) => {
@@ -262,6 +269,11 @@ async function mountPlugin(t, {
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (req.url === "/v1/wick/dashboard/investigate" && investigate) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(investigate(body)));
+        return;
+      }
       workReads.push(body);
       const fixtureScope = pinned && body.project === project && !Object.hasOwn(body, "repository");
       const fixtureRepo = body.repository === "github.com/fixture/wickfixture" && !Object.hasOwn(body, "project");
@@ -636,7 +648,7 @@ test("Dashboard host rejects the prior instance binding after restart at the sam
   assert.deepEqual(host.removed, [issued.sessionID]);
 });
 
-test("Dashboard host admits a fresh neutral session without project injection, tools, or permissions", async (t) => {
+test("Dashboard host admits a fresh neutral session without project injection or ambient tools", async (t) => {
   const permissionChecks = [];
   const host = await mountPlugin(t, {
     ...dashboardHost,
@@ -657,7 +669,8 @@ test("Dashboard host admits a fresh neutral session without project injection, t
   // The real RPC transport enforces its schema before calling the handlers.
   const schema = host.dashboardContract.methods.open.input;
   assert.equal(schema.additionalProperties, false);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ["binding", "deadline", "model", "runID"], "no caller-provided scope or paths");
+  assert.deepEqual(Object.keys(schema.properties).sort(),
+    ["binding", "deadline", "evidenceToken", "model", "runID"], "only an opaque capability, no caller-provided scope or paths");
 
   const snapshotMessage = { role: "user", content: [{ type: "text", text: "FIXTURE_BOUNDED_SNAPSHOT" }] };
   const offered = { read: {}, waystation_work: {}, waystation_knowledge_get: {}, subagent: {}, write: {}, execute: {} };
@@ -667,7 +680,7 @@ test("Dashboard host admits a fresh neutral session without project injection, t
   });
   for (const stage of ["context", "generate", "compaction"]) {
     const event = await host.dispatch("session", stage, request(issued.sessionID));
-    assert.deepEqual(event.tools, {}, `no tools may be offered at ${stage}`);
+    assert.deepEqual(event.tools, {}, `no tools may be offered without a capability at ${stage}`);
     assert.doesNotMatch(event.system.map(({ text }) => text).join("\n"), /\[Waystation context\]/);
     assert.deepEqual(event.messages, [snapshotMessage], "the supplied snapshot remains the only message");
   }
@@ -698,6 +711,99 @@ test("Dashboard host admits a fresh neutral session without project injection, t
   assert.deepEqual(host.workReads, [{ project }]);
   assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
+  assert.ok(host.sessions.has(foregroundID));
+});
+
+const investigationTools = [
+  "tree", "read", "search", "git_status", "git_diff", "git_log", "issue", "observations", "knowledge", "prior_edition",
+].map((name) => `wick_dashboard_${name}`).sort();
+
+test("Dashboard plugin exposes only run-bound investigative tools and keeps their results in the same turn", async (t) => {
+  const evidenceToken = Buffer.alloc(32, 8).toString("base64url");
+  const routed = [];
+  const host = await mountPlugin(t, {
+    ...dashboardHost, pinned: true,
+    investigate(body) {
+      routed.push(body);
+      return { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." };
+    },
+  });
+  const { sessionID: id } = await host.dashboard("open", {
+    ...dashboardInput(), binding: await dashboardBinding(host), evidenceToken,
+  });
+  assert.match(id ?? "", /^ses_/);
+  const { agent } = host.sessions.get(id);
+  const user = { role: "user", content: [{ type: "text", text: "Fixture investigation prompt" }] };
+  await host.dispatch("session", "prompt", {
+    sessionID: id, messageID: "msg_dashboard_user", delivery: "steer", prompt: { text: user.content[0].text },
+  });
+  const builtins = ["read", "glob", "grep", "shell", "write", "subagent", "execute", "waystation_work", "fixture_unknown"];
+  const offered = Object.fromEntries([...host.tools, ...builtins.map((name) => [name, {}])]);
+  const context = (sessionID, messages, agentID = agent) => ({
+    sessionID, agent: agentID, model: defaultModel, options: {}, tools: { ...offered },
+    system: [{ type: "text", text: "FIXTURE_AMBIENT_INSTRUCTIONS" }], messages: structuredClone(messages),
+  });
+  const first = await host.dispatch("session", "context", context(id, [user]));
+  assert.deepEqual(Object.keys(first.tools).sort(), investigationTools);
+  assert.deepEqual(first.system, []);
+  assert.deepEqual(first.messages, [user]);
+  const primary = { sessionID: id, agent, kind: "primary", model: defaultModel, headers: {} };
+  await host.dispatch("session", "model.request", { ...primary });
+
+  const action = "wick_dashboard_read";
+  const input = { project: "alpha", path: "handoff.txt" };
+  const event = { sessionID: id, agent, tool: action, input, messageID: "msg_step", id: "call_read", codemode: false };
+  for (const tool of builtins) {
+    await assert.rejects(host.dispatch("tool", "execute.before", { ...event, tool, codemode: true }), tool);
+  }
+  const definition = host.tools.get(action);
+  assert.ok(definition, "the real plugin registers an executor");
+  assert.equal(definition.input.additionalProperties, false);
+  assert.deepEqual(Object.keys(definition.input.properties).sort(), ["path", "project", "startLine"]);
+  assert.deepEqual([...definition.input.required].sort(), ["path", "project"], "startLine is optional");
+  assert.equal(definition.input.properties.startLine.type, "integer");
+  assert.equal(definition.input.properties.startLine.minimum, 1);
+  await host.dispatch("tool", "execute.before", event);
+  const invoke = (sessionID, caller, toolInput = input, signal = new AbortController().signal) =>
+    definition.execute(toolInput, { sessionID, agent: caller, signal, id: event.id, messageID: event.messageID });
+  const result = await invoke(id, agent);
+  await host.dispatch("tool", "execute.after", { ...event, status: "completed", result });
+  const payload = JSON.parse(result.content);
+  assert.deepEqual(payload, { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." });
+  assert.deepEqual(routed, [{ runId: dashboardRunID, evidenceToken, tool: action, input }]);
+
+  const calls = [
+    { role: "assistant", content: [{ type: "tool-call", name: action, id: event.id, input }] },
+    { role: "tool", content: [{ type: "tool-result", name: action, id: event.id, result: { type: "text", value: result.content } }] },
+  ];
+  const next = await host.dispatch("session", "context", context(id, [user, ...calls]));
+  assert.deepEqual(Object.keys(next.tools).sort(), investigationTools);
+  assert.ok(JSON.stringify(next.messages).includes(payload.ref), "the next model step can cite the actual tool result");
+  assert.ok(!JSON.stringify(next).includes(evidenceToken));
+  await host.dispatch("session", "model.request", { ...primary });
+  await assert.rejects(host.dispatch("session", "model.request", { ...primary, kind: "generate" }));
+  await assert.rejects(host.dispatch("session", "prompt", {
+    sessionID: id, messageID: "msg_dashboard_extra", delivery: "steer", prompt: { text: "Another prompt" },
+  }));
+
+  const foreground = await host.dispatch("session", "context", context(foregroundID, [user], operator.id));
+  assert.deepEqual(Object.keys(foreground.tools).filter((tool) => investigationTools.includes(tool)), []);
+  assert.ok(Object.hasOwn(foreground.tools, "read"));
+  async function inaccessible(pending) {
+    // Executors may throw or return a diagnostic, but never issue a ref or contact the authority.
+    const output = await Promise.resolve(pending).catch(() => null);
+    assert.doesNotMatch(JSON.stringify(output ?? null), /fixture-retrieved-reference/);
+    assert.ok(!JSON.stringify(output ?? null).includes(evidenceToken));
+    assert.equal(routed.length, 1);
+  }
+  await inaccessible(invoke(foregroundID, operator.id));
+  await inaccessible(invoke(foregroundID, agent));
+  await inaccessible(invoke(id, agent, { ...input, root: host.repo }));
+  const stop = new AbortController();
+  stop.abort();
+  await inaccessible(invoke(id, agent, input, stop.signal));
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  await inaccessible(invoke(id, agent));
   assert.ok(host.sessions.has(foregroundID));
 });
 

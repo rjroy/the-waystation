@@ -26,6 +26,17 @@ cp -rf source dest          # NOT: cp -r source dest
 
 ## CI, Releases, and Deployment
 
+- **Routine execution:** Run documented test and deployment commands directly
+  by default. An authorized deployment is routine, just like running a test.
+  Do not involve Oracle just to run either command. Keep the required approval,
+  plan review, and verification steps.
+- **On failure:** Treat a failed test or deployment as a signal to diagnose
+  and fix the underlying problem. Start with the documented command, not a
+  custom wrapper. If a recurring step needs a workaround, fix the shared
+  script or runbook and verify the documented command works without the
+  workaround. If the agent's setup caused the failure, remove that setup
+  rather than changing the project to accommodate it. Escalate only when a
+  concrete blocker or consequential decision requires senior judgment.
 - **Agent scratch space:** For manual gates, release rehearsals, and native
   Herdr/Wick checks, create a private `mktemp -d /tmp/opencode/ws-XXXXXXXX`
   directory. Keep copies, logs, disposable profiles, and nested fixtures

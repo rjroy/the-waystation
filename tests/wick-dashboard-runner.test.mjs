@@ -25,7 +25,10 @@ const input = (extra = {}) => ({ ...recoveryInput, deadline: Date.now() + 60_000
 const reply = JSON.stringify(document);
 const cleanupUnavailable = { type: "guard_unavailable", message: "Fixture cleanup could not be confirmed" };
 
-function fixture({ service = true, response = reply, outcome = "succeeded", open, cancel, wait } = {}) {
+function fixture({
+  service = true, response = reply, outcome = "succeeded", open, cancel, wait,
+  earlierAssistants = [], finalUsage, assistantList,
+} = {}) {
   const calls = [];
   const openings = [];
   const prompts = [];
@@ -99,13 +102,17 @@ function fixture({ service = true, response = reply, outcome = "succeeded", open
             }
             assert.equal(params.type, "assistant");
             calls.push("assistant");
-            return { data: [{
-              type: "assistant", time: { created: 2, completed: 3 }, finish: "stop",
+            const messages = [...earlierAssistants, {
+              id: "msg_dashboard_final", type: "assistant", time: { created: 2, completed: 3 }, finish: "stop",
+              ...finalUsage,
               content: [
                 { type: "reasoning", text: "Fixture private reasoning must not be parsed as output." },
                 { type: "text", text: response },
               ],
-            }] };
+            }];
+            if (params.order !== "asc") messages.reverse();
+            if (assistantList) return assistantList(params, messages);
+            return { data: messages.slice(0, params.limit ?? messages.length) };
           },
         },
       };
@@ -170,6 +177,81 @@ for (const [label, options, expected] of [
     assert.deepEqual(f.prompts, []);
   });
 }
+
+test("Dashboard runner hands the evidence capability to the guard, never to the model or cleanup", async () => {
+  const evidenceToken = Buffer.alloc(32, 9).toString("base64url");
+  const ref = "retrieved-source-fixture";
+  const answer = { ...document, brief: { ...document.brief, refs: [ref] } };
+  const f = fixture({ response: JSON.stringify(answer) });
+  const result = await f.runner(input({ evidenceToken }));
+  // The daemon owns the live ref registry and checks existence at publication.
+  assert.deepEqual(result, answer);
+  assert.equal(f.openings[0].params.evidenceToken, evidenceToken);
+  const { text } = f.prompts[0].params;
+  assert.ok(!text.includes(evidenceToken));
+  assert.match(text, /\btool(?:s| results?)?\b/i);
+  assert.match(text, /\b(?:cite|refs|references)\b/i);
+  assert.doesNotMatch(text, /\bdo not use tools\b/i);
+  assertCancellation(f);
+});
+
+test("Dashboard runner accounts for usage from tool and final assistant steps", async () => {
+  const evidenceToken = Buffer.alloc(32, 7).toString("base64url");
+  const usage = [];
+  const f = fixture({
+    earlierAssistants: [{
+      id: "msg_dashboard_read", type: "assistant", time: { created: 1, completed: 2 }, finish: "tool-calls",
+      content: [
+        { type: "text", text: "I will read the handoff." },
+        {
+          type: "tool", id: "call_dashboard_read", name: "wick_dashboard_read",
+          time: { created: 1, completed: 2 },
+          state: {
+            status: "completed", input: { project: "alpha", path: "handoff.txt" },
+            content: [{ type: "text", text: '{"ref":"source-fixture","excerpt":"Fixture handoff."}' }],
+          },
+        },
+      ],
+      tokens: { input: 20, output: 4, reasoning: 2, cache: { read: 10, write: 3 } },
+      cost: 0.125,
+    }],
+    finalUsage: {
+      tokens: { input: 30, output: 7, reasoning: 1, cache: { read: 18, write: 5 } },
+      cost: 0.25,
+    },
+  });
+  assert.deepEqual(await f.runner(input({ evidenceToken, onUsage: (entry) => usage.push(entry) })), document);
+  assert.deepEqual(usage, [{
+    tokens: { input: 50, output: 11, reasoning: 3, cache: { read: 28, write: 8 } },
+    cost: 0.375,
+  }]);
+  assertCancellation(f);
+});
+
+test("Dashboard runner follows assistant cursors without resending order", async () => {
+  const cursor = "opaque-assistant-continuation";
+  const requests = [];
+  const usage = [];
+  const f = fixture({
+    earlierAssistants: [{
+      id: "msg_dashboard_previous", type: "assistant", time: { created: 1, completed: 2 }, finish: "tool-calls",
+      content: [], cost: 0.125,
+    }],
+    finalUsage: { cost: 0.25 },
+    assistantList(params, [final, previous]) {
+      requests.push(params);
+      if (params.cursor === undefined) return { data: [final], cursor: { next: cursor } };
+      assert.equal(params.cursor, cursor);
+      assert.equal(params.order, undefined, "OpenCode rejects cursor requests that also set order");
+      return { data: [previous], cursor: { next: null } };
+    },
+  });
+  assert.deepEqual(await f.runner(input({ onUsage: (value) => usage.push(value) })), document);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].order, "desc");
+  assert.deepEqual(usage, [{ cost: 0.375 }]);
+  assertCancellation(f);
+});
 
 test("Dashboard runner neither returns failed-turn output nor retries inference", async () => {
   const f = fixture({ outcome: "failed" });

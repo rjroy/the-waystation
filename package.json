@@ -18,6 +18,8 @@
     "src/dashboard-document.mjs",
     "src/dashboard-service.mjs",
     "src/dashboard-evidence.mjs",
+    "src/dashboard-investigation.mjs",
+    "src/dashboard-checkout.mjs",
     "src/dashboard-store.mjs",
     "src/observation-cli.mjs",
     "src/observation-operation.mjs",

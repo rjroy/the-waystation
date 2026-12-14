@@ -6,7 +6,8 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
-import { captureDashboardEvidence } from "./dashboard-evidence.mjs";
+import { captureDashboardEvidence, dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
+import { investigateCheckout, investigateLocked } from "./dashboard-investigation.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
 import { readStoreEpoch, withStoreLockTimeout } from "./store-init.mjs";
@@ -144,6 +145,11 @@ function bundle(view, id) {
   return edition;
 }
 
+function validateEdition({ document, evidence, scope }) {
+  if (Buffer.byteLength(JSON.stringify(evidence)) > dashboardEvidenceBudget) invalid();
+  validateDashboardDocument(document, evidence, { requireRefs: true, capturedProjects: scope.projects });
+}
+
 function replay(view, input, entry) {
   const editions = [];
   const seen = new Set();
@@ -152,7 +158,7 @@ function replay(view, input, entry) {
     seen.add(id);
     const edition = bundle(view, id);
     if (id === input.editionId) {
-      validateDashboardDocument(edition.document, edition.evidence, { requireRefs: true });
+      validateEdition(edition);
       return result(view, { edition });
     }
     if (input.date && new Date(edition.publishedAt).toISOString().slice(0, 10) === input.date) {
@@ -233,7 +239,7 @@ function liveRead(store, operation, view, request, state, current, time) {
   }
   if (operation === "wait") return result(view, outcome.status === "pending" ? { status: "pending" } : outcome);
   const edition = current?.key === view.key ? bundle(view, current.id) : null;
-  if (edition) validateDashboardDocument(edition.document, edition.evidence, { requireRefs: true });
+  if (edition) validateEdition(edition);
   return result(view, { edition, run, outcome, available: request.enabled });
 }
 
@@ -299,12 +305,12 @@ function finish(store, view, request, state, current) {
   let status = view?.key !== active.key ? "stale" : "failed";
   let editionId;
   if (status !== "stale" && document && !request.cleanup && capturedAt <= time && time < active.deadline) {
-    validateDashboardDocument(document, evidence, { requireRefs: true });
+    validateEdition({ document, evidence, scope: view.scope });
     const edition = {
       id: randomUUID(), runId: active.id, previousEditionId: current?.id ?? null,
       scope: view.scope, selector: active.selector, capturedAt, publishedAt: time,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, trigger: active.trigger,
-      schemaVersion: 1, rendererVersion: 1, promptVersion: 1, model, durationMs: time - capturedAt,
+      schemaVersion: 1, rendererVersion: 1, promptVersion: 2, model, durationMs: time - capturedAt,
       usage, evidence, document,
     };
     replace(view.dir, `edition-${edition.id}.json`, { lineage: view.lineage, edition });
@@ -327,7 +333,7 @@ function finish(store, view, request, state, current) {
 // No worker waits for a producer or for inference while holding that lock.
 export function dashboardOperation(store, operation, request) {
   const archive = operation === "history" || operation === "edition";
-  const internal = operation === "capture" || operation === "bind" || operation === "finish";
+  const internal = ["capture", "bind", "finish", "investigate"].includes(operation);
   const response = withStoreLockTimeout(store, () => {
     const view = resolveView(store, request.input.project);
     if (!view && !internal) return missing;
@@ -346,17 +352,39 @@ export function dashboardOperation(store, operation, request) {
       if (state.active?.id !== request.runId || !tryProducer(store, 5)) return { status: "stale" };
       if (operation === "finish") return finish(store, view, request, state, current);
       if (view?.key !== state.active.key || time >= state.active.deadline) return { status: "stale" };
+      if (operation === "investigate") {
+        return investigateLocked(store, view, request, () => {
+          if (current?.key !== view.key) return null;
+          const prior = bundle(view, current.id);
+          validateEdition(prior);
+          return prior;
+        });
+      }
       if (operation === "bind") {
         if (state.active.binding !== null || !uuid(request.binding)) invalid();
         state.active.binding = request.binding;
         const committed = replace(dir, "runs.json", state, () => now(request) < state.active.deadline);
         return { status: committed ? "bound" : "stale" };
       }
-      return { capturedAt: time, evidence: captureDashboardEvidence(store, view.projects, view.scope) };
+      // Reserve half the archive evidence budget for live investigation.
+      return { capturedAt: time, evidence: captureDashboardEvidence(store, view.projects, view.scope, dashboardEvidenceBudget / 2) };
     }
     if (operation === "refresh") return admit(store, view, request, state, current, time);
     return liveRead(store, operation, view, request, state, current, time);
   }, operation === "wait" ? 1 : 3);
+  if (response.checkout) {
+    // Filesystem walks and Git must not hold the canonical store lock. Fence
+    // results again after I/O, including changes to the registered checkout.
+    const answer = investigateCheckout(store, response, request);
+    return withStoreLockTimeout(store, () => {
+      const view = resolveView(store, request.input.project);
+      const record = view?.projects.find(({ slug }) => slug === request.params.project);
+      const { active } = loadState(directory(store));
+      if (active?.id !== request.runId || active.key !== view?.key || now(request) >= active.deadline ||
+          record?.common !== response.checkout.common || record.github !== response.checkout.github) return { status: "stale" };
+      return answer;
+    }, 1);
+  }
   if (!archive || !response.view) return response;
   // Bundles are immutable. Don't hold up issue writes during a history walk.
   const answer = replay(response.view, request.input, response.current);

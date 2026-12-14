@@ -1,6 +1,9 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
+import { dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
+import { validInvestigation } from "./dashboard-investigation.mjs";
 import { openDashboardLock } from "./dashboard-store.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { defaultWickModel } from "./wick-worker.mjs";
@@ -10,6 +13,8 @@ const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
 const token = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const uuid = (value) => typeof value === "string" && uuidPattern.test(value);
 const unavailable = { status: 503, body: { error: "dashboard_unavailable" } };
+const denied = { status: 403, body: { error: "investigation_unavailable" } };
+const exhausted = { status: 429, body: { error: "investigation_limit" } };
 const cleanupBudgetMs = 3000;
 const shutdownBudgetMs = cleanupBudgetMs + 500;
 
@@ -19,6 +24,10 @@ function validRequest(operation, input) {
       !/^[a-z0-9]{1,252}$/.test(input.project) || input.project === "global")) return false;
   const only = (...keys) => Object.keys(input).every((key) => key === "project" || keys.includes(key));
   switch (operation) {
+    case "investigate":
+      return !Object.hasOwn(input, "project") && only("runId", "evidenceToken", "tool", "input") &&
+        uuid(input.runId) && typeof input.evidenceToken === "string" && /^[\w-]{43}$/.test(input.evidenceToken) &&
+        validInvestigation(input.tool, input.input);
     case "latest": return only("requestId") && (input.requestId === undefined || token(input.requestId));
     case "refresh": return only("requestId", "trigger") && token(input.requestId) && ["open", "manual"].includes(input.trigger);
     case "wait": return only("runId") && uuid(input.runId);
@@ -102,6 +111,44 @@ export function dashboardService(store, options, pool, background) {
     finally { timeout.abort(); }
   }
 
+  // The capability never enters the ledger, a worker message, or the seed.
+  // Reserve one background worker for guard binding and publication.
+  async function investigate({ runId, evidenceToken, tool, input }, response) {
+    const job = active;
+    const session = job?.investigation;
+    const live = () => session && job === active && session === job.investigation &&
+      !job.controller.signal.aborted && job.id === runId && clock() < job.deadline;
+    if (!live() || !timingSafeEqual(Buffer.from(session.token), Buffer.from(evidenceToken))) return denied;
+    if (session.calls >= 32 || session.tasks.size >= 3) return exhausted;
+    session.calls++;
+    const task = perform("investigate", session.selector, { ...session.fields, tool, params: input });
+    session.tasks.add(task);
+    response.once("close", task.cancel);
+    let outcome = "denied";
+    try {
+      const { source } = await task.promise;
+      if (!source || !live() || response.destroyed || JSON.stringify(source).includes(evidenceToken)) return denied;
+      const ref = `source-${randomUUID()}`;
+      const { evidence } = session;
+      const sources = { ...evidence.sources, [ref]: source };
+      if (bytes({ ...evidence, sources }) > dashboardEvidenceBudget) {
+        outcome = "exhausted";
+        return exhausted;
+      }
+      evidence.sources = sources;
+      outcome = "issued";
+      return { status: 200, body: { ref, ...source } };
+    } catch {
+      if (!live()) return denied;
+      outcome = "worker_failed";
+      return unavailable;
+    } finally {
+      response.off("close", task.cancel);
+      session.tasks.delete(task);
+      log("investigate", { runId, tool, outcome });
+    }
+  }
+
   async function generate(input, job, fd) {
     const { id: runId, deadline, controller } = job;
     const { signal } = controller;
@@ -138,9 +185,18 @@ export function dashboardService(store, options, pool, background) {
           // mutable reference to the document handed off for publication.
           const interrupted = new Promise((_, reject) =>
             signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-          attempt = Promise.resolve().then(() =>
-            runner({ evidence: structuredClone(evidence), runId, deadline, signal, onGuardBinding }));
-          const output = await Promise.race([attempt, interrupted]);
+          const evidenceToken = randomBytes(32).toString("base64url");
+          const tasks = new Set();
+          job.investigation = { token: evidenceToken, selector: input, fields, evidence, calls: 0, tasks };
+          let output;
+          try {
+            attempt = Promise.resolve().then(() =>
+              runner({ evidence: structuredClone(evidence), evidenceToken, runId, deadline, signal, onGuardBinding }));
+            output = await Promise.race([attempt, interrupted]);
+          } finally {
+            delete job.investigation;
+            for (const task of tasks) task.cancel();
+          }
           signal.throwIfAborted();
           if (cancel && !binding) throw new Error("Missing dashboard guard binding");
           stage = "validation";
@@ -150,6 +206,7 @@ export function dashboardService(store, options, pool, background) {
           }
           const document = structuredClone(wrapped ? output.document : output);
           validateDashboardDocument(document, evidence, { requireRefs: true });
+          if (JSON.stringify(document).includes(evidenceToken)) throw new Error("Invalid dashboard output");
           const usage = wrapped ? usageCounters(output.usage) : null;
           publication = { document, evidence, capturedAt, usage, model };
           log("validated", { runId, documentBytes: bytes(document), usage });
@@ -249,6 +306,7 @@ export function dashboardService(store, options, pool, background) {
       if (shutdown.signal.aborted) return unavailable;
       try {
         if (active && clock() >= active.deadline) active.controller.abort();
+        if (operation === "investigate") return await investigate(input, response);
         if (operation === "refresh") return await refresh(input);
         if (operation === "wait") return await wait(input, response);
         return await perform(operation, input).promise;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import { startService } from "../src/service-socket.mjs";
 
 const admin = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
 const issueCli = fileURLToPath(new URL("../bin/waystation-issue.mjs", import.meta.url));
+const knowledgeCli = fileURLToPath(new URL("../bin/waystation-knowledge.mjs", import.meta.url));
 const date = "2026-12-13";
 const initialTime = Date.parse(`${date}T08:00:00Z`);
 const minute = 60_000;
@@ -52,9 +53,9 @@ function gate() {
   return { promise, release };
 }
 
-function fixture(t, projects = ["alpha"]) {
+function fixture(t, projects = ["alpha"], { storeInCheckout = false, useGitProfile = false } = {}) {
   const cwd = mkdtempSync("/tmp/opencode/ws-wick-dashboard-");
-  const store = join(cwd, "store");
+  const store = storeInCheckout ? join(cwd, "alpha", "store") : join(cwd, "store");
   const servers = new Set();
   const gates = new Set();
   const calls = [];
@@ -62,7 +63,9 @@ function fixture(t, projects = ["alpha"]) {
   let sockets = 0;
   const env = {
     PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: join(cwd, "config"),
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    XDG_CACHE_HOME: join(cwd, "cache"), XDG_DATA_HOME: join(cwd, "data"),
+    XDG_STATE_HOME: join(cwd, "state"), XDG_RUNTIME_DIR: cwd, TMPDIR: cwd,
+    GIT_CONFIG_NOSYSTEM: "1", ...(useGitProfile ? {} : { GIT_CONFIG_GLOBAL: "/dev/null" }),
     WAYSTATION_MODE: "local", WAYSTATION_STORE: store,
   };
   const run = (file, args, input) => execFileSync(file, args, {
@@ -72,6 +75,7 @@ function fixture(t, projects = ["alpha"]) {
   const register = (project) => {
     const checkout = join(cwd, project);
     run("git", ["init", "-q", checkout]);
+    run("git", ["-C", checkout, "remote", "add", "origin", `https://github.com/fixture/${project}.git`]);
     run(process.execPath, [admin, "register", project, checkout]);
   };
   const issue = (operation, input) => JSON.parse(run(process.execPath, [issueCli, operation], input));
@@ -86,12 +90,45 @@ function fixture(t, projects = ["alpha"]) {
   t.after(async () => {
     for (const stalled of gates) stalled.release();
     try { await Promise.all([...servers].map(stop)); }
-    finally { rmSync(cwd, { recursive: true, force: true }); }
+    finally {
+      rmSync(cwd, { recursive: true, force: true });
+      assert.equal(existsSync(cwd), false, "dashboard fixture removed");
+    }
   });
+  if (storeInCheckout) mkdirSync(join(cwd, "alpha"));
   run(process.execPath, [admin, "init"]);
   for (const project of projects) register(project);
   return {
     cwd, calls, register,
+    git(project, ...args) { return run("git", ["-C", join(cwd, project), ...args]); },
+    async withServiceProfile(action) {
+      // The daemon's workers inherit process.env at spawn. Keep the verified
+      // Git control commands and those workers on the same disposable profile.
+      const keys = new Set([
+        "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+        "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+        ...Object.keys(process.env).filter((key) => key.startsWith("GIT_")),
+      ]);
+      const previous = [...keys].map((key) => [key, process.env[key]]);
+      try {
+        for (const key of keys) {
+          if (Object.hasOwn(env, key)) process.env[key] = env[key];
+          else delete process.env[key];
+        }
+        return await action();
+      } finally {
+        try { await Promise.all([...servers].map(stop)); }
+        finally {
+          for (const [key, value] of previous) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+          }
+        }
+      }
+    },
+    knowledge(scope, path, content) {
+      return run(process.execPath, [knowledgeCli, "add"], { session: "fixture", scope, path, content });
+    },
     advance(ms) { now += ms; },
     rename(oldSlug, newSlug) { run(process.execPath, [admin, "rename-project", oldSlug, newSlug]); },
     create(fields) { return issue("create", { project: "alpha", type: "task", ...fields }); },
@@ -108,7 +145,7 @@ function fixture(t, projects = ["alpha"]) {
           clock: () => now,
           runner(input) {
             calls.push(input);
-            return generate(input);
+            return generate(input, (body) => post(socket, "investigate", body));
           },
         },
       });
@@ -294,9 +331,9 @@ test("a membership change hides the previous live edition and fences an in-fligh
     const f = fixture(t);
     const pending = f.stall();
     const entered = gate();
-    const service = await f.start(async () => {
+    const service = await f.start(async (input, postTool) => {
       if (f.calls.length === 2) {
-        entered.release();
+        entered.release(investigation(input, postTool));
         await pending.promise;
         return document("Stale generation must not publish.");
       }
@@ -305,12 +342,13 @@ test("a membership change hides the previous live edition and fences an in-fligh
     const saved = await publish(service, "before-registration");
     f.advance(2 * minute);
     const run = started(await service.refresh("in-flight-registration", "manual"));
-    await entered.promise;
+    const investigate = await entered.promise;
     f.register("beta");
     const changed = await service.latest();
     assert.deepEqual(changed.scope, { project: null, projects: ["alpha", "beta"] });
     assert.equal(changed.edition, null);
     assert.equal(changed.run, null);
+    await denied(investigate("tree", alpha), "a stale portfolio capability cannot retrieve even previously in-scope data");
     pending.release();
     assert.equal((await terminal(service, run)).status, "stale");
     assert.equal((await service.latest()).edition, null);
@@ -384,6 +422,15 @@ test("committed editions and request recovery survive restart; replay follows a 
     assert.equal(f.calls.length, 2);
   });
 
+test("new Dashboard publications record the investigation prompt version",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const service = await f.start();
+    const edition = await publish(service, "investigation-prompt-version", alpha);
+    assert.equal(edition.promptVersion, 2);
+    assert.equal(edition.schemaVersion, 1, "bumping the prompt does not change the replay document format");
+  });
+
 test("pinned runner evidence excludes private content and external blocker records; output resolves against captured evidence",
   { timeout: 30_000 }, async (t) => {
     const f = fixture(t, ["alpha", "beta"]);
@@ -418,6 +465,446 @@ test("pinned runner evidence excludes private content and external blocker recor
     assert.deepEqual(edition.document, structured);
   });
 
+const investigateName = (name) => `wick_dashboard_${name}`;
+
+function investigation(run, postTool) {
+  return (name, input, overrides = {}) => postTool({
+    runId: run.runId, evidenceToken: run.evidenceToken, tool: investigateName(name), input, ...overrides,
+  });
+}
+
+async function denied(reply, reason) {
+  const { status, body } = await reply;
+  assert.ok(status >= 400 && status < 500, reason);
+  assert.equal(body.ref, undefined, `${reason}: no citable evidence was issued`);
+  assert.doesNotMatch(JSON.stringify(body), /DENIED_FIXTURE_/);
+}
+
+async function retrieved(reply, expected) {
+  const { status, body } = await reply;
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(typeof body.ref, "string");
+  assert.ok(body.ref.trim());
+  assert.ok(JSON.stringify(body).includes(expected), `missing ${expected}: ${JSON.stringify(body)}`);
+  return body;
+}
+
+test("a pinned Dashboard run investigates checkout and Waystation data and replays its cited provenance",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const source = join(f.cwd, "alpha", "handoff.txt");
+    writeFileSync(source, "Original handoff.\n");
+    f.git("alpha", "add", "handoff.txt");
+    f.git("alpha", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c",
+      "commit.gpgsign=false", "commit", "-qm", "Committed milestone sentinel");
+    writeFileSync(source, `Current handoff sentinel\n${f.cwd}/hidden\npassword=DENIED_FIXTURE_INLINE\nLater handoff sentinel\n`);
+    writeFileSync(join(f.cwd, "alpha", ".env"), "DENIED_FIXTURE_ENV\n");
+    writeFileSync(join(f.cwd, "beta", "handoff.txt"), "DENIED_FIXTURE_OTHER_CHECKOUT\n");
+    symlinkSync(join(f.cwd, "beta"), join(f.cwd, "alpha", "walk-out"));
+    const external = f.create({ project: "beta", name: "DENIED_FIXTURE_EXTERNAL_ISSUE" });
+    const local = f.create({
+      name: "Inspect the handoff", description: "Issue detail sentinel", blocked_by: [external.id],
+    });
+    f.create({ name: "Observation sentinel", status: "observation" });
+    f.knowledge("alpha", "guide.md", "Knowledge guide sentinel");
+    f.knowledge("beta", "guide.md", "DENIED_FIXTURE_EXTERNAL_KNOWLEDGE");
+
+    let investigate;
+    let baseline;
+    let mode = "baseline";
+    let cited;
+    let successfulLookups;
+    const service = await f.start(async (run, postTool) => {
+      if (mode === "baseline") return document("Prior edition sentinel.");
+      if (mode === "reuse") return document("A previous run's ref is not live.", cited.ref);
+      if (mode === "unverified") {
+        const lookup = investigation(run, postTool);
+        await denied(lookup("read", { ...alpha, path: "handoff.txt" }), "a copied or changed checkout origin is not verified");
+        await retrieved(lookup("issue", { ...alpha, id: local.id }), "Issue detail sentinel");
+        return document("Waystation data still works without a verified checkout.", local.id);
+      }
+      investigate = investigation(run, postTool);
+      assert.equal(typeof run.evidenceToken, "string");
+      assert.ok(run.evidenceToken.length >= 32);
+      assert.notEqual(run.evidenceToken, run.runId);
+      await denied(investigate("read", { ...alpha, path: "handoff.txt" }, { evidenceToken: undefined }), "no capability");
+      await denied(investigate("read", { ...alpha, path: "handoff.txt" }, { evidenceToken: "x".repeat(64) }), "wrong capability");
+
+      // Discovery finds a live file; the model does not know its content from the seed.
+      assert.doesNotMatch(JSON.stringify(run.evidence), /Current handoff sentinel|Issue detail sentinel|Observation sentinel|Knowledge guide sentinel/);
+      const tree = await retrieved(investigate("tree", alpha), "handoff.txt");
+      assert.doesNotMatch(JSON.stringify(tree), /(?:\.env|walk-out)/);
+      const search = await retrieved(investigate("search", { ...alpha, query: "Current handoff" }), "handoff.txt");
+      const read = await retrieved(investigate("read", { ...alpha, path: "handoff.txt" }), "Current handoff sentinel");
+      const later = await retrieved(investigate("read", { ...alpha, path: "handoff.txt", startLine: 4 }), "Later handoff sentinel");
+      assert.doesNotMatch(JSON.stringify(later), /Current handoff sentinel/, "a later page excludes earlier lines");
+      const detail = await retrieved(investigate("issue", { ...alpha, id: local.id }), "Issue detail sentinel");
+      assert.ok(!JSON.stringify(detail).includes(external.id), "detail cannot expand an external blocker");
+      const observations = await retrieved(investigate("observations", alpha), "Observation sentinel");
+      const knowledge = await retrieved(investigate("knowledge", { ...alpha, path: "guide.md" }), "Knowledge guide sentinel");
+      const prior = await retrieved(investigate("prior_edition", {}), "Prior edition sentinel");
+      assert.ok(JSON.stringify(prior).includes(baseline.id));
+      const status = await retrieved(investigate("git_status", alpha), "handoff.txt");
+      const diff = await retrieved(investigate("git_diff", alpha), "Current handoff sentinel");
+      const log = await retrieved(investigate("git_log", alpha), "Committed milestone sentinel");
+      const results = [tree, search, read, later, detail, observations, knowledge, prior, status, diff, log];
+      assert.equal(new Set(results.map(({ ref }) => ref)).size, results.length);
+      const serialized = JSON.stringify(results);
+      for (const forbidden of [f.cwd, run.evidenceToken, "DENIED_FIXTURE_", ".env", "walk-out"]) {
+        assert.ok(!serialized.includes(forbidden), `result leaked ${JSON.stringify(forbidden)}`);
+      }
+
+      for (const [name, input] of [
+        ["read", { ...alpha, path: "../beta/handoff.txt" }],
+        ["read", { ...alpha, path: "walk-out/handoff.txt" }],
+        ["read", { ...alpha, path: ".env" }],
+        ["read", { ...alpha, path: source }],
+        ["read", { ...alpha, path: "handoff.txt", root: f.cwd }],
+        ["read", { ...beta, path: "handoff.txt" }],
+        ["issue", { ...alpha, id: external.id }],
+        ["knowledge", { ...beta, path: "guide.md" }],
+        ["prior_edition", { ...beta, editionId: baseline.id }],
+        ["shell", { ...alpha, command: "git status" }],
+      ]) await denied(investigate(name, input), `${name} outside the run contract`);
+
+      cited = read;
+      successfulLookups = results;
+      return document("Current handoff sentinel is recorded in the checkout.", read.ref);
+    });
+
+    baseline = await publish(service, "investigate-baseline", alpha);
+    f.advance(2 * minute);
+    mode = "investigate";
+    const edition = await publish(service, "investigate", alpha);
+    assert.equal(edition.document.brief.refs[0], cited.ref);
+    assert.deepEqual(edition.evidence.sources,
+      Object.fromEntries(successfulLookups.map(({ ref, ...source }) => [ref, source])),
+      "archive all successful lookups, including the uncited second read and discovery results");
+    const archived = edition.evidence.sources[cited.ref];
+    assert.equal(archived.tool, investigateName("read"));
+    assert.equal(archived.project, "alpha");
+    assert.equal(archived.path, "handoff.txt");
+    assert.match(JSON.stringify(archived), /Current handoff sentinel/);
+    assert.ok(!JSON.stringify(edition).includes(f.calls[1].evidenceToken), "capability must not enter the archive");
+    assert.ok(!JSON.stringify(archived).includes(f.cwd));
+    assert.doesNotMatch(JSON.stringify(archived), /DENIED_FIXTURE_/);
+    assert.ok(Buffer.byteLength(JSON.stringify(edition.evidence)) <= 64 * 1024, "include sources within the archive evidence bound");
+    await denied(investigate("read", { ...alpha, path: "handoff.txt" }), "finished run cannot retrieve");
+
+    f.advance(2 * minute);
+    mode = "reuse";
+    const reuse = started(await service.refresh("reuse-investigation-ref", "manual", alpha));
+    assert.equal((await terminal(service, reuse, alpha)).status, "failed");
+    assert.deepEqual((await service.latest(alpha)).edition, edition);
+    f.advance(2 * minute);
+    f.git("alpha", "remote", "set-url", "origin", "https://github.com/fixture/decoy.git");
+    mode = "unverified";
+    assert.notEqual((await publish(service, "unverified-checkout", alpha)).id, edition.id);
+    await service.close();
+    writeFileSync(source, "Changed after publication.\n");
+    const replay = await f.start(() => assert.fail("archive replay must not investigate"));
+    assert.deepEqual((await replay.ok("edition", { ...alpha, editionId: edition.id })).edition, edition);
+    assert.deepEqual((await replay.ok("edition", { ...alpha, editionId: baseline.id })).edition, baseline);
+  });
+
+async function openInvestigation(f, requestId) {
+  const ready = gate();
+  const finish = f.stall();
+  const service = await f.start(async (input, postTool) => {
+    ready.release(investigation(input, postTool));
+    await finish.promise;
+    return document("Fixture investigation completed.");
+  });
+  const run = started(await service.refresh(requestId, "manual", alpha));
+  return {
+    investigate: await ready.promise,
+    async complete() {
+      finish.release();
+      assert.equal((await terminal(service, run, alpha)).status, "published");
+    },
+  };
+}
+
+test("investigation omits Git-ignored files and directories but reads eligible untracked files",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const checkout = join(f.cwd, "alpha");
+    writeFileSync(join(checkout, ".gitignore"), "draft.txt\nscratchpad/\n");
+    mkdirSync(join(checkout, "scratchpad"));
+    writeFileSync(join(checkout, "draft.txt"), "Matching fixture DENIED_FIXTURE_IGNORED_FILE\n");
+    writeFileSync(join(checkout, "scratchpad", "inside.txt"), "Matching fixture DENIED_FIXTURE_IGNORED_DIRECTORY\n");
+    writeFileSync(join(checkout, "working.txt"), "Matching fixture eligible untracked content\n");
+    assert.equal(f.git("alpha", "check-ignore", "--", "draft.txt", "scratchpad/inside.txt"),
+      "draft.txt\nscratchpad/inside.txt\n");
+    assert.match(f.git("alpha", "ls-files", "--others", "--exclude-standard"), /^working\.txt$/m);
+
+    const { investigate, complete } = await openInvestigation(f, "investigation-gitignore");
+    const tree = await retrieved(investigate("tree", alpha), "working.txt");
+    const search = await retrieved(investigate("search", { ...alpha, query: "Matching fixture" }), "working.txt");
+    assert.doesNotMatch(JSON.stringify([tree, search]), /draft\.txt|scratchpad|inside\.txt|DENIED_FIXTURE_/);
+    await retrieved(investigate("read", { ...alpha, path: "working.txt" }), "eligible untracked content");
+    await denied(investigate("read", { ...alpha, path: "draft.txt" }), "explicit ignored file read");
+    await denied(investigate("read", { ...alpha, path: "scratchpad/inside.txt" }), "explicit read under an ignored directory");
+    const subtree = await investigate("tree", { ...alpha, path: "scratchpad" });
+    if (subtree.status === 200) assert.doesNotMatch(subtree.body.excerpt, /inside\.txt|DENIED_FIXTURE_/);
+    else await denied(Promise.resolve(subtree), "explicit ignored directory listing");
+    const subsearch = await investigate("search", { ...alpha, path: "scratchpad", query: "Matching fixture" });
+    if (subsearch.status === 200) assert.doesNotMatch(subsearch.body.excerpt, /inside\.txt|DENIED_FIXTURE_/);
+    else await denied(Promise.resolve(subsearch), "explicit search under an ignored directory");
+    await complete();
+  });
+
+test("investigation respects the service account's global Git excludes file",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha"], { useGitProfile: true });
+    const checkout = join(f.cwd, "alpha");
+    const excludes = join(f.cwd, "account-ignore");
+    writeFileSync(excludes, "account-draft.txt\n");
+    f.git("alpha", "config", "--global", "core.excludesFile", excludes);
+    writeFileSync(join(checkout, "account-draft.txt"), "Profile query DENIED_FIXTURE_GLOBAL_GIT_IGNORE\n");
+    writeFileSync(join(checkout, "editorial.txt"), "Profile query eligible local text\n");
+    assert.equal(existsSync(join(checkout, ".gitignore")), false);
+    assert.equal(f.git("alpha", "config", "--global", "--get", "core.excludesFile").trim(), excludes);
+    assert.equal(f.git("alpha", "check-ignore", "--", "account-draft.txt").trim(), "account-draft.txt");
+
+    await f.withServiceProfile(async () => {
+      const { investigate, complete } = await openInvestigation(f, "investigation-global-git-ignore");
+      const tree = await retrieved(investigate("tree", alpha), "editorial.txt");
+      const search = await retrieved(investigate("search", { ...alpha, query: "Profile query" }), "editorial.txt");
+      assert.doesNotMatch(JSON.stringify([tree, search]), /account-draft\.txt|DENIED_FIXTURE_GLOBAL_GIT_IGNORE/);
+      await retrieved(investigate("read", { ...alpha, path: "editorial.txt" }), "eligible local text");
+      await denied(investigate("read", { ...alpha, path: "account-draft.txt" }), "explicit globally ignored file read");
+      await complete();
+    });
+  });
+
+test("investigation respects checkout-specific Git excludes from a global includeIf gitdir",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"], { useGitProfile: true });
+    const checkout = join(f.cwd, "alpha");
+    const include = join(f.cwd, "checkout-gitconfig");
+    const excludes = join(f.cwd, "checkout-ignore");
+    const ignored = "local-draft.txt";
+    writeFileSync(excludes, `${ignored}\n`);
+    f.git("alpha", "config", "--file", include, "core.excludesFile", excludes);
+    f.git("alpha", "config", "--global", `includeIf.gitdir:${join(checkout, ".git")}.path`, include);
+    writeFileSync(join(checkout, ignored), "Conditional query DENIED_FIXTURE_CONDITIONAL_IGNORE\n");
+    writeFileSync(join(checkout, "working.txt"), "Conditional query eligible local text\n");
+    writeFileSync(join(f.cwd, "beta", ignored), "Eligible in a different checkout\n");
+    assert.equal(f.git("alpha", "check-ignore", "--", ignored).trim(), ignored);
+    assert.deepEqual(f.git("alpha", "ls-files", "--others", "--exclude-standard").trim().split("\n"), ["working.txt"]);
+    assert.deepEqual(f.git("beta", "ls-files", "--others", "--exclude-standard").trim().split("\n"), [ignored]);
+
+    await f.withServiceProfile(async () => {
+      const { investigate, complete } = await openInvestigation(f, "investigation-conditional-git-ignore");
+      const tree = await retrieved(investigate("tree", alpha), "working.txt");
+      const search = await retrieved(investigate("search", { ...alpha, query: "Conditional query" }), "working.txt");
+      assert.doesNotMatch(JSON.stringify([tree, search]), /local-draft\.txt|DENIED_FIXTURE_CONDITIONAL_IGNORE/);
+      await denied(investigate("read", { ...alpha, path: ignored }), "explicit read of a checkout-specific exclusion");
+      await complete();
+    });
+  });
+
+function commitCheckoutFile(f, path) {
+  f.git("alpha", "add", "--", path);
+  f.git("alpha", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+    "-c", "commit.gpgsign=false", "commit", "-qm", "Baseline for investigation");
+}
+
+const incompleteChange = /\b(?:partial|incomplete|truncated|omitted)\b/i;
+
+async function changeExcerpt(investigate, tool, input) {
+  const { status, body } = await investigate(tool, input);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(typeof body.excerpt, "string");
+  return body.excerpt;
+}
+
+test("investigation does not report an unresolved Git index conflict as a deletion",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const path = "handoff.txt";
+    const file = join(f.cwd, "alpha", path);
+    writeFileSync(file, "Shared starting text\n");
+    commitCheckoutFile(f, path);
+    const base = f.git("alpha", "rev-parse", "HEAD").trim();
+    const branch = f.git("alpha", "symbolic-ref", "--short", "HEAD").trim();
+    f.git("alpha", "branch", "other-side");
+    writeFileSync(file, "One side of the edit\n");
+    commitCheckoutFile(f, path);
+    f.git("alpha", "checkout", "-q", "other-side");
+    writeFileSync(file, "Another side of the edit\n");
+    commitCheckoutFile(f, path);
+    f.git("alpha", "checkout", "-q", branch);
+    // Write the conflicting stages without invoking Git's merge drivers or hooks.
+    f.git("alpha", "read-tree", "-m", base, "HEAD", "other-side");
+    const stages = f.git("alpha", "ls-files", "--unmerged", "--", path).trim().split("\n");
+    assert.deepEqual(stages.map((entry) => entry.match(/ ([123])\t/)?.[1]), ["1", "2", "3"]);
+    assert.match(f.git("alpha", "status", "--porcelain", "--", path), /^UU handoff\.txt$/m);
+    assert.equal(readFileSync(file, "utf8"), "One side of the edit\n");
+
+    const { investigate, complete } = await openInvestigation(f, "investigation-unmerged-index");
+    for (const [tool, input] of [["git_status", alpha], ["git_diff", { ...alpha, path }]]) {
+      const excerpt = await changeExcerpt(investigate, tool, input);
+      assert.doesNotMatch(excerpt, /(?:^|\n|\|\s*)D[ \t]+handoff\.txt\b|\b(?:deletion|deleted)\b/i);
+      assert.ok((excerpt.includes(path) && /\b(?:unmerged|conflict(?:ed)?|UU)\b/i.test(excerpt)) ||
+        incompleteChange.test(excerpt), `${tool} did not identify the conflict or mark the preview incomplete: ${excerpt}`);
+    }
+    await complete();
+  });
+
+test("investigation distinguishes a clean sparse checkout from an ordinary deletion",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const checkout = join(f.cwd, "alpha");
+    const skipped = "excluded/skipped.txt";
+    const removed = "visible/removed.txt";
+    mkdirSync(join(checkout, "excluded"));
+    mkdirSync(join(checkout, "visible"));
+    writeFileSync(join(checkout, skipped), "Tracked but intentionally absent in the sparse checkout.\n");
+    writeFileSync(join(checkout, removed), "Tracked file inside the sparse checkout.\n");
+    commitCheckoutFile(f, skipped);
+    commitCheckoutFile(f, removed);
+    f.git("alpha", "sparse-checkout", "set", "--cone", "visible");
+    assert.equal(f.git("alpha", "ls-files", "-t", "--", skipped, removed),
+      `S ${skipped}\nH ${removed}\n`);
+    assert.equal(existsSync(join(checkout, skipped)), false);
+    assert.equal(existsSync(join(checkout, removed)), true);
+    assert.equal(f.git("alpha", "status", "--porcelain"), "");
+    assert.equal(f.git("alpha", "diff", "--name-status"), "");
+
+    const { investigate, complete } = await openInvestigation(f, "investigation-sparse-checkout");
+    const falseDeletion = /(?:\bD\b|\bdelet(?:ed|ion)\b)\s+excluded\/skipped\.txt/i;
+    assert.doesNotMatch(await changeExcerpt(investigate, "git_status", alpha), falseDeletion);
+    assert.doesNotMatch(await changeExcerpt(investigate, "git_diff", alpha), falseDeletion);
+    const selected = await investigate("git_diff", { ...alpha, path: skipped });
+    if (selected.status === 200) {
+      assert.doesNotMatch(selected.body.excerpt, /\b(?:D|deleted|deletion)\b/i);
+    } else await denied(Promise.resolve(selected), "no diff is available for the skipped path");
+
+    rmSync(join(checkout, removed), { force: true });
+    assert.equal(f.git("alpha", "status", "--porcelain"), ` D ${removed}\n`);
+    assert.equal(f.git("alpha", "diff", "--name-status"), `D\t${removed}\n`);
+    for (const tool of ["git_status", "git_diff"]) {
+      const excerpt = await changeExcerpt(investigate, tool, alpha);
+      assert.doesNotMatch(excerpt, falseDeletion);
+      assert.match(excerpt, /\b(?:D|deleted|deletion)\s+visible\/removed\.txt\b/i);
+    }
+    await complete();
+  });
+
+test("investigation reports executable-bit changes without a content edit",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const path = "mode-only.txt";
+    const file = join(f.cwd, "alpha", path);
+    f.git("alpha", "config", "core.filemode", "true");
+    writeFileSync(file, "Unchanged text.\n", { mode: 0o644 });
+    commitCheckoutFile(f, path);
+    chmodSync(file, 0o755);
+    assert.match(f.git("alpha", "diff", "--summary", "--", path), /mode change 100644 => 100755/);
+
+    const { investigate, complete } = await openInvestigation(f, "investigation-mode-only");
+    const status = await changeExcerpt(investigate, "git_status", alpha);
+    const diff = await changeExcerpt(investigate, "git_diff", { ...alpha, path });
+    assert.ok((status.includes(path) && /\b(?:M|modified|changed|executable)\b/.test(status)) ||
+      incompleteChange.test(status), `status did not report the mode change: ${status}`);
+    assert.ok(/100644.*100755|\b(?:executable|mode change|permissions? changed)\b/i.test(diff) ||
+      incompleteChange.test(diff), `diff silently lost mode change: ${diff}`);
+    await complete();
+  });
+
+test("investigation reports an edit beyond line 512 or marks the diff incomplete",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const path = "long-report.txt";
+    const file = join(f.cwd, "alpha", path);
+    const prefix = "Unchanged report line\n".repeat(529);
+    writeFileSync(file, `${prefix}Previous late-line value\n`);
+    commitCheckoutFile(f, path);
+    writeFileSync(file, `${prefix}Updated late-line value\n`);
+    assert.match(f.git("alpha", "diff", "--", path), /^\+Updated late-line value$/m);
+
+    const { investigate, complete } = await openInvestigation(f, "investigation-late-line");
+    const status = await changeExcerpt(investigate, "git_status", alpha);
+    const diff = await changeExcerpt(investigate, "git_diff", { ...alpha, path });
+    assert.ok((status.includes(path) && /\b(?:M|modified|changed)\b/.test(status)) ||
+      incompleteChange.test(status), `status did not report the edit: ${status}`);
+    assert.ok((diff.includes("Previous late-line value") && diff.includes("Updated late-line value")) ||
+      incompleteChange.test(diff), `diff omitted the late edit without warning: ${diff}`);
+    await complete();
+  });
+
+test("investigation refuses the Waystation store nested in a registered checkout",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"], { storeInCheckout: true });
+    const local = f.create({ name: "In-scope work", description: "Scoped issue control" });
+    const rawMarker = "DENIED_FIXTURE_RAW_BETA_RECORD";
+    const external = f.create({ project: "beta", name: "Out-of-scope work", description: rawMarker });
+    f.knowledge("beta", "guide.md", "DENIED_FIXTURE_RAW_BETA_KNOWLEDGE");
+    const checkout = join(f.cwd, "alpha");
+    const issuePath = `store/issues/${external.id}.md`;
+    const guidePath = "store/knowledge/beta/guide.md";
+    // These are actual, ordinary files beneath the checkout, not symlinks,
+    // hidden paths or files protected by a nested Git repository.
+    assert.match(readFileSync(join(checkout, issuePath), "utf8"), new RegExp(rawMarker));
+    assert.match(readFileSync(join(checkout, guidePath), "utf8"), /DENIED_FIXTURE_RAW_BETA_KNOWLEDGE/);
+    assert.equal(existsSync(join(checkout, "store", ".git")), false);
+
+    const ready = gate();
+    const finish = f.stall();
+    const service = await f.start(async (input, postTool) => {
+      ready.release(investigation(input, postTool));
+      await finish.promise;
+      return document("Only scoped Waystation data was available.", local.id);
+    });
+    const run = started(await service.refresh("investigation-nested-store", "manual", alpha));
+    const investigate = await ready.promise;
+    await retrieved(investigate("issue", { ...alpha, id: local.id }), "Scoped issue control");
+    await denied(investigate("read", { ...alpha, path: issuePath }), "raw out-of-scope issue file");
+    await denied(investigate("read", { ...alpha, path: guidePath }), "raw out-of-scope knowledge file");
+    await denied(investigate("tree", { ...alpha, path: "store/issues" }), "raw issue directory listing");
+    await denied(investigate("search", { ...alpha, path: "store/issues", query: rawMarker }), "raw issue directory search");
+    finish.release();
+    assert.equal((await terminal(service, run, alpha)).status, "published");
+  });
+
+test("investigation bounds a large read and total work, then stops after run cancellation",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    for (let index = 0; index < 64; index++) {
+      writeFileSync(join(f.cwd, "alpha", `sample-${index}.txt`), `Sample ${index}\n${"A".repeat(256 * 1024)}`);
+    }
+    const ready = gate();
+    const finish = f.stall();
+    const service = await f.start(async (run, postTool) => {
+      ready.release({ run, investigate: investigation(run, postTool) });
+      await finish.promise;
+      return document("Cancelled output.");
+    });
+    const run = started(await service.refresh("investigation-budget", "manual", alpha));
+    const { investigate, run: input } = await ready.promise;
+    const sample = await retrieved(investigate("read", { ...alpha, path: "sample-0.txt" }), "Sample 0");
+    assert.ok(Buffer.byteLength(JSON.stringify(sample)) <= 64 * 1024, "one tool result is bounded");
+    let exhausted = false;
+    for (let index = 1; index < 64; index++) {
+      const reply = await investigate("read", { ...alpha, path: `sample-${index}.txt` });
+      if (reply.status === 200) continue;
+      await denied(Promise.resolve(reply), "run budget exhausted on otherwise eligible reads");
+      exhausted = true;
+      break;
+    }
+    assert.ok(exhausted, "many unique eligible reads cannot exhaust unbounded resources");
+    await service.close();
+    assert.equal(input.signal.aborted, true);
+    finish.release();
+    const restarted = await f.start(() => assert.fail("a stale capability cannot restart inference"));
+    await denied(restarted.raw("investigate", {
+      runId: run.id, evidenceToken: input.evidenceToken, tool: investigateName("read"),
+      input: { ...alpha, path: "sample-0.txt" },
+    }), "cancelled run capability cannot be reused");
+  });
+
 test("invalid structured model output cannot overwrite a committed edition", { timeout: 30_000 }, async (t) => {
   const f = fixture(t);
   let output = document("Valid baseline.");
@@ -426,6 +913,10 @@ test("invalid structured model output cannot overwrite a committed edition", { t
   const invalid = [
     ["unknown-version", { ...document("Unsupported version."), version: 99 }],
     ["unknown-reference", document("Made-up evidence.", "unregistered-999")],
+    ["forged-source", {
+      document: document("Made-up evidence.", "forged-source"),
+      evidence: { sources: { "forged-source": { tool: investigateName("read"), project: "alpha", path: "forged.txt" } } },
+    }],
     ["unsafe-block", { ...document("Raw markup."), blocks: [{ type: "html", html: "<iframe src='https://example.org'></iframe>" }] }],
     ["oversized-output", document("é".repeat(33_000))],
   ];
