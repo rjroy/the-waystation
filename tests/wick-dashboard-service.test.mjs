@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { dashboardOperation } from "../src/dashboard-store.mjs";
 import { startService } from "../src/service-socket.mjs";
 
 const admin = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
@@ -13,6 +17,7 @@ const knowledgeCli = fileURLToPath(new URL("../bin/waystation-knowledge.mjs", im
 const date = "2026-12-13";
 const initialTime = Date.parse(`${date}T08:00:00Z`);
 const minute = 60_000;
+const sevenDays = 7 * 24 * 60 * minute;
 const alpha = { project: "alpha" };
 const beta = { project: "beta" };
 
@@ -99,7 +104,7 @@ function fixture(t, projects = ["alpha"], { storeInCheckout = false, useGitProfi
   run(process.execPath, [admin, "init"]);
   for (const project of projects) register(project);
   return {
-    cwd, calls, register,
+    cwd, calls, register, store, archive: join(dirname(store), ".store.dashboard"),
     git(project, ...args) { return run("git", ["-C", join(cwd, project), ...args]); },
     async withServiceProfile(action) {
       // The daemon's workers inherit process.env at spawn. Keep the verified
@@ -420,6 +425,402 @@ test("committed editions and request recovery survive restart; replay follows a 
     const wrongPin = await replay.raw("edition", { ...beta, editionId: before.id });
     assert.ok(wrongPin.status >= 400 || wrongPin.body.edition === null, "wrong lineage must not resolve an ID");
     assert.equal(f.calls.length, 2);
+  });
+
+const bundlePath = (f, { id }) => join(f.archive, `edition-${id}.json`);
+
+function archiveHeadPath(f, edition) {
+  const { lineage } = JSON.parse(readFileSync(bundlePath(f, edition)));
+  return join(f.archive, `head-${lineage}.json`);
+}
+
+function withInstrumentedFs(t, method, instrument, action) {
+  const original = fs[method];
+  const probe = t.mock.method(fs, method, (...args) => instrument(original, ...args));
+  syncBuiltinESMExports();
+  try {
+    return action();
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+async function assertExpired(f, service, scope, saved) {
+  const { status, body } = await service.raw("edition", { ...scope, editionId: saved.id });
+  assert.equal(status, 404, JSON.stringify(body));
+  assert.equal(body.error, "edition_unavailable");
+  assert.equal(existsSync(bundlePath(f, saved)), false, `expired bundle and evidence still exist: ${saved.id}`);
+}
+
+async function assertReplays(service, scope, saved) {
+  const { edition } = await service.ok("edition", { ...scope, editionId: saved.id });
+  assert.equal(edition.id, saved.id);
+  assert.equal(edition.publishedAt, saved.publishedAt);
+  assert.deepEqual(edition.scope, saved.scope);
+  assert.deepEqual(edition.evidence, saved.evidence);
+  assert.deepEqual(edition.document, saved.document);
+}
+
+test("archive pruning uses a strict seven-day cutoff and preserves heads of other and inactive scopes",
+  { timeout: 60_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const first = await f.start(({ evidence }) =>
+      document("Scoped archive briefing.", evidence.projects[0].project));
+    const publishNext = (requestId, scope) => {
+      f.advance(2 * minute);
+      return publish(first, requestId, scope);
+    };
+    const expired = await publish(first, "archive-old-alpha", alpha);
+    const oldBeta = await publishNext("archive-old-beta", beta);
+    const latestBeta = await publishNext("archive-latest-beta", beta);
+    const oldPortfolio = await publishNext("archive-old-portfolio", {});
+    const latestPortfolio = await publishNext("archive-latest-portfolio", {});
+    const exact = await publishNext("archive-exact-cutoff", alpha);
+    const newer = await publishNext("archive-inside-cutoff", alpha);
+    await first.close();
+    f.register("gamma");
+    const published = f.calls.length;
+
+    // At restart, alpha's middle edition is exactly seven days old.
+    f.advance(sevenDays - (newer.publishedAt - exact.publishedAt));
+    const restarted = await f.start(() => assert.fail("archive reads must not run inference"));
+    // Wait for automatic startup maintenance before sending any read that
+    // could itself prune either of the inactive lineages.
+    const inactiveExpired = [oldBeta, oldPortfolio].map((edition) => bundlePath(f, edition));
+    const deadline = performance.now() + 5_000;
+    while (inactiveExpired.some(existsSync) && performance.now() < deadline) await delay(25);
+    assert.deepEqual(inactiveExpired.filter(existsSync), [], "startup must prune inactive scopes without a read");
+
+    assert.deepEqual(
+      (await restarted.ok("history", { ...alpha, date })).editions.map(({ id }) => id),
+      [newer.id, exact.id],
+    );
+    await assertExpired(f, restarted, alpha, expired);
+    await assertReplays(restarted, alpha, exact);
+    await assertReplays(restarted, alpha, newer);
+    await assertExpired(f, restarted, beta, oldBeta);
+    await assertReplays(restarted, beta, latestBeta);
+    await assertExpired(f, restarted, {}, oldPortfolio);
+    assert.equal((await restarted.latest()).edition, null, "registration changed the live portfolio generation");
+    await assertReplays(restarted, {}, latestPortfolio);
+    await restarted.close();
+
+    f.advance(1);
+    const next = await f.start(() => assert.fail("archive reads must not run inference"));
+    assert.deepEqual(
+      (await next.ok("history", { ...alpha, date })).editions.map(({ id }) => id),
+      [newer.id],
+    );
+    await assertExpired(f, next, alpha, exact);
+    await assertReplays(next, alpha, newer);
+    assert.equal(f.calls.length, published);
+  });
+
+test("pruning and restart retain more than ten fresh editions and their evidence",
+  { timeout: 60_000 }, async (t) => {
+    const f = fixture(t);
+    const first = await f.start();
+    const expired = await publish(first, "archive-before-fresh-series", alpha);
+    f.advance(sevenDays);
+    const saved = [];
+    for (let index = 0; index < 11; index++) {
+      f.advance(2 * minute);
+      saved.push(await publish(first, `archive-fresh-${index}`, alpha));
+    }
+    await first.close();
+
+    const replay = await f.start(() => assert.fail("direct archive lookup must not run inference"));
+    await assertExpired(f, replay, alpha, expired);
+    for (const edition of saved) await assertReplays(replay, alpha, edition);
+    assert.equal(f.calls.length, 12);
+  });
+
+test("archive pruning preserves request recovery and refuses replay when head fsync fails",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const pending = f.stall();
+    const first = await f.start(async () => {
+      if (f.calls.length === 2) await pending.promise;
+      return document(`Archive briefing ${f.calls.length}.`);
+    });
+    const old = await publish(first, "archive-before-recovery", alpha);
+    f.advance(sevenDays);
+    const requestId = "archive-lost-commit-ack";
+    const run = started(await first.refresh(requestId, "manual", alpha));
+    const ledger = join(f.archive, "runs.json");
+    const beforeCommit = readFileSync(ledger);
+    assert.equal(JSON.parse(beforeCommit).active.id, run.id);
+    pending.release();
+    const outcome = await terminal(first, run, alpha);
+    assert.equal(outcome.status, "published");
+    const { edition: saved } = await first.latest(alpha);
+    assert.equal(outcome.editionId, saved.id);
+    await first.close();
+
+    // Recreate the durable state of a worker interrupted after committing the
+    // head but before completing the admission ledger.
+    writeFileSync(ledger, beforeCommit);
+    f.advance(1);
+    const archiveStat = fs.statSync(f.archive);
+    const fault = Object.assign(new Error("injected archive directory fsync failure"), { code: "EIO" });
+    let failedSyncs = 0;
+    withInstrumentedFs(t, "fsyncSync", (sync, fd) => {
+      const stat = fs.fstatSync(fd);
+      if (stat.dev !== archiveStat.dev || stat.ino !== archiveStat.ino) return sync(fd);
+      failedSyncs++;
+      throw fault;
+    }, () => {
+      for (const [operation, params] of [
+        ["edition", { editionId: saved.id }],
+        ["history", { date: new Date(saved.publishedAt).toISOString().slice(0, 10) }],
+      ]) {
+        const attempts = failedSyncs;
+        let response;
+        try {
+          response = dashboardOperation(f.store, operation, { input: { ...alpha, ...params }, now: saved.publishedAt + 1 });
+        } catch (error) {
+          assert.ok(error === fault || error.cause === fault, `${operation}: ${error.stack}`);
+        }
+        assert.ok(failedSyncs > attempts, `${operation} must encounter the archive directory fsync fault`);
+        assert.notEqual(response?.body?.edition?.id, saved.id, "direct replay served the unconfirmed head");
+        assert.ok(!response?.body?.editions?.some(({ id }) => id === saved.id), "history exposed the unconfirmed head");
+      }
+    });
+
+    const restarted = await f.start(() => assert.fail("recovering the same request must not run inference"));
+    const recovered = await restarted.latest({ ...alpha, requestId });
+    assert.equal(recovered.edition.id, saved.id);
+    await assertReplays(restarted, alpha, saved);
+    assert.deepEqual(recovered.outcome, { status: "published", editionId: saved.id });
+    const waited = await restarted.wait(run, alpha);
+    assert.equal(waited.status, "published");
+    assert.equal(waited.editionId, saved.id);
+    assert.equal((await restarted.refresh(requestId, "manual", alpha)).status, "fresh");
+    await assertExpired(f, restarted, alpha, old);
+    assert.equal(f.calls.length, 2);
+  });
+
+test("archive pruning resumes interrupted cleanup without deleting retained or unrelated bundles",
+  { timeout: 60_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const first = await f.start(({ evidence }) =>
+      document("Scoped archive briefing.", evidence.projects[0].project));
+    const expired = await publish(first, "cleanup-expired", alpha);
+    f.advance(2 * minute);
+    const alreadyGone = await publish(first, "cleanup-already-gone", alpha);
+    f.advance(2 * minute);
+    const unrelated = await publish(first, "cleanup-other-scope", beta);
+    f.advance(2 * minute);
+    const retained = await publish(first, "cleanup-retained", alpha);
+    f.advance(2 * minute);
+    const latest = await publish(first, "cleanup-latest", alpha);
+    await first.close();
+
+    const now = unrelated.publishedAt + sevenDays + 1;
+    f.advance(now - latest.publishedAt);
+    const headPath = archiveHeadPath(f, latest);
+    const expiredPaths = [expired, alreadyGone].map((edition) => bundlePath(f, edition));
+    let successfulUnlink = false;
+    let interrupted = false;
+    // Allow one deletion, then fail the next so the real worker leaves its
+    // durable cleanup state between deleting a file and finishing the journal.
+    withInstrumentedFs(t, "unlinkSync", (unlink, path) => {
+      if (!expiredPaths.includes(path)) return unlink(path);
+      if (successfulUnlink) {
+        interrupted = true;
+        throw Object.assign(new Error("injected archive unlink failure"), { code: "EIO" });
+      }
+      unlink(path);
+      successfulUnlink = true;
+    }, () => {
+      for (let pass = 0; pass < 8 && !interrupted; pass++) {
+        try {
+          dashboardOperation(f.store, "prune", { input: {}, now });
+        } catch (error) {
+          if (error.code !== "EIO" || !interrupted) throw error;
+        }
+      }
+    });
+    assert.equal(interrupted, true, "a prune pass reached the injected unlink failure");
+    assert.equal(expiredPaths.filter(existsSync).length, 1, "one expired bundle remains on disk");
+
+    const noInference = () => assert.fail("retention recovery must not run inference");
+    const restarted = await f.start(noInference);
+    await assertExpired(f, restarted, alpha, expired);
+    await assertExpired(f, restarted, alpha, alreadyGone);
+    const recentDate = new Date(retained.publishedAt).toISOString().slice(0, 10);
+    assert.deepEqual(
+      (await restarted.ok("history", { ...alpha, date: recentDate })).editions.map(({ id }) => id),
+      [latest.id, retained.id],
+    );
+    await assertReplays(restarted, alpha, retained);
+    await assertReplays(restarted, alpha, latest);
+    await assertReplays(restarted, beta, unrelated);
+    await restarted.close();
+
+    const sweptHead = JSON.parse(readFileSync(headPath));
+    assert.deepEqual(sweptHead.retention.pending, []);
+    const latestBundle = JSON.parse(readFileSync(bundlePath(f, latest)));
+    const orphans = [
+      { ...expired, previousEditionId: null },
+      { ...latest, previousEditionId: latest.id, capturedAt: latest.capturedAt + 1, publishedAt: latest.publishedAt + 1 },
+    ].map((template) => {
+      const edition = {
+        ...template, id: randomUUID(), runId: randomUUID(),
+      };
+      writeFileSync(bundlePath(f, edition), JSON.stringify({ ...latestBundle, edition }), { mode: 0o600 });
+      return edition;
+    });
+
+    for (const protectedEdition of [retained, unrelated, ...orphans]) {
+      const path = bundlePath(f, protectedEdition);
+      const bytes = readFileSync(path);
+      const pending = [[protectedEdition.id, protectedEdition.publishedAt]];
+      writeFileSync(headPath, JSON.stringify({
+        ...sweptHead, retention: { ...sweptHead.retention, pending },
+      }), { mode: 0o600 });
+      const invalid = await f.start(noInference);
+      await invalid.raw("history", { ...alpha, date: recentDate });
+      assert.deepEqual(readFileSync(path), bytes, `invalid pending entry changed ${protectedEdition.id}`);
+      await invalid.close();
+    }
+    assert.equal(f.calls.length, 5);
+  });
+
+test("archive pruning isolates damaged scopes from healthy replay and cleanup",
+  { timeout: 30_000 }, async (t) => {
+    const gamma = { project: "gamma" };
+    const f = fixture(t, ["alpha", "beta", "gamma"]);
+    const first = await f.start(({ evidence }) =>
+      document("Scoped archive briefing.", evidence.projects[0].project));
+    const expired = await publish(first, "isolation-expired", alpha);
+    f.advance(2 * minute);
+    const healthy = await publish(first, "isolation-healthy", alpha);
+    f.advance(2 * minute);
+    const brokenHead = await publish(first, "isolation-broken-head", beta);
+    f.advance(2 * minute);
+    const missingBundle = await publish(first, "isolation-missing-bundle", gamma);
+    await first.close();
+
+    writeFileSync(archiveHeadPath(f, brokenHead), "{", { mode: 0o600 });
+    unlinkSync(bundlePath(f, missingBundle));
+    f.advance(sevenDays);
+    const restarted = await f.start(() => assert.fail("archive replay must not run inference"));
+    await assertReplays(restarted, alpha, healthy);
+    assert.deepEqual(
+      (await restarted.ok("history", { ...alpha, date })).editions.map(({ id }) => id),
+      [healthy.id],
+    );
+    await assertExpired(f, restarted, alpha, expired);
+    assert.equal(f.calls.length, 4);
+  });
+
+test("archive pruning progresses through a large legacy chain in bounded passes during publication",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const first = await f.start();
+    const latest = await publish(first, "legacy-head", alpha);
+
+    // Seed legacy immutable bundles directly to get a long committed chain
+    // without starting a producer and a worker for each historical edition.
+    const legacyCount = 1025;
+    const latestPath = bundlePath(f, latest);
+    const original = JSON.parse(readFileSync(latestPath));
+    const oldPaths = [];
+    let previousEditionId = null;
+    for (let index = legacyCount; index > 0; index--) {
+      const publishedAt = latest.publishedAt - (index + 60) * minute;
+      const edition = {
+        ...latest, id: randomUUID(), runId: randomUUID(),
+        publishedAt, capturedAt: publishedAt, previousEditionId,
+      };
+      const path = bundlePath(f, edition);
+      writeFileSync(path, JSON.stringify({ ...original, edition }), { mode: 0o600 });
+      oldPaths.push(path);
+      previousEditionId = edition.id;
+    }
+    writeFileSync(latestPath, JSON.stringify({ ...original, edition: { ...latest, previousEditionId } }), { mode: 0o600 });
+
+    let now = latest.publishedAt + sevenDays - 60 * minute;
+    f.advance(now - latest.publishedAt);
+    let passes = 0;
+    let observedReads = 0;
+    let remaining = legacyCount;
+    const publications = [];
+    function prunePass() {
+      let reads = 0;
+      withInstrumentedFs(t, "openSync", (open, path, ...args) => {
+        if (typeof path === "string" && dirname(path) === f.archive && basename(path).startsWith("edition-")) reads++;
+        return open(path, ...args);
+      }, () => dashboardOperation(f.store, "prune", { input: {}, now }));
+      assert.ok(reads < legacyCount, `pass ${passes + 1} opened ${reads} edition bundles under the store lock`);
+      observedReads += reads;
+      passes++;
+      remaining = oldPaths.filter(existsSync).length;
+    }
+
+    for (let round = 0; remaining && round < 8; round++) {
+      const passCount = round === 0 ? 1 : 15;
+      for (let step = 0; remaining && step < passCount; step++) prunePass();
+      if (remaining) {
+        // Continue publishing before the scan finishes. Restarting traversal
+        // from each new head would keep the archive in verification forever.
+        f.advance(2 * minute);
+        now += 2 * minute;
+        publications.push(await publish(first, `legacy-during-prune-${round}`, alpha));
+      }
+    }
+    assert.ok(publications.length > 0, "published at least once before cleanup finished");
+    assert.equal(remaining, 0, "repeated passes removed all expired legacy bundles despite publications");
+    assert.ok(passes > 1 && observedReads > 0, "maintenance advanced across instrumented passes");
+    await first.close();
+
+    const replay = await f.start(() => assert.fail("archive replay must not run inference"));
+    await assertReplays(replay, alpha, latest);
+    for (const edition of publications) await assertReplays(replay, alpha, edition);
+  });
+
+test("archive pruning write failure does not block valid replay or expose expired editions",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t);
+    const first = await f.start();
+    const expired = await publish(first, "unwritable-expired", alpha);
+    f.advance(2 * minute);
+    const retained = await publish(first, "unwritable-retained", alpha);
+    f.advance(2 * minute);
+    const latest = await publish(first, "unwritable-latest", alpha);
+    await first.close();
+
+    const now = expired.publishedAt + sevenDays + 1;
+    const headPath = archiveHeadPath(f, latest);
+    const writeFailure = Object.assign(new Error("injected archive write failure"), { code: "EROFS" });
+    let failedWrites = 0;
+    withInstrumentedFs(t, "renameSync", (rename, from, to) => {
+      if (to !== headPath) return rename(from, to);
+      failedWrites++;
+      throw writeFailure;
+    }, () => {
+      try {
+        dashboardOperation(f.store, "prune", { input: {}, now });
+      } catch (error) {
+        if (error !== writeFailure) throw error;
+      }
+      assert.ok(failedWrites > 0, "maintenance attempted to write the head");
+      const replay = (operation, fields) => dashboardOperation(f.store, operation, { input: { ...alpha, ...fields }, now });
+      for (const saved of [retained, latest]) {
+        const { status, body } = replay("edition", { editionId: saved.id });
+        assert.equal(status, 200, JSON.stringify(body));
+        assert.deepEqual(body.edition, saved);
+      }
+      const history = replay("history", { date });
+      assert.equal(history.status, 200, JSON.stringify(history.body));
+      assert.deepEqual(history.body.editions.map(({ id }) => id), [latest.id, retained.id]);
+      const hidden = replay("edition", { editionId: expired.id });
+      assert.equal(hidden.status, 404, JSON.stringify(hidden.body));
+      assert.equal(hidden.body.error, "edition_unavailable");
+    });
+    assert.equal(existsSync(bundlePath(f, expired)), true, "replay hid expired evidence even though deletion could not commit");
   });
 
 test("new Dashboard publications record the investigation prompt version",
