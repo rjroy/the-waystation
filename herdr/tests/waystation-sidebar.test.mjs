@@ -75,7 +75,7 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 
 function makeElement(kind = "element") {
   const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
-    boxSize: null, borderWidth: null, borderColor: null,
+    boxSize: null, borderWidth: null, borderColor: null, htmlSource: null, layoutStyle: {},
     tabStop: kind === "button", focusHandle: null, keyDown: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
@@ -98,6 +98,9 @@ function makeElement(kind = "element") {
         if (key === "border_1") target.borderWidth = 1;
         if (key === "border_color") target.borderColor = args[0];
         if (key === "selectable") target.isSelectable = args[0] ?? true;
+        if (["h", "text_size", "line_height", "truncate", "whitespace_nowrap", "text_ellipsis"].includes(key)) {
+          target.layoutStyle[key] = args[0] ?? true;
+        }
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
         if (key === "track_focus") target.focusHandle = args[0];
@@ -241,7 +244,11 @@ async function host(state, target = mod) {
     svg: path => { const element = makeElement(); element.svgPath = path; return element; },
     Button: { new: () => makeElement("button") },
     TextView: {
-      html: (_id, source) => makeElement().child(source.replace(/<[^>]*>/g, "")),
+      html: (_id, source) => {
+        const element = makeElement().child(source.replace(/<[^>]*>/g, ""));
+        element.htmlSource = source;
+        return element;
+      },
       markdown: (_id, source) => makeElement().child(source),
     },
     InputState: { new: (options = {}) => {
@@ -2166,7 +2173,7 @@ const unmappedWick = {
 };
 
 async function wickHost({
-  configured = true, includeUnmappedProject = false, legacy = false, latestIssueDates = new Map(), projectNames,
+  configured = true, includeUnmappedProject = false, legacy = false, latestIssueDates = new Map(), projectNames, answerText = {},
 } = {}) {
   const configuredLayout = withService(configured ? linuxService : null);
   const spaces = find(configuredLayout, "spaces");
@@ -2188,13 +2195,15 @@ async function wickHost({
   const registered = checkouts.map(row => row.project);
   const answers = new Map([
     [repo.project, {
-      text: [wickOpening, `Start with ${wickIssue}. The old reference ${wickUnresolved} is not needed.`,
+      text: answerText[repo.project] ?? [
+        wickOpening, `Start with ${wickIssue}. The old reference ${wickUnresolved} is not needed.`,
         ...Array.from({ length: 24 }, (_, i) => `Inspection point ${i + 1}: Check the young branches for signs of damage.`),
-        wickEnding].join("\n\n"),
+        wickEnding,
+      ].join("\n\n"),
       issueIds: [wickIssue],
     }],
     ["mill", {
-      text: [wickProse, ...Array(24).fill("Set aside a sample and compare its color and texture."),
+      text: answerText.mill ?? [wickProse, ...Array(24).fill("Set aside a sample and compare its color and texture."),
         wickProseEnding].join("\n\n"),
       issueIds: [],
     }],
@@ -2709,6 +2718,142 @@ test("What's next? opens a scrollable full answer, including plain prose without
     "opening the answer dialog requests initial focus on the scroll region without a click");
   assert.equal(actionableRows(prose.tree, "Open issue").length, 0, "no-ID prose is not an issue link");
   assertWickReadsOnly(h, { details: [linked.detail, prose.detail] });
+});
+
+const wickLiteralMarkup = "<mark>graft & grain</mark>";
+const wickHeadingStart = `Next steps for ${wickLiteralMarkup}: `;
+const wickHeadingEmphasis = "inspect the branches and record new growth before the next harvest. ".repeat(5).trimEnd();
+const wickLongHeading = wickHeadingStart + wickHeadingEmphasis;
+const wickOtherHeadings = new Map([
+  [1, "Overview"], [2, "Checks"], [3, "Window"], [4, "Materials"], [5, "Samples"],
+]);
+const wickStyledAnswer = [
+  `###### ${wickHeadingStart}*${wickHeadingEmphasis}*`,
+  "Plain first line.",
+  "Take **two samples** and keep *both labels*.",
+  "",
+  ...Array.from(wickOtherHeadings, ([level, title]) => `${"#".repeat(level)} ${title}`),
+  `Keep ${wickLiteralMarkup} and [notes](https://example.test) literal.`,
+].join("\n");
+
+function visibleWickHtml(source) {
+  // Herdr renders HTML headings as blocks. An explicit <br> after a
+  // heading adds a blank line, whereas inline tags add no boundaries.
+  let visible = "";
+  for (const part of source.split(/(<[^>]*>)/g)) {
+    if (/^<\/h[1-6]>$|^<br\s*\/?>$/i.test(part)) {
+      visible += "\n";
+    } else if (/^<h[1-6]\b/i.test(part)) {
+      if (visible && !visible.endsWith("\n")) visible += "\n";
+    } else if (!part.startsWith("<")) {
+      visible += part;
+    }
+  }
+  return visible.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+test("What's next? renders one compact preview line and truncates visible heading text inside emphasis", async () => {
+  const h = await wickHost({ answerText: {
+    [repo.project]: wickStyledAnswer,
+    mill: `${wickProse} **Label** *both*.`,
+  } });
+  const panelHeight = h.section.size.px;
+  const tree = h.sidebar.view.render();
+  const [row] = actionableRows(tree, "Next steps for");
+  assert.ok(row, "the heading remains an actionable preview");
+  const [preview] = elements(row, node => node.htmlSource?.includes("Next steps for"));
+  assert.ok(preview, "the preview renders rich text rather than exposing Markdown markers");
+  const html = preview.htmlSource;
+  assert.equal(visibleWickHtml(html), `${wickLongHeading.slice(0, 139)}…`,
+    "the existing preview budget counts visible text and excludes the next line");
+  assert.match(html, /<(b|strong)>Next steps for .*<\/\1>/is,
+    "the heading is bold without a block heading's size or spacing");
+  assert.doesNotMatch(html, /<\/?h[1-6]\b|<br\b/i, "no heading block or line break in the preview");
+  assert.match(html, /<(i|em)>inspect the branches[^<]*<\/\1>/i,
+    "truncating in an italic span still emits balanced emphasis markup");
+  assert.match(html, /&lt;mark&gt;graft &amp; grain&lt;\/mark&gt;/);
+  assert.doesNotMatch(html, /<\/?mark\b/i, "raw HTML stays literal");
+
+  const previewContainers = elements(row, node => elements(node, child => child === preview).length);
+  assert.ok(previewContainers.some(({ layoutStyle: { text_size, line_height } }) =>
+    text_size === 12 && line_height === "17px"), "the preview keeps its font size and line height");
+  assert.ok(previewContainers.some(({ layoutStyle: style }) =>
+    style.truncate || (style.whitespace_nowrap && style.text_ellipsis)), "narrow panels keep the preview on one line");
+  assert.equal(row.layoutStyle.h, 42, "rich text does not expand the preview row");
+  assert.equal(h.section.size.px, panelHeight);
+  assertWickReadsOnly(h);
+
+  const [inlineRow] = actionableRows(tree, wickProse);
+  assert.ok(inlineRow);
+  const [inline] = elements(inlineRow, node => node.htmlSource?.includes(wickProse));
+  assert.ok(inline);
+  assert.equal(visibleWickHtml(inline.htmlSource), `${wickProse} Label both.`);
+  assert.match(inline.htmlSource, /<(b|strong)>Label<\/\1>/i);
+  assert.match(inline.htmlSource, /<(i|em)>both<\/\1>/i);
+});
+
+test("What's next? renders the full formatted recommendation as selectable, scrollable text with literal HTML", async () => {
+  const h = await wickHost({ answerText: { [repo.project]: wickStyledAnswer } });
+  const { detail, tree } = await openWickAnswer(h, "Next steps for");
+  const scroll = elements(tree, node => node.hasScrollbar === true)
+    .find(node => text(node).includes("Plain first line."));
+  assert.ok(scroll, "the formatted answer stays in the dialog's scroll region");
+  const [reason] = elements(scroll, node => node.isSelectable === true && node.htmlSource?.includes("Next steps for"));
+  assert.ok(reason, "the entire formatted answer stays in one native text selection");
+  const html = reason.htmlSource;
+  const visible = visibleWickHtml(html);
+  assert.ok(visible.includes(wickLongHeading), "the dialog does not truncate the heading");
+  const headings = [...html.matchAll(/<(h[1-6])\b[^>]*>(.*?)<\/\1>/gis)]
+    .map(([, , content]) => visibleWickHtml(content));
+  assert.deepEqual(headings, [wickLongHeading, ...wickOtherHeadings.values()],
+    "all six heading forms are styled distinctly from the body");
+  assert.match(visible, /Plain first line\.\nTake two samples and keep both labels\.\n\n/,
+    "line and paragraph breaks remain after formatting");
+  assert.match(html, /<(b|strong)>two samples<\/\1>/i);
+  assert.match(html, /<(i|em)>both labels<\/\1>/i);
+  assert.ok(visible.includes(`Keep ${wickLiteralMarkup} and [notes](https://example.test) literal.`));
+  assert.doesNotMatch(html, /<\/?(?:mark|a)\b/i, "neither raw HTML nor unsupported Markdown links become markup");
+  assertWickReadsOnly(h, { details: [detail] });
+});
+
+test("What's next? keeps stars in filename globs literal in both recommendation views", async t => {
+  for (const [name, prefix, answer, visible = answer, emphasis] of [
+    ["filename prefixes", "Check api", "Check api*.js and ui*.js, then **review**.",
+      "Check api*.js and ui*.js, then review.", /<(b|strong)>review<\/\1>/i],
+    ["directory paths", "Test src/", "Test src/*.js and lib/*.js."],
+    ["standalone glob beside italics", "Check ", "Check *.js and *review*.",
+      "Check *.js and review.", /<(i|em)>review<\/\1>/i],
+    ["italics ending before a literal suffix", "Check ", "Check *the suffix*.js and *review*.",
+      "Check the suffix.js and review.", /<(i|em)>the suffix<\/\1>\.js and <(i|em)>review<\/\2>/i],
+  ]) {
+    await t.test(name, async () => {
+      const h = await wickHost({ answerText: { [repo.project]: answer } });
+      const [row] = actionableRows(h.sidebar.view.render(), prefix);
+      assert.ok(row, "the sidebar shows an actionable preview of the glob example");
+      const [preview] = elements(row, node => node.htmlSource?.includes(prefix));
+      const { tree } = await openWickAnswer(h, prefix);
+      const [reason] = elements(tree, node => node.isSelectable === true && node.htmlSource?.includes(prefix));
+      assert.ok(preview && reason, "both views render the recommendation with rich text");
+      assert.deepEqual({
+        preview: visibleWickHtml(preview.htmlSource),
+        dialog: visibleWickHtml(reason.htmlSource),
+      }, { preview: visible, dialog: visible });
+      if (emphasis) {
+        assert.match(preview.htmlSource, emphasis, "the sidebar still formats real emphasis");
+        assert.match(reason.htmlSource, emphasis, "the dialog still formats real emphasis");
+      }
+    });
+  }
+});
+
+test("What's next? uses heading block boundaries without inserting extra dialog breaks", async () => {
+  const answer = ["## Plan", "Do it.", "Keep going.", "### Pause", "", "Resume after checking."].join("\n");
+  const h = await wickHost({ answerText: { [repo.project]: answer } });
+  const { tree } = await openWickAnswer(h, "Plan");
+  const [reason] = elements(tree, node => node.isSelectable === true && node.htmlSource?.includes("Do it."));
+  assert.ok(reason, "the selectable answer includes the body text");
+  assert.equal(visibleWickHtml(reason.htmlSource), answer.replace(/^#{2,3} /gm, ""),
+    "a heading supplies its own line break; ordinary lines and intentional blank lines remain");
 });
 
 test("What's next? copies only the reference for each linked issue", async () => {
