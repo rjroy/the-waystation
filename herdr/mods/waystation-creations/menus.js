@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { layoutService, sameService } from "./creation-cli.js";
 import { copyObservationReference } from "./observations.js";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
@@ -139,8 +140,10 @@ export class SidebarMenu {
   }
 
   observationItems() {
+    const current = () => sameService(this.options.waystationService, layoutService());
+    if (!current()) return [];
     return [{ label: "Copy reference", icon: "file-text", action: cx => {
-      copyObservationReference(this.options.id, cx);
+      if (current()) copyObservationReference(this.options.id, cx);
       closeOverlay(props().overlay);
     } }];
   }
@@ -155,7 +158,7 @@ export class SidebarMenu {
         if (e.key === "escape") {
           if (this.colors) { this.colors = false; this.colorAt = -1; }
           else closeOverlay(props().overlay);
-        } else if (e.key === "up" || e.key === "down") {
+        } else if (menu.length && (e.key === "up" || e.key === "down")) {
           this.colorAt = -1;
           this.at = (this.at + (e.key === "down" ? 1 : menu.length - 1)) % menu.length;
           this.scroll?.scroll_to_item(this.at);

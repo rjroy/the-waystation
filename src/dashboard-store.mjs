@@ -10,6 +10,7 @@ import { captureDashboardEvidence, dashboardEvidenceBudget } from "./dashboard-e
 import { investigateCheckout, investigateLocked } from "./dashboard-investigation.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
+import { effectiveWickModel } from "./settings-store.mjs";
 import { readStoreEpoch, withStoreLockTimeout } from "./store-init.mjs";
 import { projectRecords } from "./work-query.mjs";
 
@@ -662,10 +663,13 @@ function admit(store, view, request, state, current, time) {
   if (Buffer.byteLength(JSON.stringify(view.scope)) * 2 + 2 * 64 * 1024 + 4096 > maxBytes) {
     return { status: 413, body: { error: "dashboard_too_large" } };
   }
+  // Settings saves take this same lock. Only the new producer needs the model;
+  // keep it in the worker envelope, not the public refresh body.
+  const model = effectiveWickModel(store, request.fallbackModel);
   state.lastStart = time;
   state.active = record;
   replace(view.local, "runs.json", state);
-  return answer;
+  return { ...answer, model };
 }
 
 function publicationHead(lineage, edition, key, current) {

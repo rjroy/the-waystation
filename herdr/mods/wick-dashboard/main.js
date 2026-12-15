@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "crypto";
 import { View, div } from "gpui-kit";
 import { Button, Input, InputState, ScrollHandle, h_flex, v_flex } from "gpui-base";
-import { checking, exec, layout, panes, props, settings, spaces, theme, window } from "herdr";
+import { appHome, checking, exec, layout, panes, props, readTextFile, settings, setShared, shared, spaces, theme, window } from "herdr";
 
 const MOD = "wick-dashboard";
 const TITLE = "Wick Dashboard";
@@ -11,6 +11,36 @@ const EMPTY_SCOPE = "No registered projects in this scope.";
 const LOADING = "Loading briefing…";
 const FAILED = "Couldn’t read the briefing.";
 const UNCONFIRMED = "Update unconfirmed.";
+// Match the Creations preference wire format. Herdr does not permit importing
+// code from another mod, and the Dashboard can be the first view to start.
+const SERVICE_PREFERENCE = "waystation.local-service.v1";
+let profileLoad;
+let profileLoaded = false;
+
+function decodeServicePreference(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== "string" || raw.length > 512) return false;
+  try {
+    const [url, revision] = JSON.parse(raw);
+    if (httpsOrigin(url) && (revision === null || (typeof revision === "string" && /^[0-9a-f-]{36}$/.test(revision))) &&
+        JSON.stringify([url, revision]) === raw) return { url, revision };
+  } catch {}
+  return false;
+}
+
+async function loadProfilePreference() {
+  const previous = shared(SERVICE_PREFERENCE) ?? null;
+  let next = false;
+  try {
+    const path = `${appHome().replace(/[\\/]+$/, "")}/waystation-local-service.json`;
+    const raw = await readTextFile(path, { on: null });
+    if (decodeServicePreference(raw) !== false) next = raw;
+  } catch {
+    console.warn("[Wick Dashboard] Could not read the local service URL preference.");
+  }
+  if (previous === (shared(SERVICE_PREFERENCE) ?? null) && previous !== next) setShared(SERVICE_PREFERENCE, next);
+  profileLoaded = true;
+}
 
 const uuid = value => typeof value === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(value);
@@ -36,6 +66,7 @@ function check(value) {
 // As in the Creations client, only the Spaces block can configure the local
 // adapter. Herdr confines module imports to the mod's application directory.
 function layoutService() {
+  if (!profileLoaded) return null;
   const platform = window()?.platform;
   if (platform !== "linux" && platform !== "windows") return null;
   const pending = [layout()];
@@ -48,33 +79,78 @@ function layoutService() {
     const { content } = node;
     const service = content?.props?.waystationService;
     if (content?.mod !== "waystation-creations" || content.props?.part !== "spaces" || !object(service)) return null;
-    const { command, args, url, project } = service;
+    const { command, args, project } = service;
+    const preference = decodeServicePreference(shared(SERVICE_PREFERENCE));
+    if (preference === false) return null;
+    const url = preference?.url ?? service.url;
     const arg = value => typeof value === "string" && !value.includes("\0");
     if (!arg(command) || !command.trim() || !Array.isArray(args) || !args.every(arg) ||
-        (project !== undefined && !projectSlug(project)) || !validOrigin(url)) return null;
-    return { command, args: [...args], url, project };
+        (project !== undefined && !projectSlug(project)) || !httpsOrigin(url, !preference)) return null;
+    return { command, args: [...args], url, project, revision: preference?.revision ?? undefined };
   }
   return null;
 }
 
-function validOrigin(value) {
-  if (typeof value !== "string") return false;
-  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d*)?\/?(?![\s\S])/i.exec(value);
-  if (!match) return false;
+// RFC 3492 decoding for a DNS-length A-label. Some URL runtimes pass invalid
+// ASCII A-labels through unchanged; validate IDNA by round-tripping Unicode.
+// Keep this in sync with Creations (Herdr isolates mod imports).
+function decodeALabel(label) {
+  const encoded = label.slice(4);
+  const delimiter = encoded.lastIndexOf("-");
+  const points = Array.from(encoded.slice(0, Math.max(0, delimiter)), char => char.charCodeAt(0));
+  let index = 0, code = 128, bias = 72;
+  for (let pos = delimiter + 1; pos < encoded.length;) {
+    const prior = index;
+    let weight = 1;
+    for (let k = 36;; k += 36) {
+      const char = encoded.charCodeAt(pos++);
+      const digit = char >= 97 && char <= 122 ? char - 97 : char >= 48 && char <= 57 ? char - 22 : -1;
+      if (digit < 0) return null;
+      index += digit * weight;
+      if (!Number.isSafeInteger(index)) return null;
+      const threshold = Math.max(1, Math.min(26, k - bias));
+      if (digit < threshold) break;
+      weight *= 36 - threshold;
+      if (!Number.isSafeInteger(weight)) return null;
+    }
+    const length = points.length + 1;
+    code += Math.floor(index / length);
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+    let delta = Math.floor((index - prior) / (prior === 0 ? 700 : 2));
+    delta += Math.floor(delta / length);
+    let offset = 0;
+    while (delta > 455) { delta = Math.floor(delta / 35); offset += 36; }
+    bias = offset + Math.floor(36 * delta / (delta + 38));
+    index %= length;
+    points.splice(index++, 0, code);
+  }
+  return points.length ? String.fromCodePoint(...points) : null;
+}
+
+function httpsOrigin(value, allowEmptyPort = false) {
+  if (typeof value !== "string") return null;
+  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d*))?\/?(?![\s\S])/i.exec(value);
+  if (!match || (match[2] === "" && !allowEmptyPort) || (match[2] && +match[2] === 0)) return null;
   try {
-    const { hostname } = new URL(value);
+    const { hostname, origin } = new URL(value);
     const host = match[1].toLowerCase();
-    return host.startsWith("[") ? hostname.startsWith("[") :
-      host === hostname && host.length <= 253 && host.split(".").every(
-        label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+    if (host.startsWith("[")) return hostname.startsWith("[") ? origin : null;
+    const labels = host.split(".");
+    if (host !== hostname || host.length > 253 ||
+        !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+    if (labels.some(label => label.startsWith("xn--"))) {
+      const unicode = labels.map(label => label.startsWith("xn--") ? decodeALabel(label) : label);
+      if (unicode.includes(null) || new URL(`https://${unicode.join(".")}`).hostname !== host) return null;
+    }
+    return origin;
   } catch {
-    return false;
+    return null;
   }
 }
 
 function sameService(a, b) {
   return a === b || Boolean(a && b && a.command === b.command && a.url === b.url && a.project === b.project &&
-    a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]));
+    a.revision === b.revision && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]));
 }
 
 function validScope(scope, pinned) {
@@ -361,6 +437,13 @@ export default class WickDashboard extends View {
     this.scroll = ScrollHandle.new();
     this.scrollFocus = cx.focus_handle();
     this.identity = props()?.pane ?? null;
+    if (!checking() && !profileLoaded) cx.spawn(async cx => {
+      await (profileLoad ??= loadProfilePreference());
+      if (!this.closed) {
+        this.queueVisit(cx);
+        cx.notify();
+      }
+    });
   }
 
   observe(selection) {
@@ -505,6 +588,7 @@ export default class WickDashboard extends View {
     if (this.seenGeneration !== this.generation) this.leaveSelection();
     const service = layoutService();
     if (!sameService(this.service, service)) {
+      this.generation++;
       this.service = service;
       this.leaveSelection();
       this.clearEdition();
@@ -945,7 +1029,8 @@ export default class WickDashboard extends View {
     const configured = !this.closed && this.service !== null && sameService(this.service, latestService);
     const verified = this.mode === "replay" || (currentSelection && !this.verifying);
     const edition = configured && verified ? this.edition : null;
-    const status = !latestService ? "Waystation dashboard service is not configured." :
+    const status = !profileLoaded ? LOADING :
+      !latestService ? "Waystation dashboard service is not configured." :
       !configured ? LOADING :
       !verified ? LOADING : this.status ?? "No briefing yet.";
     const zoom = settings()?.zoom;

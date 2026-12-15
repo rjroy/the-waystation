@@ -160,7 +160,7 @@ With the TUI integration loaded, `/waystation-work` opens the read-only work vie
 
 An observation is an existing issue with status `observation`: capture a thought before deciding whether it is work. It is excluded from `waystation_work()` and the remote work response. The existing agent issue-create tool permits an explicit `observation` status while defaulting to `open`; find/get/patch use the existing issue tools. No new agent tool is added. If packaging a temporary reader-only artifact for rollout, suppress observation creation there until the human writer is activated.
 
-For Herdr capture, configure the [shared HTTPS adapter](herdr/README.md#configure-the-waystation-service). Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes and new Creations history entries separately require `WAYSTATION_APPLICATION_WRITE=1`. These writes are off by default. Trusted programs may assert session context for claims; OpenCode supplies session and scope from host context. Protected knowledge writes, imports, and redispatch also require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment or native Windows acceptance is claimed here.
+For Herdr capture, configure the [shared HTTPS adapter](herdr/README.md#configure-the-waystation-service). Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes, new Creations history entries, and [shared Wick model changes](#shared-wick-model) separately require `WAYSTATION_APPLICATION_WRITE=1`. These writes are off by default. Trusted programs may assert session context for claims; OpenCode supplies session and scope from host context. Protected knowledge writes, imports, and redispatch also require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment or native Windows acceptance is claimed here.
 
 The Observation CLI requires the HTTPS origin. Set `WAYSTATION_PROJECT` and use the same slug with `--project` for project-specific operations. With `WAYSTATION_URL` set:
 
@@ -182,7 +182,7 @@ The overview returns at most eight rows with the exact total. `overview` and `pr
 
 Wick is an optional background agent that recommends what deserves attention in each project. Waystation keeps only the latest answer per project. After the first evaluation, changes to that project's Waystation work items trigger another one. Opening the sidebar or its detail view reads the saved answer; neither sidebar actions nor repository file changes alone trigger an evaluation.
 
-Set `WAYSTATION_WICK=1` in the **Waystation service process** environment to opt in. `WAYSTATION_WICK_MODEL` defaults to `openai/gpt-6.2-sol#medium`; set it to override the model.
+Set `WAYSTATION_WICK=1` in the **Waystation service process** environment to opt in. See [Shared Wick model](#shared-wick-model) to choose the model.
 
 Before trying Wick:
 
@@ -214,7 +214,7 @@ WAYSTATION_WICK_DASHBOARD=1
 WAYSTATION_WICK_DASHBOARD_DIRECTORY=/absolute/path/to/wick-neutral
 ```
 
-Omit `WAYSTATION_WICK_DASHBOARD` to leave generation off. This setting is independent of `WAYSTATION_WICK=1`, which starts the periodic **What's next?** worker. Both use the same `WAYSTATION_WICK_MODEL` (default `openai/gpt-6.2-sol#medium`) and the shared OpenCode service's existing provider connection.
+Omit `WAYSTATION_WICK_DASHBOARD` to leave generation off. This setting is independent of `WAYSTATION_WICK=1`, which starts the periodic **What's next?** worker. Both use the [shared Wick model](#shared-wick-model) and the shared OpenCode service's existing provider connection.
 
 On the shared OpenCode host, use a dedicated absolute directory outside every Git or Mercurial checkout. Set `dashboardDirectory` in the existing Waystation plugin entry's `options` to the same canonical absolute path as `WAYSTATION_WICK_DASHBOARD_DIRECTORY`; keep the existing HTTPS configuration, do not add a second plugin entry, and do not register this directory as a project. The host guard refuses to open a dashboard session if the configured directory and active project location do not match, if the directory overlaps a VCS checkout, or if it cannot verify the model configuration.
 
@@ -229,6 +229,42 @@ The generated edition's `evidence.sources` registry retains every successful inv
 - A failed update does not replace a saved edition. Look for `waystation-dashboard` in the service logs to trace refreshes and see whether cleanup was confirmed for the run ID.
 
 **If cleanup is pending**, only the original OpenCode guard instance recorded for that run can confirm it. Reconnect to that instance if it is still running, then try **Refresh**. A replacement guard cannot confirm cleanup, even on the same host and directory. Neither an expired deadline nor a Waystation restart clears the block. If the original guard identity is lost, there is no supported override: saved editions and replay remain available within their scope, but generation stays blocked. Do not delete the lock, edit the run state, or restore older state to bypass the block.
+
+### Shared Wick model
+
+One model applies to all projects on the Waystation service, for both periodic
+recommendations and Dashboard generation. To view or change it from the
+desktop, see [Change the shared Wick model](herdr/README.md#change-the-shared-wick-model).
+Use a model configured on the shared OpenCode host, in
+`provider/model[#variant]` form, up to 256 characters
+(for example, `openai/gpt-6.2-sol#medium`). Saving validates the format, not
+provider availability; the existing OpenCode checks still apply at run time.
+
+The service saves the model in a private sibling of its store, for example
+`/srv/waystation/.data.wick/.settings.json` for a store at `/srv/waystation/data`.
+The saved value survives service restarts and takes precedence over
+`WAYSTATION_WICK_MODEL`. If no value is saved, the service uses that environment
+value or, if unset, `openai/gpt-6.2-sol#medium`. The normal Git backup of `data/`
+does not include this setting.
+
+**Model writes use the service-wide application gate.** Anyone who can
+reach the service can read the effective model. With
+`WAYSTATION_APPLICATION_WRITE=1`, every reachable client can change it.
+There is no separate admin role, credential, or project restriction for this
+setting. Leave application writes off unless all clients admitted by the
+[ingress policy](docs/waystation-service-pilot.md#safety-boundary) are trusted
+with them. Observation writes use their own gate.
+
+A save takes effect for subsequent runs of either enabled Wick feature without
+a restart. It does not enable generation, start a run, change a run in
+progress, or rewrite saved recommendations or editions. Normal generation
+triggers and limits still apply.
+
+Clients can read settings with `POST /v1/settings/get` and an empty JSON
+object. The reply contains `wickModel` and `canWrite`, which reports the
+application-write gate. To save, send `{"wickModel":"provider/model#variant"}`
+to `POST /v1/settings/update` on the same trusted HTTPS origin. If a save is
+unconfirmed, read the current value before retrying.
 
 ### Knowledge curation
 

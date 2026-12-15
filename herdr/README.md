@@ -85,9 +85,10 @@ its matching mods together when rolling back to an earlier revision; use
 
 ### Configure the Waystation service
 
-Creations, Observations, What’s next?, and Wick Dashboard use the same
-`waystationService` prop on the installed layout’s `spaces` block. The
-checked-in layout does not supply a host or a project. Use the
+Creations, Observations, What’s next?, and Wick Dashboard get their adapter,
+default URL, and optional project pin from `waystationService` on the
+installed layout’s `spaces` block. The checked-in layout does not supply
+those values. Use the
 [standalone installer](../docs/waystation-installer.md#describe-the-host)
 where applicable. If configuring the installed layout yourself, use the
 absolute path to the local Node executable as `command`. Set `args` to the
@@ -108,7 +109,7 @@ For example, on Linux:
 
 On Windows, use native paths such as `C:\\Program Files\\nodejs\\node.exe`
 and `C:\\ProgramData\\Waystation\\bin\\waystation-herdr.mjs` in the JSON.
-`url` is the approved HTTPS origin; TLS is verified. Specify `project` to
+`url` is the default HTTPS origin; TLS is verified. Specify `project` to
 limit the layout to one registered project, or omit it to use the registered
 projects on that service. A pin filters the view; it does not control who can
 read dashboard data. These settings do not provision ingress or grant write
@@ -122,6 +123,33 @@ update does this in the installed layout. Keep the layout and its mods
 together. Before enabling Observation writes with
 `WAYSTATION_OBSERVATION_WRITE=1` on the daemon, follow the
 [reader rollout guard](../README.md#observation-reader-rollout).
+
+### Change the service URL for this profile
+
+With a local adapter configured, select the **Waystation settings** gear in
+the **Creations** header or folded rail, not Herdr's general Settings. Enter a
+trusted HTTPS origin (an optional port and trailing slash are allowed; no
+credentials, path, query, or fragment) and select **Save URL**. The dialog checks
+URL format, not reachability.
+
+The saved URL in `<Herdr profile>/waystation-local-service.json` takes
+precedence over the layout URL and survives app restarts and upgrades.
+Without that file, the layout URL applies. Saving the displayed default
+keeps it as an explicit override. The adapter and project pin stay in the
+layout. The change takes effect without an app restart. It drops old service
+data from view and ignores late replies, without widening the pin or retrying
+the layout URL if the new origin fails. **Save URL** only changes this profile,
+not the shared Wick model, other profiles, OpenCode, the CLI, or the daemon.
+
+If a save fails or the dialog reports a configuration change, reopen it to
+read the current value before retrying. An invalid or unreadable override
+blocks service routing, but native Spaces still work. Replace a readable,
+invalid override by saving a valid URL. For an unreadable file, fix profile
+access first. To deliberately restore the layout default, verify that origin,
+close herdr-app, and move the preference file to a private backup before
+reopening. Do not reset it to make a
+[remote upgrade or recovery](../docs/herdr-remote-upgrades.md#verify-and-recover)
+pass.
 
 ### Remember and reopen checkouts
 
@@ -163,16 +191,35 @@ features without erasing shared history or changing native Spaces.
 ### Configure Wick in Herdr
 
 [Check the Wick prerequisites and enable it on the Waystation service](../README.md#wick-whats-next).
-The Herdr panel reads saved answers within the scope of `waystationService`.
-It does not need a separate socket or any Creations history.
+The Herdr panel reads saved answers from the effective URL with the layout's
+project pin, if set. It does not need a separate socket or any Creations history.
+
+### Change the shared Wick model
+
+In **Waystation settings**, find **Wick model** and confirm the service URL
+shown there. **Save model** writes to that service, not to an unsaved URL draft.
+To change services first, use **Save URL**, then reopen the dialog. A failed
+shared settings read does not prevent a local URL edit.
+
+Enter a model used by the shared OpenCode host in `provider/model[#variant]`
+form (up to 256 characters), then select **Save model**. The model is
+read-only unless the service has `WAYSTATION_APPLICATION_WRITE=1`. When that
+gate is on, any client that can reach the service can change the model. The
+project pin does not limit the change, and there is no separate admin login.
+If a save is unconfirmed, use **Check model** to read back the current value
+before retrying.
+
+The [shared setting](../README.md#shared-wick-model) survives service restarts
+and applies to future recommendations and Dashboard runs for all projects.
+Saving does not start a run, enable generation, or alter existing output.
 
 ### Read Wick Dashboard
 
 1. With a Space ready, select the **Wick Dashboard** icon beside
    **What’s next?** or in the folded rail. This opens or selects one
    native dashboard tab in that Space. Switch back to your terminal as
-   usual. The briefing follows the layout's `waystationService` scope, not
-   the terminal's current directory.
+   usual. The briefing uses the effective URL and layout pin, not the
+   terminal's current directory.
 2. In live mode the tab shows the latest eligible saved edition before
    asking for an update. When **New edition ready** appears, select **View**
    to switch; while you stay on the tab, the current page and scroll
@@ -372,8 +419,9 @@ plan before applying it. The installer moves the consecutive `spaces`,
 `agents`, and `observations` blocks of a standard flat `sidebar-lists` into
 the weighted `sidebar-upper` column. It keeps `wick` immediately after that
 column, adding it if missing. It updates the managed `spaces` routing to
-`waystationService`; unrelated props, existing block sizes, and Herdr session
-and state files are preserved. If the installer rejects
+`waystationService`; the local URL override remains in its separate profile
+file. Unrelated props, existing block sizes, and Herdr session and state files
+are preserved. If the installer rejects
 your custom layout as ambiguous, back it up using the
 [migration backup](#migrate-an-existing-custom-profile) procedure and reconcile
 the sidebar structure in a sandbox before updating it.
@@ -449,7 +497,9 @@ done
 `rmdir` preserves any nonempty mod data directory. Remove the layout's
 `.state` file only on a full revert. Leave `settings.json` untouched; its
 saved Waystation layout choices are inert without the layout. Leave the
-authority store and its checkout mappings in place.
+authority store and its checkout mappings in place. Keep
+`waystation-local-service.json` to reuse the preference on reinstall, or
+archive it separately if you intend a later install to use the layout default.
 
 ## Asset provenance
 

@@ -1,15 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  renameSync, unlinkSync, writeFileSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { readStoreEpoch } from "./store-init.mjs";
 import { projectRecords, readIssueRecordLocked, readIssues } from "./work-query.mjs";
 import { resolveIssueId } from "./project-records.mjs";
+import { effectiveWickModel } from "./settings-store.mjs";
 import { workIssueDetail } from "./work-view.mjs";
+import { defaultWickModel, validWickModel } from "./wick-model.mjs";
+import { readWickStateFile, writeWickStateFileLocked } from "./wick-state-files.mjs";
 
 const intervalDefault = 15_000;
 const runTimeoutMs = 5 * 60_000;
@@ -17,8 +17,6 @@ const maxAnswerBytes = 64 * 1024;
 const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const isText = (text) => typeof text === "string" && text.trim() !== "" && Buffer.byteLength(text) <= maxAnswerBytes &&
   Buffer.from(text).toString("utf8") === text;
-
-export const defaultWickModel = "openai/gpt-6.2-sol#medium";
 
 export function wickOptions(options, resolveCheckout) {
   if (options === undefined) return null;
@@ -28,84 +26,27 @@ export function wickOptions(options, resolveCheckout) {
   }
   const { run, resolveCheckout: checkout = resolveCheckout, intervalMs = intervalDefault, model = defaultWickModel } = options;
   if (typeof run !== "function" || typeof checkout !== "function" || !Number.isSafeInteger(intervalMs) ||
-      intervalMs < 1 || intervalMs > 2_147_483_647 ||
-      typeof model !== "string" || model.length > 256 ||
-      !/^[a-z0-9_.-]+\/[a-z0-9_.:/-]+(?:#[a-z0-9_.-]+)?$/i.test(model)) {
+      intervalMs < 1 || intervalMs > 2_147_483_647 || !validWickModel(model)) {
     throw new Error("Invalid Wick configuration; expected a runner and a provider/model[#variant]");
   }
   return { run, checkout, intervalMs, model };
 }
 
-// Keep recommendations out of the canonical data directory, which the
-// Waystation backup command stages into Git in its entirety.
-const statePath = (store) => join(dirname(store), `.${basename(store)}.wick`);
-
-function stateDir(store) {
-  const dir = statePath(store);
-  try {
-    const stat = lstatSync(dir);
-    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) {
-      throw new Error("Invalid Wick state directory");
-    }
-    return dir;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    return null;
-  }
-}
-
 function readState(store, project, epoch) {
   const empty = { version: 1, epoch, answer: null, attempt: null };
-  const dir = stateDir(store);
-  if (!dir) return empty;
-  let fd;
-  try {
-    fd = openSync(join(dir, `${project}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (error.code === "ENOENT") return empty;
-    throw error;
+  const state = readWickStateFile(store, `${project}.json`, 8 * maxAnswerBytes);
+  if (state === undefined) return empty;
+  if (state?.version !== 1 || typeof state.epoch !== "string" ||
+      (state.answer !== null && (!digest(state.answer?.fingerprint) || !isText(state.answer.text))) ||
+      (state.attempt !== null && (!digest(state.attempt?.fingerprint) ||
+        typeof state.attempt.runId !== "string" || !["running", "failed", "ready"].includes(state.attempt.status)))) {
+    throw new Error("Invalid Wick state");
   }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() ||
-        (stat.mode & 0o077) || stat.size > 8 * maxAnswerBytes) throw new Error("Invalid Wick state file");
-    const state = JSON.parse(readFileSync(fd, "utf8"));
-    if (state?.version !== 1 || typeof state.epoch !== "string" ||
-        (state.answer !== null && (!digest(state.answer?.fingerprint) || !isText(state.answer.text))) ||
-        (state.attempt !== null && (!digest(state.attempt?.fingerprint) ||
-          typeof state.attempt.runId !== "string" || !["running", "failed", "ready"].includes(state.attempt.status)))) {
-      throw new Error("Invalid Wick state");
-    }
-    return state.epoch === epoch ? state : empty;
-  } finally {
-    closeSync(fd);
-  }
+  return state.epoch === epoch ? state : empty;
 }
 
 function writeState(store, project, state) {
-  let dir = stateDir(store);
-  if (!dir) {
-    dir = statePath(store);
-    mkdirSync(dir, { mode: 0o700 });
-    syncDirectory(dirname(store));
-  }
-  const temp = join(dir, `.${randomUUID()}.tmp`);
-  try {
-    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { writeFileSync(fd, JSON.stringify(state) + "\n"); fsyncSync(fd); }
-    finally { closeSync(fd); }
-    renameSync(temp, join(dir, `${project}.json`));
-    syncDirectory(dir);
-  } finally {
-    try { unlinkSync(temp); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-  }
-}
-
-function syncDirectory(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { fsyncSync(fd); }
-  finally { closeSync(fd); }
+  writeWickStateFileLocked(store, `${project}.json`, state);
 }
 
 const belongs = (item, project) => item?.project === project && item.status !== "observation";
@@ -158,9 +99,11 @@ export function reconcileWickLocked(store, operation, request) {
   const current = snapshot(store, project, records);
   if (operation === "begin") {
     if (current.fingerprint !== fingerprint || processed(state, fingerprint)) return null;
+    // Settings saves take this same lock, so the admitted model cannot change.
+    const model = effectiveWickModel(store, request.fallbackModel);
     state.attempt = { fingerprint, runId, status: "running" };
     writeState(store, project, state);
-    return current.input;
+    return { input: current.input, model };
   }
   if (state.attempt?.runId !== runId) return "discarded";
   const superseded = current.fingerprint !== fingerprint;
@@ -236,7 +179,7 @@ function takeProducerLock(store) {
   }
 }
 
-export function startWickWorker(store, { run, checkout, intervalMs, model }, perform) {
+export function startWickWorker(store, { run, checkout, intervalMs }, perform, fallbackModel) {
   let releaseProducer = takeProducerLock(store);
   const controller = new AbortController();
   const { signal } = controller;
@@ -244,7 +187,7 @@ export function startWickWorker(store, { run, checkout, intervalMs, model }, per
   let timer;
   let reconciling = false;
   let checkFailed = false;
-  const log = (event, fields = {}) => console.error(`waystation-wick ${JSON.stringify({ event, model, ...fields })}`);
+  const log = (event, fields = {}) => console.error(`waystation-wick ${JSON.stringify({ event, ...fields })}`);
   const release = () => {
     releaseProducer?.();
     releaseProducer = null;
@@ -253,20 +196,23 @@ export function startWickWorker(store, { run, checkout, intervalMs, model }, per
   async function recommendation(candidate, trigger) {
     const { project, fingerprint } = candidate;
     const from = performance.now();
-    const report = (event) => log(event, { project, trigger, elapsedMs: Math.round(performance.now() - from) });
+    const location = await checkout({ project, signal });
+    if (signal.aborted) return;
+    let model;
+    const report = (event) => log(event, { model, project, trigger, elapsedMs: Math.round(performance.now() - from) });
     const previous = activity.get(project);
     const wasDeferred = previous?.status === "deferred" && previous.fingerprint === fingerprint;
     const defer = () => {
       if (!wasDeferred) report("deferred");
       activity.set(project, { status: "deferred", fingerprint });
     };
-    const location = await checkout({ project, signal });
-    if (signal.aborted) return;
     if (!location) { defer(); return; }
     const attempt = { ...candidate, runId: randomUUID() };
-    const input = await perform("begin", attempt);
+    const admitted = await perform("begin", { ...attempt, fallbackModel });
     if (signal.aborted) return;
-    if (!input) { activity.delete(project); return; }
+    if (!admitted) { activity.delete(project); return; }
+    const { input } = admitted;
+    model = admitted.model;
     activity.set(project, { status: "running", fingerprint });
     if (!wasDeferred) report("started");
     try {

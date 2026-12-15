@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
+  renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../scripts/waystation-herdr-remote.mjs", import.meta.url));
+const repository = fileURLToPath(new URL("../", import.meta.url));
 const packaged = fileURLToPath(new URL("../herdr/", import.meta.url));
 const fixtures = fileURLToPath(new URL("./fixtures/herdr-remote/", import.meta.url));
 const machine = {
@@ -17,6 +18,11 @@ const machine = {
   target: "herdr-user@192.0.2.44", version: "0.19.0",
 };
 const url = "https://waystation.fixture.invalid:8443";
+const overrideUrl = "https://profile-waystation.fixture.invalid:9443";
+const preferencePath = "waystation-local-service.json";
+// Save writes the compact tuple with no trailing newline.
+const preference = (origin, sequence) =>
+  JSON.stringify([origin, `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`]);
 const layoutPath = "layouts/waystation.json";
 const dashboard = "mods/wick-dashboard";
 const modulePath = `${dashboard}/main.js`;
@@ -66,7 +72,10 @@ function stopPublishedWorker() {
   };
 }
 
-function fixture(t, { rolloutDependencies = false, adapterDependency = false, stopBeforeVerify = false } = {}) {
+function fixture(t, {
+  rolloutDependencies = false, adapterDependency = false, realAdapter = false, stopBeforeVerify = false,
+  probeUrls, installerUrl = url,
+} = {}) {
   const root = mkdtempSync("/tmp/opencode/ws-");
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
@@ -109,8 +118,13 @@ function fixture(t, { rolloutDependencies = false, adapterDependency = false, st
 
   const adapterSource = text(join(fixtures, "adapter.mjs"));
   write(previous, adapterSource);
-  write(adapter, adapterDependency ? `import "../src/service-client.mjs";\n${adapterSource}` : adapterSource);
-  if (adapterDependency) write(join(artifact, adapterDependencyPath), "export {};\n");
+  if (realAdapter) {
+    write(adapter, readFileSync(join(repository, "bin", "waystation-herdr.mjs")));
+    cpSync(join(repository, "src"), join(artifact, "app", "src"), { recursive: true });
+  } else {
+    write(adapter, adapterDependency ? `import "../src/service-client.mjs";\n${adapterSource}` : adapterSource);
+    if (adapterDependency) write(join(artifact, adapterDependencyPath), "export {};\n");
+  }
   write(join(artifact, "app/package.json"), json({ name: "the-waystation", version: "2.3.4", type: "module" }));
   write(join(artifact, "herdr", layoutPath), text(join(packaged, layoutPath)));
   cpSync(join(packaged, "mods"), join(artifact, "herdr/mods"), { recursive: true });
@@ -131,13 +145,13 @@ function fixture(t, { rolloutDependencies = false, adapterDependency = false, st
   find(localLayout, "sidebar").size = { px: 317 };
   find(localLayout, "work").children.push({ id: "local-pane", type: "block", content: { mod: "sheet-tabs" } });
   find(localLayout, "spaces").content.props.waystationService = {
-    command: process.execPath, args: [previous], url, project: "ws",
+    command: process.execPath, args: [previous], url: installerUrl, project: "ws",
   };
   const initialLayout = json(localLayout);
   write(layout, initialLayout);
   write(control, json({
     profile, layout, module, manifest, state, initialLayout, rewrittenState, settings, originalSettings,
-    journal, mode, remoteEnv, machine, url, previous,
+    journal, mode, remoteEnv, machine, url: installerUrl, previous, probeUrls,
     additionalWatches: rolloutDependencies ? [icon, sidebar] : [],
     interruptHook,
   }));
@@ -289,6 +303,109 @@ test("apply rejects approval bound to an older managed preimage before writing",
   assert.ok(!f.events().some(({ event }) => event === "layout-write"));
 });
 
+test("remote client probes the profile URL override without managing it or replacing the layout default", (t) => {
+  const f = fixture(t, { probeUrls: [url, overrideUrl] });
+  const setting = join(f.profile, preferencePath);
+  write(setting, preference(overrideUrl, 1));
+  const before = snapshot(setting);
+  const plan = planChanges(f);
+  assert.ok(!plan.changes.some(change => change.path === setting), "the profile preference is not a managed write");
+
+  succeeded(f.apply(plan.digest), "apply with a profile override");
+  const installed = route(JSON.parse(text(f.layout)));
+  assert.equal(installed.url, url, "the installer-owned layout URL stays the default");
+  assert.deepEqual(snapshot(setting), before, "apply must not replace the preference file");
+  const applied = f.events().filter(({ event }) => event === "adapter");
+  assert.ok(applied.some(({ published, script, operation }) =>
+    !published && script === f.previous && operation === "projects.list"), "exercise the baseline adapter");
+  assert.ok(applied.some(({ published, script }) => !published && script !== f.previous), "exercise the staged adapter");
+  assert.ok(applied.some(({ published, script }) => published && script === installed.args[0]), "exercise cutover health");
+
+  const beforeVerify = f.events().length;
+  succeeded(f.verify(plan.receipt), "verify with a profile override");
+  const verified = f.events().slice(beforeVerify).filter(({ event }) => event === "adapter");
+  assert.ok(verified.some(({ script }) => script === installed.args[0]), "exercise the published adapter");
+
+  f.setFault("reload-error");
+  const beforeRollback = f.events().length;
+  succeeded(f.rollback(plan.receipt), "rollback with a profile override");
+  const rolledBack = f.events().slice(beforeRollback).filter(({ event }) => event === "adapter");
+  assert.ok(rolledBack.some(({ script, operation }) => script === f.previous && operation === "projects.list"),
+    "exercise the restored adapter");
+  assert.equal(text(f.layout), f.initialLayout);
+  assert.deepEqual(snapshot(setting), before, "verify and rollback must leave the preference untouched");
+  assert.deepEqual([...new Set([...applied, ...verified, ...rolledBack].map(probe => probe.url))], [overrideUrl],
+    "baseline, rehearsal, cutover, verification and recovery must probe the same URL the app uses");
+});
+
+test("remote client invalidates an approved plan when the unmanaged profile URL override changes", (t) => {
+  const f = fixture(t);
+  const setting = join(f.profile, preferencePath);
+  write(setting, preference(overrideUrl, 1));
+  const original = planChanges(f);
+  write(setting, preference("https://replacement-waystation.fixture.invalid", 2));
+  const before = snapshot(f.profile);
+  const updated = succeeded(f.plan(), "replan after a profile URL edit");
+  assert.deepEqual(updated.changes, original.changes, "only probe authority changed, not the planned writes");
+  assert.ok(!updated.changes.some(change => change.path === setting));
+  const beforeApply = f.events().length;
+  const stale = f.apply(original.digest);
+  assert.notEqual(updated.digest, original.digest, "approval must bind the effective profile origin");
+  rejected(stale, "apply approved before the profile URL edit");
+  assert.deepEqual(snapshot(f.profile), before, "stale approval cannot write either managed files or the preference");
+  assert.ok(!f.events().slice(beforeApply).some(({ event }) => event === "adapter" || event === "layout-write"),
+    "reject stale approval before a probe or cutover");
+});
+
+for (const [name, installerUrl, savesPreference] of [
+  ["unchanged-save preference with a null revision: standard port spelling", url, true],
+  ["unchanged-save preference with a null revision: zero-padded port", "https://waystation.fixture.invalid:000443", true],
+  ["installed HTTPS fallback: zero-padded port", "https://waystation.fixture.invalid:000443", false],
+  ["installed HTTPS fallback: empty port", "https://waystation.fixture.invalid:", false],
+]) {
+  test(`remote client accepts the ${name}`, (t) => {
+    const f = fixture(t, { installerUrl });
+    const setting = join(f.profile, preferencePath);
+    const implicit = planChanges(f);
+    let approved = implicit;
+    let before;
+    if (savesPreference) {
+      write(setting, JSON.stringify([installerUrl, null]));
+      before = snapshot(setting);
+      approved = planChanges(f);
+      assert.notEqual(approved.digest, implicit.digest, "the plan binds the saved preference even at the same origin");
+      assert.deepEqual(approved.changes, implicit.changes, "saving the installer origin does not change the managed files");
+    }
+    assert.ok(!approved.changes.some(change => change.path === setting), "the preference file is not managed");
+
+    succeeded(f.apply(approved.digest), `apply with ${name}`);
+    succeeded(f.verify(approved.receipt), `verify with ${name}`);
+    const probes = f.events().filter(({ event }) => event === "adapter");
+    assert.deepEqual([...new Set(probes.map(probe => probe.url))], [installerUrl], "the unchanged origin remains usable");
+    assert.equal(route(JSON.parse(text(f.layout))).url, installerUrl);
+    if (savesPreference) assert.deepEqual(snapshot(setting), before, "apply and verify must leave the preference untouched");
+    else assert.equal(existsSync(setting), false, "apply and verify must not create a preference for the installed fallback");
+  });
+}
+
+test("remote client rejects a malformed saved origin before any adapter probe", (t) => {
+  const malformed = "https://xn--a.test";
+  // Allow both origins in the fake adapter so any erroneous probe is recorded,
+  // whether the command uses the malformed preference or falls back to layout.
+  const f = fixture(t, { probeUrls: [url, malformed] });
+  const original = planChanges(f);
+  write(join(f.profile, preferencePath), preference(malformed, 1));
+  const before = snapshot(f.profile);
+  const beforeCommands = f.events().length;
+  const plan = f.plan();
+  const apply = f.apply(original.digest);
+  rejected(plan, "plan with a malformed saved origin");
+  rejected(apply, "previously approved apply with a malformed saved origin");
+  assert.deepEqual(snapshot(f.profile), before, "neither command may rewrite the profile");
+  assert.ok(!f.events().slice(beforeCommands).some(({ event }) => event === "adapter" || event === "layout-write"),
+    "reject the malformed preference before probing or writing");
+});
+
 test("native mod check failure stops before any publication", (t) => {
   const f = fixture(t);
   const plan = planChanges(f);
@@ -343,6 +460,58 @@ test("verification and rollback refuse managed drift after publication", (t) => 
   assert.deepEqual(snapshot(f.profile), before, "refuse rollback without overwriting the edit or partially reverting");
 });
 
+test("remote client verifies and recovers a legacy receipt without a profile preference", (t) => {
+  const f = fixture(t);
+  const plan = planChanges(f);
+  succeeded(f.apply(plan.digest), "publish files and preimages for the legacy receipt fixture");
+  const currentFile = f.receiptFile(plan.receipt);
+  const receipt = JSON.parse(text(currentFile));
+  assert.equal(receipt.plan.intent.preference, null, "the current receipt records an absent preference");
+  assert.ok(Object.hasOwn(receipt.plan.intent, "preference"));
+  delete receipt.plan.intent.preference;
+  const originalIntent = structuredClone(receipt.plan.intent);
+  const legacyId = createHash("sha256").update(JSON.stringify(originalIntent)).digest("hex");
+  assert.notEqual(legacyId, plan.receipt);
+  receipt.plan.digest = legacyId;
+  const legacyFile = f.receiptFile(legacyId);
+  renameSync(dirname(currentFile), dirname(legacyFile)); // Keep the original rollback preimages.
+  const legacyBytes = json(receipt);
+
+  const published = snapshot(f.profile);
+  const tampered = structuredClone(receipt);
+  tampered.plan.intent.service.project = "unapproved";
+  write(legacyFile, json(tampered));
+  const beforeTamper = f.events().length;
+  rejected(f.verify(legacyId), "verify a legacy receipt whose intent no longer matches its digest");
+  assert.ok(!f.events().slice(beforeTamper).some(({ event }) => event === "adapter"), "reject tampered intent before probing");
+  assert.deepEqual(snapshot(f.profile), published);
+
+  write(legacyFile, legacyBytes);
+  const beforeVerify = f.events().length;
+  assert.equal(succeeded(f.verify(legacyId), "verify the original legacy receipt").phase, "verified");
+  assert.ok(f.events().slice(beforeVerify).some(({ event, operation }) =>
+    event === "adapter" && operation === "dashboard.latest"), "verify through the published adapter");
+  assert.equal(text(legacyFile), legacyBytes, "verification is read-only and cannot add a preference to the intent");
+
+  f.setFault("reload-error");
+  const beforeRollback = f.events().length;
+  assert.equal(succeeded(f.rollback(legacyId), "restore the legacy preimages").phase, "rolled-back");
+  assert.equal(text(f.layout), f.initialLayout);
+  assert.equal(existsSync(f.module), false);
+  assert.equal(existsSync(f.manifest), false);
+  assert.equal(existsSync(join(f.profile, preferencePath)), false);
+  const recovered = JSON.parse(text(legacyFile));
+  assert.deepEqual(recovered.plan, { digest: legacyId, intent: originalIntent }, "rollback preserves the digest-bound intent");
+  assert.equal(succeeded(f.verify(legacyId), "verify recovery using the same legacy receipt").phase, "rolled-back");
+  const recoveryProbes = f.events().slice(beforeRollback).filter(({ event }) => event === "adapter");
+  assert.ok(recoveryProbes.length >= 2, "rollback and subsequent verification both probe the restored adapter");
+  for (const probe of recoveryProbes) {
+    assert.equal(probe.script, f.previous);
+    assert.equal(probe.operation, "projects.list");
+    assert.equal(probe.url, url);
+  }
+});
+
 test("lost apply acknowledgment is recoverable by the preknown receipt without a second cutover", (t) => {
   const f = fixture(t);
   const plan = planChanges(f);
@@ -360,6 +529,19 @@ test("lost apply acknowledgment is recoverable by the preknown receipt without a
 test("HCR-01: discovers an hc user@IP target and plans on its native worker", (t) => {
   const f = fixture(t);
   planChanges(f);
+});
+
+test("remote client plans the real Herdr adapter and its transitive Wick model dependency", (t) => {
+  const f = fixture(t, { realAdapter: true });
+  const plan = planChanges(f);
+  for (const relative of [adapterPath, adapterDependencyPath, "app/src/wick-model.mjs"]) {
+    const expected = createHash("sha256").update(readFileSync(join(f.artifact, relative))).digest("hex");
+    assert.ok(plan.changes.some(({ path, before, after }) =>
+      path.endsWith(`/${relative}`) && before === null && after === expected),
+    `the plan includes the actual staged bytes for ${relative}`);
+  }
+  assert.ok(!f.events().some(({ event }) => ["adapter", "check", "layout-write"].includes(event)),
+    "planning inspects the actual dependency graph without executing it or publishing to the disposable profile");
 });
 
 test("HCR-02: recovery reads projects.list from the older installed adapter", (t) => {

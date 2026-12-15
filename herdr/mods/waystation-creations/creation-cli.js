@@ -1,4 +1,4 @@
-import { exec, hc, layout, machines, window } from "herdr";
+import { exec, hc, layout, machines, shared, window } from "herdr";
 import { findNode } from "./sidebar.js";
 
 const safeId = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -42,60 +42,104 @@ export function projectName(projectNames, project) {
       Object.hasOwn(projectNames, project)) return displayProjectName(projectNames[project]);
 }
 
-function ipv6(host) {
-  if (!/^[0-9a-f:.]+$/i.test(host) || (host.match(/::/g) ?? []).length > 1) return false;
-  const compressed = host.includes("::");
-  const parts = compressed ? host.split("::") : [host];
-  const groups = parts.flatMap(part => part ? part.split(":") : []);
-  let count = 0;
-  for (let i = 0; i < groups.length; i++) {
-    const group = groups[i];
-    if (group.includes(".")) {
-      const octets = group.split(".");
-      if (i !== groups.length - 1 || !host.endsWith(group) || octets.length !== 4 || !octets.every(octet =>
-        /^(?:0|[1-9][0-9]{0,2})$/.test(octet) && +octet <= 255)) return false;
-      count += 2;
-    } else {
-      if (!/^[0-9a-f]{1,4}$/i.test(group)) return false;
-      count++;
+// RFC 3492 decoding for a DNS-length A-label. Some URL runtimes pass invalid
+// ASCII A-labels through unchanged; validate IDNA by round-tripping Unicode.
+// Keep this in sync with Wick Dashboard (Herdr isolates mod imports).
+function decodeALabel(label) {
+  const encoded = label.slice(4);
+  const delimiter = encoded.lastIndexOf("-");
+  const points = Array.from(encoded.slice(0, Math.max(0, delimiter)), char => char.charCodeAt(0));
+  let index = 0, code = 128, bias = 72;
+  for (let pos = delimiter + 1; pos < encoded.length;) {
+    const prior = index;
+    let weight = 1;
+    for (let k = 36;; k += 36) {
+      const char = encoded.charCodeAt(pos++);
+      const digit = char >= 97 && char <= 122 ? char - 97 : char >= 48 && char <= 57 ? char - 22 : -1;
+      if (digit < 0) return null;
+      index += digit * weight;
+      if (!Number.isSafeInteger(index)) return null;
+      const threshold = Math.max(1, Math.min(26, k - bias));
+      if (digit < threshold) break;
+      weight *= 36 - threshold;
+      if (!Number.isSafeInteger(weight)) return null;
     }
+    const length = points.length + 1;
+    code += Math.floor(index / length);
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+    let delta = Math.floor((index - prior) / (prior === 0 ? 700 : 2));
+    delta += Math.floor(delta / length);
+    let offset = 0;
+    while (delta > 455) { delta = Math.floor(delta / 35); offset += 36; }
+    bias = offset + Math.floor(36 * delta / (delta + 38));
+    index %= length;
+    points.splice(index++, 0, code);
   }
-  return compressed ? count < 8 : count === 8;
+  return points.length ? String.fromCodePoint(...points) : null;
 }
 
-function httpsEndpoint(value) {
-  if (typeof value !== "string") return false;
-  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]*))?\/?$/i.exec(value);
-  if (!match || (match[2] && +match[2] > 65535)) return false;
-  const host = match[1];
-  if (host.startsWith("[")) return ipv6(host.slice(1, -1));
-  if (host.length > 253 || !host.split(".").every(label =>
-    /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label))) return false;
-  const labels = host.split(".");
-  if (/^[0-9.]+$/.test(host)) return labels.length === 4 &&
-    labels.every(part => +part <= 255 && (part === "0" || !part.startsWith("0")));
-  return !/^(?:[0-9]+|0x[0-9a-f]*)$/i.test(labels[labels.length - 1]);
+export function httpsOrigin(value, allowEmptyPort = false) {
+  if (typeof value !== "string") return null;
+  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d*))?\/?(?![\s\S])/i.exec(value);
+  if (!match || (match[2] === "" && !allowEmptyPort) || (match[2] && +match[2] === 0)) return null;
+  try {
+    const { hostname, origin } = new URL(value);
+    const host = match[1].toLowerCase();
+    if (host.startsWith("[")) return hostname.startsWith("[") ? origin : null;
+    const labels = host.split(".");
+    if (host !== hostname || host.length > 253 ||
+        !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+    if (labels.some(label => label.startsWith("xn--"))) {
+      const unicode = labels.map(label => label.startsWith("xn--") ? decodeALabel(label) : label);
+      if (unicode.includes(null) || new URL(`https://${unicode.join(".")}`).hostname !== host) return null;
+    }
+    return origin;
+  } catch {
+    return null;
+  }
 }
 
-function serviceConfig(service) {
+export function layoutAdapter(root = layout()) {
+  if (!supportedPlatform(window()?.platform)) return null;
+  const content = findNode(root, "spaces")?.content;
+  if (content?.mod !== "waystation-creations" || content.props?.part !== "spaces") return null;
+  const service = content.props.waystationService;
   if (!service || typeof service !== "object" || Array.isArray(service) ||
       !argument(service.command) || !service.command.trim() || !Array.isArray(service.args) ||
-      !service.args.every(argument) || !httpsEndpoint(service.url) ||
+      !service.args.every(argument) ||
       (service.project !== undefined && !projectSlug(service.project))) return null;
   const { command, args, url, project } = service;
   return { command, args: [...args], url, ...(project === undefined ? {} : { project }) };
 }
 
+// Shared is a live mirror, not the source of truth at startup. The main view
+// reads the profile file before starting any service-backed children.
+export const SERVICE_PREFERENCE = "waystation.local-service.v1";
+export const SERVICE_PREFERENCE_LIMIT = 512;
+export function decodeServicePreference(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== "string" || raw.length > SERVICE_PREFERENCE_LIMIT) return false;
+  try {
+    const [url, revision] = JSON.parse(raw);
+    if (httpsOrigin(url) && (revision === null || (typeof revision === "string" && /^[0-9a-f-]{36}$/.test(revision))) &&
+        JSON.stringify([url, revision]) === raw) return { url, revision };
+  } catch {}
+  return false;
+}
+
 export function layoutService(root = layout()) {
-  if (!supportedPlatform(window()?.platform)) return null;
-  const content = findNode(root, "spaces")?.content;
-  if (content?.mod !== "waystation-creations" || content.props?.part !== "spaces") return null;
-  return serviceConfig(content.props.waystationService);
+  const adapter = layoutAdapter(root);
+  if (!adapter) return null;
+  const preference = decodeServicePreference(shared(SERVICE_PREFERENCE));
+  if (preference === false) return null;
+  const url = preference?.url ?? adapter.url;
+  return httpsOrigin(url, !preference)
+    ? { ...adapter, url, ...(preference?.revision ? { revision: preference.revision } : {}) } : null;
 }
 
 export function sameService(a, b) {
   if (!a || !b) return a === b;
-  return a.command === b.command && a.url === b.url && a.project === b.project &&
+  return a.command === b.command && a.url === b.url && a.project === b.project && a.revision === b.revision &&
     Array.isArray(b.args) && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
 }
 

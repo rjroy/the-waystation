@@ -647,7 +647,7 @@ test("430-R4 Herdr adapter resolves an explicit canonical checkout inside its ol
 });
 
 function herdrClients(f) {
-  const context = vm.createContext({});
+  const context = vm.createContext({ URL });
   const config = { command: adapter, args: [], url: f.tls.url, project: "alpha" };
   const api = {
     async exec(file, args) {

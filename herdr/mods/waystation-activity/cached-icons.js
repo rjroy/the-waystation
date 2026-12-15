@@ -3,6 +3,20 @@ import { layoutOptions, shared, window } from "herdr";
 
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+function localServicePreference() {
+  const raw = shared("waystation.local-service.v1");
+  if (raw == null) return {};
+  if (typeof raw !== "string" || raw.length > 512) return null;
+  try {
+    const [url, revision] = JSON.parse(raw);
+    if (typeof url === "string" && (revision === null || typeof revision === "string") &&
+        JSON.stringify([url, revision]) === raw) {
+      return { url, revision };
+    }
+  } catch {}
+  return null;
+}
+
 // This mod only reads the Creations wire format; it never imports the
 // publisher or the discovery code from another mod's directory.
 export function cachedSpaceIcons(root, allSpaces, findNode) {
@@ -14,8 +28,11 @@ export function cachedSpaceIcons(root, allSpaces, findNode) {
   const service = content.props.waystationService;
   if (!service || !Array.isArray(service.args) ||
       (service.project !== undefined && typeof service.project !== "string")) return () => null;
+  const preference = localServicePreference();
+  if (!preference) return () => null;
   const scope = hash([
-    shared("layout") ?? "waystation", service.command, service.args, service.url, service.project ?? null,
+    shared("layout") ?? "waystation", service.command, service.args, preference.url ?? service.url, service.project ?? null,
+    ...(preference.revision ? [preference.revision] : []),
   ]);
   const snapshot = shared("waystation.project-icons.v1");
   if (snapshot?.[0] !== scope || !Array.isArray(snapshot[2])) return () => null;

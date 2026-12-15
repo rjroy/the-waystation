@@ -73,8 +73,9 @@ function preview(answer) {
 }
 
 export class WickSidebar {
-  constructor(cx) {
+  constructor(cx, preferenceReady = () => true) {
     this.height = new SidebarPanelHeight(BLOCK, DEFAULT_HEIGHT, PREVIEW_HEIGHT + LIST_BOTTOM);
+    this.preferenceReady = preferenceReady;
     this.visit(cx);
     this.timer = cx.timer.every(1_000, cx => this.visit(cx));
   }
@@ -86,7 +87,7 @@ export class WickSidebar {
 
   visit(cx) {
     if (this.closed) return;
-    const authority = layoutService();
+    const authority = this.preferenceReady() ? layoutService() : null;
     if (!sameService(authority, this.authority ?? null)) {
       this.authority = authority;
       this.scope = null;
@@ -227,7 +228,8 @@ export class WickSidebar {
           .child(text(t, row.title, t.muted).truncate())));
     }
     if (!narrow) {
-      const message = !scope ? "Recommendations aren’t enabled on this device." :
+      const message = !this.preferenceReady() ? "Reading Waystation settings…" :
+        !scope ? "Recommendations aren’t enabled on this device." :
         scope.failed ? "Couldn’t read some recommendations." :
         !scope.rows ? "Loading recommendations…" : !scope.rows.length ? "No recommendations yet." : null;
       if (message) list.child(text(t, message, t.muted).px(6).py(3));

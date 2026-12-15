@@ -24,6 +24,8 @@ import { creationOperation, creationRequest, resolveWickCheckout } from "./creat
 import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 import { dashboardService } from "./dashboard-service.mjs";
 import { dashboardOperation } from "./dashboard-store.mjs";
+import { effectiveWickModel, saveWickModelLocked } from "./settings-store.mjs";
+import { defaultWickModel, validWickModel } from "./wick-model.mjs";
 
 const maxBody = 16 * 1024;
 const maxResponseBytes = 1024 * 1024; // Match the service client's response body limit.
@@ -555,7 +557,7 @@ const queuedReadOperations = new Set([
   "work", "issue", "issue-list", "application-issue/find", "application-issue/get",
   "creation/list", "creation/identify",
   "observation/projects", "observation/overview", "observation/list", "observation/get",
-  "wick-read", "dashboard/latest", "dashboard/history", "dashboard/edition",
+  "wick-read", "dashboard/latest", "dashboard/history", "dashboard/edition", "settings/get",
 ]);
 
 // Each bounded worker uses the same lock and recovery path as local callers.
@@ -684,7 +686,8 @@ function workers(store, maxPending = 0) {
 }
 
 export async function startService({
-  store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite, knowledgeHosts, wick, dashboard,
+  store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite,
+  knowledgeHosts, wick, dashboard, wickModel,
 }) {
   if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
       !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
@@ -700,9 +703,10 @@ export async function startService({
   const hosts = validateKnowledgeHosts(knowledgeHosts);
   const store = storePath(configuredStore);
   const wickConfig = wickOptions(wick, ({ project }) => wickPool.run("wick-checkout", undefined, undefined, { project }).promise);
+  const fallbackModel = wickModel ?? wick?.model ?? dashboard?.model ?? defaultWickModel;
   const wickPool = wickConfig ? workers(store) : null;
   const pool = workers(store, foregroundPendingLimit);
-  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null, workers(store));
+  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null, workers(store), fallbackModel);
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
   // A stale guard is deliberately not removed automatically.
@@ -724,6 +728,9 @@ export async function startService({
     if (signal?.aborted) throw new Error("Service startup cancelled");
     ensureAbsent(socket);
     await pool.run("startup").promise;
+    // Generators already required a valid bootstrap model. A saved override
+    // can replace it; with generation off, an operator can repair it via Settings.
+    if ((wickConfig || dashboard) && !validWickModel(fallbackModel)) effectiveWickModel(store, fallbackModel);
     const handleSelection = selection === undefined ? null : selectionRegistry(selection, () => pool.run("startup").promise);
     const reservations = dispatchReservations();
     let heavyKnowledgeRequests = 0;
@@ -735,6 +742,7 @@ export async function startService({
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
       const dashboardRoute = /^\/v1\/wick\/dashboard\/(latest|refresh|wait|history|edition|investigate)$/.exec(req.url)?.[1];
+      const settingsRoute = req.url === "/v1/settings/get" ? "get" : req.url === "/v1/settings/update" ? "update" : null;
       const creationRoute = /^\/v1\/creation\/(list|identify|remember|resolve)$/.exec(req.url)?.[1];
       const applicationIssueRoute = /^\/v1\/issue\/(get|find|create|patch|claim|release|takeover|transfer-preview|transfer-confirm)$/.exec(req.url)?.[1];
       const readRoute = req.url === "/v1/knowledge/get" ? "knowledge-get" : req.url === "/v1/refresh" ? "refresh" :
@@ -742,7 +750,7 @@ export async function startService({
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
       const observation = /^\/v1\/observation\/(projects|overview|list|get|create|patch)$/.exec(req.url)?.[1];
       if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !creationRoute && !applicationIssueRoute && !readRoute &&
-          !dashboardRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
+          !dashboardRoute && !settingsRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
       }
       let host;
@@ -772,6 +780,40 @@ export async function startService({
         res.once("close", release);
       }
       readBody(req, res, async (body) => {
+        if (settingsRoute) {
+          const write = settingsRoute === "update";
+          const canWrite = applicationWrite === true;
+          if (write && !canWrite) {
+            log("Settings update denied: writes disabled");
+            reply(res, 403, { error: "write_disabled" });
+            return;
+          }
+          if (!exactFields(body, write ? ["wickModel"] : []) || (write && !validWickModel(body.wickModel))) {
+            reply(res, 400, { error: "invalid_request" }); return;
+          }
+          const task = pool.run(`settings/${settingsRoute}`, undefined, undefined,
+            write ? { wickModel: body.wickModel } : { fallbackModel }, res);
+          const cancelOnClose = () => { if (!write && !res.writableFinished) task.cancel(); };
+          res.once("close", cancelOnClose);
+          try {
+            const model = await task.promise;
+            if (write) console.error("waystation-settings %s", JSON.stringify({ event: "wick_model_saved" }));
+            if (!res.destroyed) reply(res, 200, { wickModel: model, canWrite });
+          } catch (error) {
+            let code = "read_failed";
+            if (write) {
+              code = error instanceof WorkerCapacityError ? "service_busy" : "write_outcome_unknown";
+              if (code === "write_outcome_unknown") {
+                console.error("waystation-settings %s", JSON.stringify({ event: "wick_model_save_unconfirmed" }));
+              }
+            }
+            log("Settings %s failed: %s", settingsRoute, code);
+            if (!res.destroyed) reply(res, 503, { error: code });
+          } finally {
+            res.off("close", cancelOnClose);
+          }
+          return;
+        }
         if (dashboardRoute) {
           const result = await dashboardHandler.handle(dashboardRoute, body, res);
           if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
@@ -1014,7 +1056,7 @@ export async function startService({
     dashboardHandler.startRetention();
     if (wickConfig) {
       wickWorker = startWickWorker(store, wickConfig, (operation, request) =>
-        wickPool.run(`wick-${operation}`, undefined, undefined, request).promise);
+        wickPool.run(`wick-${operation}`, undefined, undefined, request).promise, fallbackModel);
     }
     server.stopWorkers = abort;
     server.once("close", () => {
@@ -1056,6 +1098,8 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
         : operation === "work" ? work(store, scope, request)
           : operation === "issue" ? issueWork(store, scope, id)
             : operation === "wick-read" ? wickRead(store, scope, id, request)
+            : operation === "settings/get" ? effectiveWickModel(store, request.fallbackModel)
+            : operation === "settings/update" ? withStoreLockTimeout(store, () => saveWickModelLocked(store, request.wickModel), 3)
             : operation.startsWith("dashboard/") ? dashboardOperation(store, operation.slice(10), request)
             : operation === "wick-checkout" ? resolveWickCheckout(store, request.project)
             : /^wick-(scan|begin|finish)$/.test(operation)

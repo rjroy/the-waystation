@@ -39,6 +39,39 @@ const disprovesIconIdentity = error => error instanceof ServiceRejection &&
   (error.code === "unregistered" || error.code === "checkout_changed");
 const collectIcon = (map, key, digest) => map.set(key, !map.has(key) || map.get(key) === digest ? digest : null);
 
+// Keep write safety separate from the revision-scoped display. A pending
+// write still guards its origin if the user switches away and back.
+export class RememberGuards {
+  constructor() {
+    this.entries = new Map();
+  }
+
+  forOrigin(origin) {
+    const key = (target, route) => JSON.stringify([origin, route.systemId, folderKey(target.folder)]);
+    return {
+      has: (target, route) => this.entries.has(key(target, route)),
+      begin: (target, route) => {
+        const id = key(target, route);
+        if (this.entries.has(id)) return null;
+        const entry = { directory: directoryKey(target.folder, target.machine), pending: true };
+        this.entries.set(id, entry);
+        return keep => {
+          if (keep) entry.pending = false;
+          else this.entries.delete(id);
+        };
+      },
+    };
+  }
+
+  observeSpaces(allSpaces) {
+    if (!this.entries.size) return;
+    const open = new Set(allSpaces.map(space => directoryKey(space.folder, space.machine ?? null)));
+    for (const [key, entry] of this.entries) {
+      if (!entry.pending && !open.has(entry.directory)) this.entries.delete(key);
+    }
+  }
+}
+
 export async function verifyObservationCheckout(cli, choice, pending) {
   const signature = JSON.stringify(choice);
   const current = () => {
@@ -97,7 +130,7 @@ function readClosedFolds() {
 }
 
 export class LinkedProjects {
-  constructor(cli, current, currentIconScope, cx) {
+  constructor(cli, current, currentIconScope, rememberGuards, cx) {
     this.cli = cli;
     this.current = current;
     this.currentIconScope = currentIconScope;
@@ -106,7 +139,7 @@ export class LinkedProjects {
     this.projectNames = new Map();
     this.launches = new Map();
     this.discovery = new Map();
-    this.unconfirmedWrites = new Set();
+    this.rememberGuards = rememberGuards;
     this.reportedDiscoveryFailures = new Set();
     this.marks = readMarks();
     this.closedFolded = readClosedFolds();
@@ -481,7 +514,7 @@ export class LinkedProjects {
     if (repair && proof && repair.attempted.has(checkoutKey({
       project: proof.project, systemId: route.systemId, folder: target.folder,
     }))) return null;
-    if (this.unconfirmedWrites.has(directoryKey(target.folder, route.systemId))) return null;
+    if (this.rememberGuards.has(target, route)) return null;
     const write = state.writes.get(route.systemId);
     if (write?.blocked) return null;
     if (write && Date.now() < write.retryAt) return null;
@@ -570,13 +603,17 @@ export class LinkedProjects {
   }
 
   async remember(target, route, loss, repair, state) {
+    const release = this.rememberGuards.begin(target, route);
+    if (!release) return;
     if (!state.writes.has(route.systemId)) {
       state.writes.set(route.systemId, { backoff: 0, retryAt: 0, blocked: false });
     }
     const write = state.writes.get(route.systemId);
+    let keepGuard = true;
     try {
       const { row, projectName } = await this.cli.rememberWithName(target.folder, route);
       if (!this.current()) return;
+      keepGuard = false;
       const key = checkoutKey(row);
       if (!this.checkouts.has(key)) this.checkouts.set(key, row);
       if (projectName) this.projectNames.set(row.project, projectName);
@@ -590,14 +627,13 @@ export class LinkedProjects {
       const code = error instanceof ServiceRejection ? error.code : "write_outcome_unknown";
       if (["verification_failed", "service_unreachable", "service_busy"].includes(code)) {
         // Nothing was dispatched. Cap the delay, not the number of attempts.
+        keepGuard = false;
         this.scheduleRetry(write);
         return;
       }
       // Never replay an uncertain or definitively refused write while this directory stays open.
       write.blocked = true;
-      if (["write_outcome_unknown", "service_error"].includes(code)) {
-        this.unconfirmedWrites.add(directoryKey(target.folder, route.systemId));
-      }
+      keepGuard = ["write_outcome_unknown", "service_error"].includes(code);
       if (code === "unregistered" && this.routeCurrent(route, loss)) {
         this.recordIdentity(state, route, loss, repair, null, true);
       }
@@ -607,6 +643,8 @@ export class LinkedProjects {
         this.reportedDiscoveryFailures.add(reason);
         console.log(`Waystation creation.remember did not confirm a directory: ${reason}`);
       }
+    } finally {
+      release(keepGuard);
     }
   }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
@@ -9,8 +9,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
 const source = fileURLToPath(new URL("../", import.meta.url));
+const exec = promisify(execFile);
 const minute = 60_000;
 const initialTime = Date.parse("2026-12-13T12:00:00Z");
 const model = "openai/gpt-6.2-sol#high";
@@ -43,7 +46,8 @@ export function createWickOpenCodeRunner() {
     signal?.throwIfAborted();
     if (input.checkout !== undefined) {
       record("periodic", { project: input.project, checkout: input.checkout, model });
-      return "Review the fixture work.";
+      while (existsSync(file("stall-periodic"))) await delay(20, undefined, { signal });
+      return "Review the fixture work using " + model + ".";
     }
     record("dashboard", { dashboardDirectory, runId, deadline, model });
     await onGuardBinding?.(guardId);
@@ -126,6 +130,41 @@ fs.fsyncSync = (fd) => {
   fs.appendFileSync(join(host, "events"), JSON.stringify({ event: "head-sync-expired", runId: target.id }) + "\\n");
 };
 syncBuiltinESMExports();
+
+// Park only the selected admission worker at its IPC boundaries. Before the
+// request is delivered it cannot hold the store lock; by the time it sends its
+// result the lock has been released, but the daemon cannot start inference yet.
+if (process.argv[2] === "--service-worker" && process.send) {
+  const emit = process.emit;
+  const send = process.send;
+  let consumer;
+  function park(stage, resume) {
+    const event = consumer + "-" + stage + "-admission";
+    const gate = join(host, event);
+    if (!fs.existsSync(gate)) return false;
+    fs.appendFileSync(join(host, "events"), JSON.stringify({ event }) + "\\n");
+    function poll() {
+      if (!process.connected) return;
+      if (fs.existsSync(gate)) setTimeout(poll, 10);
+      else resume();
+    }
+    poll();
+    return true;
+  }
+  process.emit = function (event, ...args) {
+    if (event === "message") {
+      const { operation } = args[0];
+      consumer = operation === "wick-begin" ? "periodic" : operation === "dashboard/refresh" ? "dashboard" : null;
+      if (consumer && park("before", () => emit.call(this, event, ...args))) return true;
+    }
+    return emit.call(this, event, ...args);
+  };
+  process.send = function (message, ...args) {
+    if (consumer && message.type === "result" && message.ok &&
+        park("after", () => send.call(this, message, ...args))) return true;
+    return send.call(this, message, ...args);
+  };
+}
 `;
 
 function post(socketPath, path, body) {
@@ -157,12 +196,14 @@ async function until(read, description, timeout = 8000) {
   assert.fail(`Timed out waiting for ${description}`);
 }
 
-function fixture(t, { openCodeUrl } = {}) {
+function fixture(t, { openCodeUrl, secondProject = false } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-wick-daemon-");
   const children = new Set();
+  const listeners = [];
   t.after(async () => {
-    try { await Promise.all([...children].map((daemon) => daemon.stop())); }
-    finally {
+    try {
+      await Promise.all([...children].map((daemon) => daemon.stop()).concat(listeners.map((close) => close())));
+    } finally {
       rmSync(dir, { recursive: true, force: true });
       assert.ok(!existsSync(dir), `Fixture directory was not removed: ${dir}`);
     }
@@ -204,21 +245,31 @@ function fixture(t, { openCodeUrl } = {}) {
       input: input === undefined ? undefined : JSON.stringify(input),
     });
   }
-  run("git", ["init", "-q", checkout]);
-  run("git", ["-C", checkout, "remote", "add", "origin", "https://github.com/fixture/alpha.git"]);
   const admin = (...args) => run(process.execPath, [join(copy, "bin", "waystation.mjs"), ...args]);
   admin("init");
-  admin("register", "alpha", checkout);
-  run(process.execPath, [join(copy, "bin", "waystation-issue.mjs"), "create"], {
-    ...project, type: "task", name: "Review fixture work",
-  });
+  function register(slug, path) {
+    run("git", ["init", "-q", path]);
+    run("git", ["-C", path, "remote", "add", "origin", `https://github.com/fixture/${slug}.git`]);
+    admin("register", slug, path);
+    run(process.execPath, [join(copy, "bin", "waystation-issue.mjs"), "create"], {
+      project: slug, type: "task", name: "Review fixture work",
+    });
+  }
+  register("alpha", checkout);
+  if (secondProject) register("beta", join(dir, "beta"));
 
-  function launch(name, { periodic = false, dashboard = true, freshnessMs, guardId = originalGuard } = {}) {
+  function launch(name, {
+    periodic = false, dashboard = true, freshnessMs, guardId = originalGuard,
+    environmentModel = model, applicationWrite = false, observationWrite = false,
+  } = {}) {
     const socket = join(dir, `${name}.sock`);
     const child = spawn(process.execPath, [join(copy, "bin", "waystation-service.mjs")], {
       cwd: dir, stdio: ["ignore", "ignore", "pipe"],
       env: {
-        ...env, WAYSTATION_SOCKET: socket, WAYSTATION_WICK_MODEL: model, TEST_WICK_GUARD: guardId,
+        ...env, WAYSTATION_SOCKET: socket, TEST_WICK_GUARD: guardId,
+        ...(environmentModel === null ? {} : { WAYSTATION_WICK_MODEL: environmentModel }),
+        ...(applicationWrite ? { WAYSTATION_APPLICATION_WRITE: "1" } : {}),
+        ...(observationWrite ? { WAYSTATION_OBSERVATION_WRITE: "1" } : {}),
         ...(periodic ? { WAYSTATION_WICK: "1" } : {}),
         ...(dashboard ? { WAYSTATION_WICK_DASHBOARD: "1", WAYSTATION_WICK_DASHBOARD_DIRECTORY: directory } : {}),
         ...(freshnessMs === undefined ? {} : { WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS: String(freshnessMs) }),
@@ -254,6 +305,19 @@ function fixture(t, { openCodeUrl } = {}) {
       latest: (requestId) => ok("latest", { ...project, requestId }),
       wait: (run) => ok("wait", { ...project, runId: run.id }),
       history: (date) => ok("history", { ...project, date }),
+      post: (route, params) => post(socket, route, params),
+      async herdrSettings() {
+        const { url, caFile } = await startHttpsFixture({ after: (close) => listeners.push(close) }, dir, { socket });
+        return async (action, params) => {
+          const request = { url, operation: `settings.${action}`, params };
+          const { stdout } = await exec(process.execPath, [join(copy, "bin", "waystation-herdr.mjs"), JSON.stringify(request)], {
+            cwd: dir,
+            env: { ...env, NODE_EXTRA_CA_CERTS: caFile, WAYSTATION_URL: "not-an-origin", WAYSTATION_PROJECT: "ambient" },
+            timeout: 8_000, killSignal: "SIGKILL",
+          });
+          return JSON.parse(stdout);
+        };
+      },
       async stop(signal = "SIGTERM") {
         if (!result) child.kill(signal);
         try { return await exited(); }
@@ -304,6 +368,156 @@ async function published(daemon, run) {
   assert.equal(edition?.id, result.editionId);
   return edition;
 }
+
+function assertWickModel(reply, expected, canWrite) {
+  assert.equal(reply?.ok, true, JSON.stringify(reply));
+  assert.equal(reply.result?.wickModel, expected);
+  assert.equal(reply.result?.canWrite, canWrite);
+}
+
+test("Herdr can read effective Wick settings over HTTPS and only the application write gate permits valid saves",
+  { timeout: 40_000 }, async (t) => {
+    const f = fixture(t);
+    const saved = "fixture-provider/shared-model#balanced";
+    const readOnly = f.launch("settings-read-only", {
+      dashboard: false, environmentModel: null, observationWrite: true,
+    });
+    await readOnly.ready();
+    const read = await readOnly.herdrSettings();
+    assertWickModel(await read("get", {}), "openai/gpt-6.2-sol#medium", false);
+    const blocked = await read("update", { wickModel: saved });
+    assert.equal(blocked?.ok, false, JSON.stringify(blocked));
+    assert.equal(blocked.error?.code, "writes_disabled");
+    const denied = await readOnly.post("/v1/settings/update", { wickModel: saved });
+    assert.equal(denied.status, 403, JSON.stringify(denied.body));
+    assertWickModel(await read("get", {}), "openai/gpt-6.2-sol#medium", false);
+    await readOnly.stop();
+
+    const writer = f.launch("settings-writer", { dashboard: false, applicationWrite: true });
+    await writer.ready();
+    const write = await writer.herdrSettings();
+    assertWickModel(await write("get", {}), model, true);
+    const malformed = ["no-provider", "fixture/model#with spaces", `fixture/${"x".repeat(250)}`];
+    const invalid = await write("update", { wickModel: malformed[0] });
+    assert.equal(invalid?.ok, false, JSON.stringify(invalid));
+    assertWickModel(await write("get", {}), model, true);
+    assertWickModel(await write("update", { wickModel: saved }), saved, true);
+    for (const wickModel of malformed) {
+      const rejected = await writer.post("/v1/settings/update", { wickModel });
+      assert.equal(rejected.status, 400, JSON.stringify(rejected.body));
+    }
+    assertWickModel(await write("get", {}), saved, true);
+    assert.equal((await writer.refresh("generation-still-disabled", "manual")).status, "deferred");
+    await writer.stop();
+
+    const restarted = f.launch("settings-restarted", {
+      dashboard: false, environmentModel: "fixture-provider/restart-env#new",
+    });
+    await restarted.ready();
+    const afterRestart = await restarted.herdrSettings();
+    assertWickModel(await afterRestart("get", {}), saved, false);
+    assert.deepEqual(f.events(), [], "settings reads and writes must not invoke Wick");
+  });
+
+test("a Wick model save affects later periodic and dashboard runs without replacing active work",
+  { timeout: 40_000 }, async (t) => {
+    const f = fixture(t, { secondProject: true });
+    const saved = "fixture-provider/future-model#deep";
+    f.control("stall", true);
+    f.control("stall-periodic", true);
+    const daemon = f.launch("settings-live", { periodic: true, applicationWrite: true });
+    await daemon.ready();
+    const settings = await daemon.herdrSettings();
+    const calls = (event) => f.events().filter((entry) => entry.event === event);
+    const firstPeriodic = await until(() => calls("periodic")[0], "first periodic model call");
+    assert.equal(firstPeriodic.model, model);
+
+    const firstDashboard = started(await daemon.refresh("before-model-save", "manual"), initialTime);
+    await until(() => f.events().some(({ event, runId }) => event === "host-open" && runId === firstDashboard.id),
+      "the original dashboard run to enter inference");
+    const before = f.events();
+    assertWickModel(await settings("get", {}), model, true);
+    assertWickModel(await settings("update", { wickModel: saved }), saved, true);
+    assert.deepEqual(f.events(), before, "opening and saving Settings must not start or cancel inference");
+    assert.equal(f.active(), firstDashboard.id, "the dashboard run must remain active");
+
+    f.control("stall", false);
+    f.control("stall-periodic", false);
+    assert.equal((await published(daemon, firstDashboard)).model, model);
+    const laterPeriodic = await until(() => calls("periodic")[1], "a later periodic model call");
+    assert.notEqual(laterPeriodic.project, firstPeriodic.project, "save must not rerun the same project snapshot");
+    assert.equal(laterPeriodic.model, saved);
+    for (const call of [firstPeriodic, laterPeriodic]) {
+      await until(async () => {
+        const result = await daemon.post("/v1/wick/latest", { project: call.project });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        return result.body.answer?.text === `Review the fixture work using ${call.model}.`;
+      }, `a recommendation for ${call.project} using ${call.model}`);
+    }
+    assert.deepEqual(calls("periodic"), [firstPeriodic, laterPeriodic]);
+    assert.deepEqual(calls("dashboard").map(({ runId }) => runId), [firstDashboard.id]);
+
+    const later = initialTime + 2 * minute;
+    f.setTime(later);
+    const nextDashboard = started(await daemon.refresh("after-model-save", "manual"), later);
+    assert.equal((await published(daemon, nextDashboard)).model, saved);
+    assert.deepEqual(calls("dashboard").map(({ runId, model }) => [runId, model]), [
+      [firstDashboard.id, model],
+      [nextDashboard.id, saved],
+    ]);
+  });
+
+const admissionModel = "fixture-provider/at-admission#deep";
+const laterModel = "fixture-provider/after-admission#balanced";
+
+function admissionFixture(t, consumer) {
+  const f = fixture(t);
+  f.control(`${consumer}-before-admission`, true);
+  f.control(`${consumer}-after-admission`, true);
+  return f;
+}
+
+async function saveAcrossAdmission(f, daemon, consumer) {
+  for (const [stage, wickModel] of [["before", admissionModel], ["after", laterModel]]) {
+    const event = `${consumer}-${stage}-admission`;
+    try {
+      await until(() => f.events().find((entry) => entry.event === event), event);
+      assert.equal(f.events().some((entry) => entry.event === consumer), false, "inference has not begun");
+      const saved = await daemon.post("/v1/settings/update", { wickModel });
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(saved.body.wickModel, wickModel);
+    } finally {
+      f.control(event, false);
+    }
+  }
+}
+
+test("periodic Wick uses the model in effect at locked begin, not at dispatch or inference",
+  { timeout: 30_000 }, async (t) => {
+    const f = admissionFixture(t, "periodic");
+    const daemon = f.launch("periodic-admission", { periodic: true, dashboard: false, applicationWrite: true });
+    await daemon.ready();
+    await saveAcrossAdmission(f, daemon, "periodic");
+
+    const call = await until(() => f.events().find(({ event }) => event === "periodic"), "periodic inference");
+    assert.equal(call.model, admissionModel);
+  });
+
+test("Dashboard uses the model in effect at locked refresh admission, not at dispatch or inference",
+  { timeout: 30_000 }, async (t) => {
+    const f = admissionFixture(t, "dashboard");
+    const daemon = f.launch("dashboard-admission", { applicationWrite: true });
+    await daemon.ready();
+    const [response] = await Promise.all([
+      daemon.refresh("dashboard-admission", "manual"),
+      saveAcrossAdmission(f, daemon, "dashboard"),
+    ]);
+
+    const run = started(response, initialTime);
+    const edition = await published(daemon, run);
+    assert.equal(f.events().find(({ event, runId }) => event === "dashboard" && runId === run.id)?.model, admissionModel);
+    assert.equal(edition.model, admissionModel);
+  });
 
 test("daemon flags share the Wick model but keep periodic exclusion independent of dashboard joins",
   { timeout: 40_000 }, async (t) => {

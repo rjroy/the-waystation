@@ -27,9 +27,10 @@ function button(t, id, label, handler) {
 }
 
 export class ObservationSidebar {
-  constructor(cx) {
+  constructor(cx, preferenceReady = () => true) {
     this.height = new SidebarPanelHeight(BLOCK, DEFAULT_HEIGHT, ROW_HEIGHT + LIST_BOTTOM);
     this.authority = null;
+    this.preferenceReady = preferenceReady;
     this.visit(cx);
     // The shared marker handles writes from the dialog. A low-rate refresh
     // also picks up authority changes made outside this window.
@@ -42,6 +43,7 @@ export class ObservationSidebar {
     const root = layout();
     if (!visible(root)) { this.wasActive = false; return; }
     this.height.sync(findNode(root, BLOCK));
+    if (!this.preferenceReady()) return;
     const authority = layoutService(root);
     if (!sameService(authority, this.authority)) {
       this.authority = authority;
@@ -184,7 +186,7 @@ export class ObservationSidebar {
       if (!this.isCurrent(scope) || !active(window()) || !scope.result?.rows.includes(row)) return;
       cx.stop_propagation();
       openOverlay({ mod: "waystation-creations", kind: "popup", width: 216, height: 41,
-        props: { menu: "observation", id: row.id } });
+        props: { menu: "observation", id: row.id, waystationService: scope.authority } });
     });
     if (narrow) return item.w(36).h(28).justify_center()
       .when(Boolean(art), el => el.child(previewArt(art)))
@@ -235,7 +237,8 @@ export class ObservationSidebar {
       .text_size(11.5).line_height("16px").text_color(color).child(text);
     if (narrow) list.items_center();
     if (!scope) {
-      if (!narrow) list.child(message("Observations aren’t enabled on this device."));
+      if (!narrow) list.child(message(this.preferenceReady()
+        ? "Observations aren’t enabled on this device." : "Reading Waystation settings…"));
     } else {
       if (scope.error) {
         if (!narrow) list.child(message(scope.result ? "Couldn’t refresh observations." : "Couldn’t load observations.", t.blocked));

@@ -188,6 +188,9 @@ async function host(respond, { project = "alpha", zoom = 1, sidebarHidden = fals
     ],
     nextCommand: () => new Promise(() => {}),
     checking: () => false,
+    appHome: () => "/fixture/dashboard-profile",
+    readTextFile: async () => null, // These dashboard-only fixtures have no saved URL override.
+    writeTextFile: async () => assert.fail("the dashboard cannot write profile settings"),
     shared: key => structuredClone(shared.get(key) ?? null),
     setShared: (key, value) => { shared.set(key, structuredClone(value)); return null; },
     run: (...args) => { commands.push(args); return null; },

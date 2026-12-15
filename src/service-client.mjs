@@ -7,6 +7,7 @@ import { projectDashboardEdition, validDashboardInput, validDashboardResult } fr
 import { matchesIssueList } from "./issue-list.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 import { validProjectName } from "./project-records.mjs";
+import { validWickModel } from "./wick-model.mjs";
 
 const timeoutMs = 5000;
 const maxResponseBytes = 1024 * 1024;
@@ -16,6 +17,8 @@ const unknownCreationWrite = () => Object.assign(
   new Error("Creation write outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
 const unknownDashboardRefresh = () => Object.assign(
   new Error("Dashboard refresh outcome unknown; reconcile the request before retrying"), { code: "write_outcome_unknown" });
+const unknownSettingsWrite = () => Object.assign(
+  new Error("Settings save outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
 
 export function serviceEnvironment(options = {}, env = process.env) {
   if (options.serviceSocket !== undefined) {
@@ -164,8 +167,9 @@ function attachProjectAliases(body, header) {
 function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null, workReferences) {
   const creation = path.startsWith("/v1/creation/");
   const dashboard = path.startsWith("/v1/wick/dashboard/");
+  const settings = path.startsWith("/v1/settings/");
   const resource = issue ? "issue" : observation ? "observation" : creation ? "creation" :
-    dashboard ? "Wick dashboard" : path.startsWith("/v1/wick/") ? "Wick" : "work";
+    dashboard ? "Wick dashboard" : settings ? "settings" : path.startsWith("/v1/wick/") ? "Wick" : "work";
   return new Promise((resolveResponse, reject) => {
     let req;
     let timer;
@@ -185,7 +189,8 @@ function postService({ url }, path, body, signal, observation = false, write = f
       settle(write && attempted && !definitive && !tlsNotAuthenticated
         ? host ? new Error("Knowledge write outcome unknown; re-read before retrying") :
           issue ? new Error("Issue write outcome unknown; re-read before retrying") :
-            creation ? unknownCreationWrite() : dashboard ? unknownDashboardRefresh() : unknownObservationWrite()
+            creation ? unknownCreationWrite() : dashboard ? unknownDashboardRefresh() :
+              settings ? unknownSettingsWrite() : unknownObservationWrite()
         : host ? new Error("Knowledge service request failed") : error);
       req?.destroy();
     };
@@ -253,7 +258,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                  return;
                }
              }
-              if (write || host || observation || creation || dashboard) {
+               if (write || host || observation || creation || dashboard || settings) {
               let response;
               try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
               const known = host ? new Map([
@@ -275,11 +280,15 @@ function postService({ url }, path, body, signal, observation = false, write = f
                   [408, ["request_timeout"]], [413, ["body_too_large", "creation_history_capacity"]],
                   [415, ["json_required"]],
                   ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
-                 ]) : dashboard ? new Map([
-                  [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
-                  [404, ["project_unregistered", "project_unavailable", "not_found"]],
-                  [413, ["body_too_large"]], [415, ["json_required"]],
-                ]) : new Map([
+                  ]) : dashboard ? new Map([
+                   [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
+                   [404, ["project_unregistered", "project_unavailable", "not_found"]],
+                   [413, ["body_too_large"]], [415, ["json_required"]],
+                 ]) : settings ? new Map([
+                   [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
+                   [404, ["not_found"]], [408, ["request_timeout"]], [413, ["body_too_large"]],
+                   [415, ["json_required"]], [503, ["service_busy"]],
+                 ]) : new Map([
                  [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
                  [404, ["observation_unavailable", "project_unregistered", "project_unavailable"]], [409, ["revision_conflict"]],
                  [408, ["request_timeout"]], [413, ["body_too_large"]], [415, ["json_required"]],
@@ -293,7 +302,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                const conflict = observation && res.statusCode === 409 && (rejected || !write);
                const error = new Error(conflict ? "Revision conflict: observation has changed"
                  : `Service ${resource} request failed (HTTP ${res.statusCode}${rejected && (write || creation) ? `: ${response.error}` : ""})`);
-                if (rejected && (observation || creation || dashboard)) error.code = response.error;
+                 if (rejected && (observation || creation || dashboard || settings)) error.code = response.error;
                fail(error, rejected);
                return;
              }
@@ -1006,6 +1015,18 @@ export async function serviceWick(operation, { project, repository, expectedProj
     answer: result.answer === null ? null : projectFields(result.answer, answerFields),
     ...(hasDate ? { latestIssueCreatedAt: date } : {}),
   };
+}
+
+export async function serviceSettings(operation, input, env = process.env) {
+  const write = operation === "update";
+  if ((!write && operation !== "get") || !exactKeys(input, write ? ["wickModel"] : []) ||
+      (write && typeof input.wickModel !== "string")) throw new Error("Invalid settings request");
+  const result = await postService(serviceConfig(env), `/v1/settings/${operation}`, input, undefined, false, write);
+  if (!exactKeys(result, ["wickModel", "canWrite"]) || !validWickModel(result.wickModel) ||
+      typeof result.canWrite !== "boolean" || (write && (!result.canWrite || result.wickModel !== input.wickModel))) {
+    throw write ? unknownSettingsWrite() : new Error("Invalid settings response");
+  }
+  return result;
 }
 
 export async function serviceDashboard(operation, input, env = process.env) {
