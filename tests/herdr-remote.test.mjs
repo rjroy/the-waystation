@@ -653,6 +653,14 @@ test("HCR-06: rejects a terminal inventory with an unrecognized shape before pub
   assert.ok(!f.events().some(item => item.event === "layout-write"));
 });
 
+test("HCR-06: tracks the native Herdr terminal address even when its pane survives", (t) => {
+  const f = fixture(t);
+  const plan = planChanges(f);
+  succeeded(f.apply(plan.digest), "apply with native terminal records");
+  f.setFault("pane-terminal-replaced");
+  rejected(f.verify(plan.receipt), "verify after a terminal was replaced in the same pane");
+});
+
 test("HCR-06: detects the disappearance of a live hc terminal address even when the count is unchanged", (t) => {
   const f = fixture(t);
   const plan = planChanges(f);

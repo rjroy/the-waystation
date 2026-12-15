@@ -402,7 +402,7 @@ function topologyIds(topology) {
       insist(identifier(tab?.id) && Array.isArray(tab.terminals), "Unrecognized native Herdr tab.");
       tabs.push(tab.id);
       for (const terminal of tab.terminals) {
-        const id = typeof terminal === "string" ? terminal : terminal?.id ?? terminal?.address;
+        const id = typeof terminal === "string" ? terminal : terminal?.id ?? terminal?.address ?? terminal?.terminal;
         insist(identifier(id), "Unrecognized native Herdr terminal.");
         terminals.push(id);
       }
