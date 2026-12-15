@@ -1,45 +1,26 @@
-import { requireServiceConfig, serviceEnvironment, serviceObservation } from "./service-client.mjs";
+import { literalValue, readOperation, readOptions, UsageError } from "./cli-args.mjs";
+import {
+  parseServiceOrigin, projectSlug, requireServiceConfig, revision, serviceEnvironment, serviceObservation,
+} from "./service-client.mjs";
+import { issueIdPattern } from "./store-init.mjs";
 
-function invalid(message) {
-  throw new Error(`Invalid observation ${message}`);
-}
-
-function text(value) {
-  if (typeof value !== "string" || !value.trim() || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value)) {
-    invalid("text; expected a nonblank single line without control characters");
+function parseObservationArgs(args) {
+  const slug = [projectSlug, "a lowercase project slug other than global"];
+  const prefix = "Invalid observation command or options: ";
+  const common = {
+    "--format": [(value) => value === "summary", "summary"],
+    "--service-url": null,
+    "--service-project": slug,
+  };
+  let offset = 0;
+  while (Object.hasOwn(common, args[offset])) offset += 2;
+  const options = readOptions(args.slice(0, offset), common, [], prefix);
+  const serviceUrl = options.get("--service-url");
+  const serviceProject = options.get("--service-project");
+  if ((serviceUrl === undefined) !== (serviceProject === undefined)) {
+    throw new UsageError(`${prefix}--service-url and --service-project are required together`);
   }
-  return value;
-}
-
-export async function runObservation(args) {
-  let summary = false;
-  const options = new Map();
-  while (["--format", "--service-url", "--service-project"].includes(args[0])) {
-    const [flag, value] = args;
-    if (options.has(flag) || typeof value !== "string" || value.startsWith("--")) invalid("option");
-    options.set(flag, value);
-    args = args.slice(2);
-  }
-  if (options.has("--format")) {
-    if (options.get("--format") !== "summary") invalid("format; expected summary");
-    summary = true;
-  }
-  const hasUrl = options.has("--service-url");
-  const hasProject = options.has("--service-project");
-  if (hasUrl !== hasProject) invalid("service options; --service-url and --service-project are required together");
-  let env = process.env;
-  if (hasUrl) {
-    const serviceUrl = options.get("--service-url");
-    const project = options.get("--service-project");
-    if (env.WAYSTATION_SOCKET !== undefined || env.WAYSTATION_MODE === "local" ||
-        (env.WAYSTATION_URL !== undefined && env.WAYSTATION_URL !== serviceUrl) ||
-        (env.WAYSTATION_PROJECT !== undefined && env.WAYSTATION_PROJECT !== project)) {
-      invalid("service options conflict with the environment");
-    }
-    env = serviceEnvironment({ serviceUrl, project }, env);
-  }
-  const [operation, ...operationOptions] = args;
-  const required = {
+  const operations = {
     projects: [],
     overview: [],
     list: ["--project"],
@@ -47,32 +28,49 @@ export async function runObservation(args) {
     create: ["--project", "--text"],
     patch: ["--project", "--id", "--revision"],
   };
-  if (!Object.hasOwn(required, operation) || operationOptions.length % 2 !== 0) invalid("command or options");
-  const allowed = new Set([...required[operation], ...(operation === "patch" ? ["--text", "--status"] : [])]);
-  const flags = new Map();
-  for (let i = 0; i < operationOptions.length; i += 2) {
-    const [flag, value] = operationOptions.slice(i, i + 2);
-    if (!allowed.has(flag) || flags.has(flag)) invalid("option");
-    flags.set(flag, value);
+  const [operation, operationOptions] = readOperation(args.slice(offset), "observation", Object.keys(operations), prefix);
+  const values = {
+    "--project": slug,
+    "--id": [(value) => issueIdPattern.test(value), "an observation ID such as alpha-001 or alpha-001.2"],
+    "--revision": [revision, "64 lowercase hexadecimal digits"],
+    "--text": literalValue,
+    "--status": [(value) => ["open", "closed"].includes(value), "open or closed"],
+  };
+  const required = operations[operation];
+  const allowed = operation === "patch" ? [...required, "--text", "--status"] : required;
+  const flags = readOptions(operationOptions, Object.fromEntries(allowed.map((flag) => [flag, values[flag]])), required, prefix);
+  const text = flags.get("--text");
+  if (text !== undefined && (!text.trim() || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(text))) {
+    throw new UsageError(`${prefix}Invalid value for --text; expected a nonblank single line without control characters`);
   }
-  if (required[operation].some((flag) => !flags.has(flag))) invalid("missing option");
   if (operation === "patch" && !flags.has("--text") && !flags.has("--status")) {
-    invalid("patch; specify --text or --status");
+    throw new UsageError(`${prefix}patch requires --text, --status, or both`);
   }
-  if (flags.has("--text")) text(flags.get("--text"));
-  if (flags.has("--status") && !["open", "closed"].includes(flags.get("--status"))) invalid("status");
+  if (serviceUrl !== undefined) {
+    try { parseServiceOrigin(serviceUrl, "--service-url"); }
+    catch (cause) { throw new UsageError(`${prefix}${cause.message}`, { cause }); }
+  }
+  const input = Object.fromEntries([...flags].map(([flag, value]) => [flag.slice(2), value]));
+  return { operation, input, summary: options.has("--format"), serviceUrl, serviceProject };
+}
+
+export async function runObservation(args) {
+  const { operation, input, summary, serviceUrl, serviceProject } = parseObservationArgs(args);
+  let env = process.env;
+  if (serviceUrl !== undefined) {
+    if (env.WAYSTATION_SOCKET !== undefined || env.WAYSTATION_MODE === "local" ||
+        (env.WAYSTATION_URL !== undefined && env.WAYSTATION_URL !== serviceUrl) ||
+        (env.WAYSTATION_PROJECT !== undefined && env.WAYSTATION_PROJECT !== serviceProject)) {
+      throw new Error("Observation --service-url or --service-project conflicts with the service environment");
+    }
+    env = serviceEnvironment({ serviceUrl, project: serviceProject }, env);
+  }
 
   requireServiceConfig(env);
-  const project = flags.get("--project");
+  const { project } = input;
   let result;
   try {
-    result = await serviceObservation(operation, {
-      ...(project === undefined ? {} : { project }),
-      ...(flags.has("--id") ? { id: flags.get("--id") } : {}),
-      ...(flags.has("--revision") ? { revision: flags.get("--revision") } : {}),
-      ...(flags.has("--text") ? { text: flags.get("--text") } : {}),
-      ...(flags.has("--status") ? { status: flags.get("--status") } : {}),
-    }, env);
+    result = await serviceObservation(operation, input, env);
   } catch (error) {
     if (error?.code === "project_unavailable" && project !== undefined && env.WAYSTATION_PROJECT !== project) {
       throw new Error("The requested observation project does not match WAYSTATION_PROJECT.", { cause: error });

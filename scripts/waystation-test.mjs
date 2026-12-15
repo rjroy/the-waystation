@@ -35,6 +35,7 @@ const tests = [
   "tests/wick-dashboard-daemon.test.mjs",
   "tests/wick-dashboard-adapter.test.mjs",
   "tests/wick-dashboard-packaging.test.mjs",
+  "tests/waystation-cli-help.test.mjs",
   "tests/issue-cli.test.mjs",
   "tests/observation-cli.test.mjs",
   "tests/observation-cli-service.test.mjs",

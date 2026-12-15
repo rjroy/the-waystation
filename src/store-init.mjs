@@ -6,6 +6,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
+import { literalValue, readOptions, readPositionals, UsageError } from "./cli-args.mjs";
 import { parseWorkerRoster } from "./knowledge-authority.mjs";
 import { knowledgeJournalPath, recoverKnowledgeJournal } from "./knowledge-transaction.mjs";
 import { repositoryForGitDirectory } from "./github-repository.mjs";
@@ -379,11 +380,11 @@ export function commitProjectRename(store, oldId, newId, changes, name) {
 
 function normalizeSlug(value) {
   if (!/^[A-Za-z0-9]{1,252}(?![\s\S])/.test(value)) {
-    fail("Invalid project slug; use 1 to 252 ASCII letters and digits");
+    throw new UsageError("Invalid project slug; use 1 to 252 ASCII letters and digits");
   }
   const slug = value.toLowerCase();
   if (slug === "global") {
-    fail("Invalid or reserved project slug; use ASCII letters and digits, excluding global");
+    throw new UsageError("Invalid or reserved project slug; use ASCII letters and digits, excluding global");
   }
   return slug;
 }
@@ -430,10 +431,8 @@ function recoverRegistrationTemps(store) {
   syncDirectory(projects);
 }
 
-function register(store, slugInput, repo, name) {
+function register(store, slug, repo, name) {
   validateControlRecords(store);
-  const slug = normalizeSlug(slugInput);
-  if (name !== undefined) assertProjectName(name);
   const projects = join(store, "projects");
   const records = readProjects(projects);
   if (resolveProjectId(records, slug)) fail(`Project ID already registered or reserved: ${slug}`);
@@ -458,14 +457,15 @@ function register(store, slugInput, repo, name) {
 }
 
 function assertProjectName(name) {
-  if (!validProjectName(name)) fail("Invalid project display name; use 1 to 256 bytes of nonblank text without control characters");
+  if (!validProjectName(name)) {
+    throw new UsageError("Invalid project display name; use 1 to 256 bytes of nonblank text without control characters");
+  }
 }
 
 function setProjectName(store, slugInput, name) {
-  assertProjectName(name);
   validateControlRecords(store);
   const projects = join(store, "projects");
-  const slug = resolveProjectId(readProjects(projects), normalizeSlug(slugInput));
+  const slug = resolveProjectId(readProjects(projects), slugInput);
   if (!slug) fail(`Project is not registered: ${slugInput}`);
   const path = `projects/${slug}.md`;
   const before = currentBytes(join(store, path));
@@ -484,7 +484,7 @@ function refreshRepository(store, slugInput) {
   validateControlRecords(store);
   const projects = join(store, "projects");
   const records = readProjects(projects);
-  const slug = resolveProjectId(records, normalizeSlug(slugInput));
+  const slug = resolveProjectId(records, slugInput);
   const record = records.find((item) => item.slug === slug);
   if (!record) fail("Project is not registered");
   const github = repositoryForGitDirectory(record.common);
@@ -503,38 +503,44 @@ function refreshRepository(store, slugInput) {
 
 import { setupProjects } from "./agents-setup.mjs";
 
-export const adminUsage = "Usage: waystation init | waystation register <id> <repository> [--name <display-name>] | " +
-  "waystation set-project-name <id> <display-name> | waystation rename-project <old-id> <new-id> [--name <display-name>] | " +
-  "waystation refresh-repository <id> | waystation setup";
+export function parseAdminCommand(command, args) {
+  const names = {
+    init: [], setup: [], register: ["project ID", "repository path"],
+    "set-project-name": ["project ID", "project display name"],
+    "rename-project": ["old project ID", "new project ID"],
+    "refresh-repository": ["project ID"],
+  };
+  if (!Object.hasOwn(names, command)) {
+    const kind = command.startsWith("-") ? "option" : "command";
+    throw new UsageError(`Unknown ${kind}: ${JSON.stringify(command)}`);
+  }
+  const [values, remaining] = readPositionals(args, names[command], { literalLast: command === "set-project-name" });
+  const takesName = command === "register" || command === "rename-project";
+  const options = readOptions(remaining, takesName ? { "--name": literalValue } : {});
+  const name = command === "set-project-name" ? values[1] : options.get("--name");
+  if (name !== undefined) assertProjectName(name);
+  const slug = values.length ? normalizeSlug(values[0]) : undefined;
+  if (command === "register" && !values[1].trim()) throw new UsageError("Repository path must not be empty");
+  const newSlug = command === "rename-project" ? normalizeSlug(values[1]) : undefined;
+  if (newSlug !== undefined && newSlug === slug) throw new UsageError("New project ID must differ from the old project ID");
+  return { command, slug, newSlug, name, repository: command === "register" ? values[1] : undefined };
+}
 
-function parseArgs(args) {
+function administrativeStore() {
   const configured = process.env.WAYSTATION_STORE;
   if (!configured || !isAbsolute(configured)) fail("WAYSTATION_STORE must be an absolute data directory");
   const requested = resolve(configured);
   const parent = realpathSync(dirname(requested));
-  const store = join(parent, basename(requested));
-  const [command, ...rest] = args;
-  if (!((command === "init" && rest.length === 0) ||
-      (["register", "rename-project"].includes(command) && (rest.length === 2 || (rest.length === 4 && rest[2] === "--name"))) ||
-      (command === "set-project-name" && rest.length === 2) ||
-      (command === "setup" && rest.length === 0) || (command === "refresh-repository" && rest.length === 1))) {
-    fail(adminUsage);
-  }
-  return { store, parent, command, rest };
+  return join(parent, basename(requested));
 }
 
-export function runLocked(args) {
-  const { store, command, rest } = parseArgs(args);
+function runLocked(store, { command, slug, newSlug, repository, name }) {
   if (command === "init") init(store);
   else if (command === "setup") setupProjects(store);
-  else if (command === "refresh-repository") refreshRepository(store, rest[0]);
-  else if (command === "set-project-name") setProjectName(store, rest[0], rest[1]);
-  else if (command === "rename-project") {
-    const name = rest[3];
-    if (name !== undefined) assertProjectName(name);
-    renameProjectLocked(store, normalizeSlug(rest[0]), normalizeSlug(rest[1]), name);
-  }
-  else register(store, rest[0], rest[1], rest[3]);
+  else if (command === "refresh-repository") refreshRepository(store, slug);
+  else if (command === "set-project-name") setProjectName(store, slug, name);
+  else if (command === "rename-project") renameProjectLocked(store, slug, newSlug, name);
+  else register(store, slug, repository, name);
 }
 
 // An optional inherited fd must remain open for the entire outer operation.
@@ -573,7 +579,7 @@ export function withStoreLockTimeout(store, action, timeoutSeconds) {
   return acquireStoreLock(store, action, undefined, timeoutSeconds);
 }
 
-export function run(args) {
-  const { store } = parseArgs(args);
-  withStoreLock(store, () => runLocked(args));
+export function runAdmin(command) {
+  const store = administrativeStore();
+  withStoreLock(store, () => runLocked(store, command));
 }
