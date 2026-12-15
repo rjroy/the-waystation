@@ -228,13 +228,13 @@ Saving does not start a run, enable generation, or alter existing output.
    latest eligible edition.
    Use **Refresh** to request a new one without waiting for the current
    edition to go stale. **Refresh** is disabled when generation is off.
-3. Choose **Replay edition**, enter the UTC date from **Published**, not
-   **As of**, in `YYYY-MM-DD` format, then select **Find**. Choose the exact
-   edition from the results by timestamp and ID. Replay shows the original
-   capture time, scope, text, and chart values. A pinned layout can replay
-   only that project's archive. Replay does not refresh or call the model,
-   even if you reselect the tab. Select **Return to live** to load the latest
-   eligible edition and resume live updates.
+3. Choose **Replay edition** to see up to ten editions from the past seven
+   days in the current scope, newest first. Select an edition by its UTC
+   publication time. Replay shows the original capture time, scope, text,
+   and chart values. A pinned layout can replay only that project's archive.
+   Replay does not refresh or call the model, even if you reselect the tab.
+   Select **Return to live** to load the latest eligible edition, even
+   when it is older than seven days, and resume live updates.
 
 The standard layout mounts a second instance of `wick-dashboard` in the
 visible 8 px `work-bottom` spacer to detect when you return to the tab.

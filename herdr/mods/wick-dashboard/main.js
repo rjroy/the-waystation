@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "crypto";
 import { View, div } from "gpui-kit";
-import { Button, Input, InputState, ScrollHandle, h_flex, v_flex } from "gpui-base";
+import { Button, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, layout, panes, props, readTextFile, settings, setShared, shared, spaces, theme, window } from "herdr";
 
 const MOD = "wick-dashboard";
@@ -52,12 +52,6 @@ const serviceKey = service => createHash("sha256")
   .update(JSON.stringify([service.command, service.args, service.url, service.project ?? null])).digest("hex");
 const projectSlug = value => typeof value === "string" && /^[a-z0-9]+(?![\s\S])/.test(value) && value !== "global";
 const issueId = value => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*(?![\s\S])/.test(value);
-
-function dateOnly(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const time = Date.parse(`${value}T00:00:00Z`);
-  return Number.isFinite(time) && utc(time).slice(0, 10) === value;
-}
 
 function check(value) {
   if (!value) throw new Error("Invalid dashboard reply");
@@ -597,7 +591,6 @@ export default class WickDashboard extends View {
       this.status = null;
       if (this.mode === "replay") {
         this.replay = {};
-        this.input?.set_value("");
         if (service) this.saveReplay();
       }
       cx.notify();
@@ -622,9 +615,15 @@ export default class WickDashboard extends View {
     if (this.resume) {
       const resume = this.resume;
       this.resume = null;
-      if (this.mode === "live" && resume.verifying) this.read(cx, null, true);
-      else if (this.mode === "live") this.start(cx, (job, cx) => this.reconcile(job, cx, resume));
-      else cx.notify();
+      if (this.mode === "live") {
+        if (resume.verifying) this.read(cx, null, true);
+        else this.start(cx, (job, cx) => this.reconcile(job, cx, resume));
+        return;
+      }
+      cx.notify();
+    }
+    if (this.mode === "replay") {
+      if (!this.edition && !this.replay.entries && !this.replay.error) this.findArchive(cx);
       return;
     }
     if (this.paintTicket?.generation === this.generation && this.paintSeen === this.paintTicket) {
@@ -843,12 +842,6 @@ export default class WickDashboard extends View {
     cx.notify();
   }
 
-  replayInput() {
-    if (this.input) return;
-    this.input = InputState.new({ placeholder: "YYYY-MM-DD" });
-    this.input.on("submit", (_event, cx) => this.findArchive(cx));
-  }
-
   forgetReplay() {
     if (this.replayKey) localStorage.setItem(this.replayKey, "");
   }
@@ -860,15 +853,13 @@ export default class WickDashboard extends View {
     this.mode = "replay";
     this.replay = {};
     this.status = null;
-    this.replayInput();
-    this.input.set_value("");
     this.saveReplay();
-    cx.notify();
+    this.findArchive(cx);
   }
 
   saveReplay() {
-    const { date, editionId } = this.replay;
-    localStorage.setItem(this.replayKey, JSON.stringify({ service: serviceKey(this.service), date, editionId }));
+    const { editionId } = this.replay;
+    localStorage.setItem(this.replayKey, JSON.stringify({ service: serviceKey(this.service), editionId }));
   }
 
   restoreReplay(cx) {
@@ -877,46 +868,35 @@ export default class WickDashboard extends View {
     if (typeof stored?.service !== "string") return false;
     this.mode = "replay";
     this.replay = {};
-    this.replayInput();
-    if (stored.service === serviceKey(this.service) && dateOnly(stored.date) && uuid(stored.editionId)) {
-      this.input.set_value(stored.date);
-      this.readArchive(cx, stored.date, stored.editionId);
-    }
-    else cx.notify();
+    if (stored.service === serviceKey(this.service) && uuid(stored.editionId)) this.readArchive(cx, stored.editionId);
+    else this.findArchive(cx);
     return true;
   }
 
   findArchive(cx) {
     if (!this.mayAct() || this.mode !== "replay" || this.job) return;
-    const date = this.input.value().trim();
-    if (!dateOnly(date)) {
-      this.replay.error = "Enter a UTC date as YYYY-MM-DD.";
-      cx.notify();
-      return;
-    }
-    this.clearEdition();
-    this.replay = { date };
-    this.saveReplay();
+    this.replay = {};
     this.start(cx, async job => {
-      const reply = await this.ask(job, "history", { date });
-      check(Array.isArray(reply.editions) && reply.editions.every(entry =>
-        uuid(entry?.id) && stamp(entry.publishedAt) && utc(entry.publishedAt).slice(0, 10) === date) &&
-        new Set(reply.editions.map(entry => entry.id)).size === reply.editions.length);
-      if (this.current(job)) this.replay = { date, entries: reply.editions };
+      const { editions } = await this.ask(job, "history", {});
+      check(Array.isArray(editions) && editions.length <= 10 && editions.every((entry, index) =>
+        uuid(entry?.id) && stamp(entry.publishedAt) &&
+        (index === 0 || editions[index - 1].publishedAt >= entry.publishedAt)) &&
+        new Set(editions.map(entry => entry.id)).size === editions.length);
+      if (this.current(job)) this.replay = { entries: editions };
     });
     cx.notify();
   }
 
-  readArchive(cx, date, editionId) {
+  readArchive(cx, editionId, publishedAt) {
     if (!this.mayAct() || this.mode !== "replay" || this.job) return;
     this.replay.error = null;
     this.start(cx, async job => {
       const reply = await this.ask(job, "edition", { editionId });
       const edition = validateEdition(reply.edition, reply.scope, true);
-      check(edition.id === editionId && utc(edition.publishedAt).slice(0, 10) === date);
+      check(edition.id === editionId && (publishedAt === undefined || edition.publishedAt === publishedAt));
       if (!this.current(job)) return;
       this.edition = edition;
-      this.replay = { date, editionId };
+      this.replay = { editionId };
       this.saveReplay();
       this.scrollTop();
     });
@@ -988,26 +968,28 @@ export default class WickDashboard extends View {
   }
 
   renderArchive(t, generation) {
-    const { date, entries, error } = this.replay;
-    const searching = Boolean(this.job);
-    const panel = v_flex().gap(8)
-      .child(copy("Find an edition by its UTC publication date, then choose the exact edition ID.", 14, t.muted))
-      .child(h_flex().gap(5).flex_wrap().items_center()
-        .child(Input.new(this.input).min_w(115).w(142).h(27).disabled(searching).accessibility_label("UTC date"))
-        .child(button(t, "wick-find", "Find", cx => {
-          if (this.mayAct(generation)) this.findArchive(cx);
-        }, { disabled: searching })));
+    const { entries, error } = this.replay;
+    const reading = Boolean(this.job);
+    const panel = v_flex().gap(8);
     if (error) panel.child(copy(error, 14, t.muted));
-    else if (searching) panel.child(copy("Reading archive…", 14, t.muted));
-    if (entries?.length === 0) panel.child(copy("No editions published on that UTC date.", 14, t.muted));
+    else if (reading) panel.child(copy("Reading archive…", 14, t.muted));
+    if (error && !entries) {
+      panel.child(button(t, "wick-retry-history", "Load recent editions", cx => {
+        if (this.mayAct(generation)) this.findArchive(cx);
+      }));
+    }
+    if (entries?.length === 0) {
+      panel.child(copy("No recent editions were published in the past seven days.", 14, t.muted));
+    }
     for (const entry of entries ?? []) {
+      const published = clockLabel(entry.publishedAt);
       panel.child(Button.new(`wick-replay-${entry.id}`).flex().flex_col().items_start().min_w(0)
         .p(4).border(1).border_color("#00000000").hover(s => s.bg(t.hover)).focus(s => s.border_color(t.accent))
-        .disabled(searching).tab_stop(!searching).accessibility_label(`Replay edition ${entry.id}`)
-        .child(copy(clockLabel(entry.publishedAt), 13).font_semibold())
+        .disabled(reading).tab_stop(!reading).accessibility_label(`Replay edition published ${published}`)
+        .child(copy(published, 13).font_semibold())
         .child(copy(entry.id, 12, t.muted))
         .on_click((_event, cx) => {
-          if (this.mayAct(generation)) this.readArchive(cx, date, entry.id);
+          if (this.mayAct(generation)) this.readArchive(cx, entry.id, entry.publishedAt);
         }));
     }
     return panel;
@@ -1102,7 +1084,6 @@ export default class WickDashboard extends View {
     if (copies?.size === 0) dashboardCopies.delete(this.tab);
     this.visitTimer?.cancel();
     this.cancelJob();
-    this.input?.release();
     this.scrollFocus.release?.();
     this.scroll.release?.();
   }
