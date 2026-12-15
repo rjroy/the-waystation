@@ -19,7 +19,9 @@ if (command === "status") {
 } else if (command === "ls") {
   appendFileSync(journal, `${JSON.stringify({ event: "topology", published })}\n`);
   emit({ spaces: [{ id: "space-1", name: "Fixture", folder: null, machine: "test-desktop",
-    active: true, tabs: [{ id: "tab-1", name: "Work", active: true, settled: true, terminals: [] }] }], recent: [] });
+    active: true, tabs: [{ id: "tab-1", name: "Work", active: true, settled: true, terminals: [
+      { terminal: fault === "pane-terminal-replaced" ? "remote/t2" : "remote/t1", pane: "remote/p1" },
+    ] }] }], recent: [] });
 } else if (command === "check") {
   const path = args.find(arg => isAbsolute(arg) && existsSync(resolve(arg, "mod.json")));
   if (!path) throw new Error(`Expected herdr-app check <mod-dir>: ${JSON.stringify(args)}`);
