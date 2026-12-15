@@ -247,7 +247,8 @@ function squareSvg(source) {
     at = end.lastIndex;
   }
   if (!viewport || stack.length || !drawable || unresolvedReferences.size) return false;
-  const artwork = kept + xml.slice(keepFrom);
+  // Match XML line ending normalization so equivalent checkouts share a cache asset.
+  const artwork = (kept + xml.slice(keepFrom)).replace(/\r\n?/g, "\n");
   // The native image loader uses the source's aspect ratio for its raster.
   // A square outer viewport contains the artwork without forcing
   // its own viewBox (or nondefault preserveAspectRatio) to stretch.

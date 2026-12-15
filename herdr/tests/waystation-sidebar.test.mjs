@@ -4265,6 +4265,54 @@ test("Cached project icons are reused across sidebar views without additional di
   h.assertCacheOnly();
 });
 
+test("Cached project icons distinguish artwork, not SVG line endings, across machines", async t => {
+  const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+  const remoteCheckout = { ...repo, systemId: remote.id, folder: "/remote/orchard" };
+  for (const [name, remoteArt, sameArt] of [
+    ["LF and CRLF share one asset and project icon", orchardIcon.replaceAll("\n", "\r\n"), true],
+    ["different art keeps per-checkout assets but suppresses the project icon",
+      orchardIcon.replace("#d16c31", "#30834f"), false],
+  ]) {
+    await t.test(name, async () => {
+      const h = await cachedIconViews();
+      const files = new Map();
+      const creation = await creationsHost({
+        checkouts: [repo, remoteCheckout], remote: [remote], shared: h.shared,
+        layoutOptions: { space_marks: "icon" },
+        identifyCheckout({ folder, machine, systemId }) {
+          const checkout = machine === null ? repo : machine === remote.name ? remoteCheckout : null;
+          return checkout && folder === checkout.folder && systemId === checkout.systemId
+            ? serviceResult({ project: checkout.project, root: checkout.folder })
+            : serviceError("unregistered", "This directory is not a registered checkout.");
+        },
+        readTextFile(path, options) {
+          const machine = options?.on ?? null;
+          if (machine === null && path === orchardIconPath) return orchardIcon;
+          if (machine === remote.name && path === `${remoteCheckout.folder}/.waystation/icon.svg`) return remoteArt;
+          return files.get(path) ?? null;
+        },
+        writeTextFile(path, value, expected) {
+          if ((files.get(path) ?? null) !== expected) throw new Error("The asset was already staged");
+          files.set(path, value);
+        },
+      });
+      const tree = await visit(creation, 2);
+      const local = stagedMark({ files }, closedProjectRow(tree, repo));
+      const other = stagedMark({ files }, closedProjectRow(tree, remoteCheckout));
+      if (sameArt) {
+        assert.equal(other.path, local.path);
+        assert.ok(other.content.includes(orchardIcon), "the shared asset retains the artwork with LF line endings");
+        assert.equal(files.size, 1);
+      } else {
+        assert.notEqual(other.path, local.path);
+        assert.ok(other.content.includes(remoteArt));
+      }
+      assertPreviewIcons(cachedIconRows(h.panels), sameArt ? local.path : null);
+      h.assertCacheOnly();
+    });
+  }
+});
+
 test("Cached project icons stay unused in Color and Letter and clear after Creations loses the source", async () => {
   const h = await cachedIconViews();
   const path = await h.learn();
