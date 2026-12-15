@@ -16,6 +16,7 @@ import { projectRecords } from "./work-query.mjs";
 
 const minute = 60_000;
 const archiveLifetime = 7 * 24 * 60 * minute;
+const recentHistoryLimit = 10;
 const pruneBatch = 64;
 const maxBytes = 1024 * 1024;
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -515,7 +516,9 @@ function pruneArchive(store, request) {
   }, 1);
 }
 
-function replay(view, input, entry, time) {
+function replay(view, operation, input, entry, time) {
+  const recent = operation === "history" && input.date === undefined;
+  const cutoff = time - archiveLifetime;
   const editions = [];
   const seen = new Set();
   for (let id = entry?.id; id; ) {
@@ -525,8 +528,16 @@ function replay(view, input, entry, time) {
     if (id === entry.id && (edition.runId !== entry.runId || edition.publishedAt !== entry.publishedAt)) invalid();
     const next = previous(entry, edition);
     if (seen.has(next)) invalid();
-    // Another listener may have published since our last maintenance sweep.
-    if (id === entry.id || edition.publishedAt >= time - archiveLifetime) {
+    if (recent) {
+      // The retained head can be older than the window, and commit order
+      // need not match timestamp order if the clock moves backward.
+      if (edition.publishedAt >= cutoff && edition.publishedAt <= time) {
+        editions.push({ id, publishedAt: edition.publishedAt });
+        editions.sort((a, b) => b.publishedAt - a.publishedAt);
+        if (editions.length > recentHistoryLimit) editions.pop();
+      }
+    } else if (id === entry.id || edition.publishedAt >= cutoff) {
+      // Keep the retained head available to dated lookup and exact replay.
       if (id === input.editionId) {
         validateEdition(edition);
         return result(view, { edition });
@@ -537,7 +548,7 @@ function replay(view, input, entry, time) {
     }
     id = next;
   }
-  return input.date ? result(view, { editions }) : { status: 404, body: { error: "edition_unavailable" } };
+  return operation === "history" ? result(view, { editions }) : { status: 404, body: { error: "edition_unavailable" } };
 }
 
 function loadState(dir) {
@@ -812,7 +823,7 @@ export function dashboardOperation(store, operation, request) {
   for (let attempt = 0; attempt < 2; attempt++) {
     let answer;
     let failure;
-    try { answer = replay(response.view, request.input, current, response.time); }
+    try { answer = replay(response.view, operation, request.input, current, response.time); }
     catch (error) { failure = error; }
     const recheck = withStoreLockTimeout(store, () => {
       if (resolveView(store, request.input.project)?.key !== response.view.key) return missing;

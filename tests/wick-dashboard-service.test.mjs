@@ -472,6 +472,59 @@ async function assertReplays(service, scope, saved) {
   assert.deepEqual(edition.document, saved.document);
 }
 
+test("recent dashboard history is scoped, bounded to ten, and includes the exact seven-day cutoff",
+  { timeout: 60_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const service = await f.start(({ evidence }) =>
+      document(`Saved briefing ${f.calls.length}.`, evidence.projects[0].project));
+    const olderLatest = await publish(service, "recent-history-older-latest", beta);
+    f.advance(2 * minute);
+    await publish(service, "recent-history-before-cutoff", alpha);
+    f.advance(2 * minute);
+    const atCutoff = await publish(service, "recent-history-at-cutoff", alpha);
+    const newerAge = 24 * 60 * minute;
+    f.advance(newerAge);
+    const newer = await publish(service, "recent-history-another-day", alpha);
+    f.advance(sevenDays - newerAge);
+
+    const summaries = (editions) => editions.map(({ id, publishedAt }) => ({ id, publishedAt }));
+    const beforeReads = f.calls.length;
+    const history = () => service.ok("history", alpha);
+    assert.deepEqual(await history(), {
+      scope: { project: "alpha", projects: ["alpha"] },
+      editions: summaries([newer, atCutoff]),
+    });
+    assert.deepEqual(await service.ok("history", beta), {
+      scope: { project: "beta", projects: ["beta"] }, editions: [],
+    });
+    assert.deepEqual(await service.ok("history"), {
+      scope: { project: null, projects: ["alpha", "beta"] }, editions: [],
+    });
+    assert.deepEqual((await service.latest(beta)).edition, olderLatest);
+    await assertReplays(service, beta, olderLatest);
+    f.advance(1);
+    assert.deepEqual((await history()).editions, summaries([newer]));
+    assert.equal(f.calls.length, beforeReads, "recent history and exact reads never start inference");
+
+    f.advance(2 * minute);
+    const otherScope = await publish(service, "recent-history-other-scope", beta);
+    f.advance(2 * minute);
+    const portfolioEdition = await publish(service, "recent-history-portfolio", {});
+    const newest = [];
+    for (let index = 0; index < 10; index++) {
+      f.advance(2 * minute);
+      newest.unshift(await publish(service, `recent-history-same-day-${index}`, alpha));
+    }
+    const beforeCappedRead = f.calls.length;
+    assert.deepEqual((await history()).editions, summaries(newest));
+    assert.deepEqual((await service.ok("history", beta)).editions, summaries([otherScope]));
+    assert.deepEqual((await service.ok("history")).editions, summaries([portfolioEdition]));
+    await assertReplays(service, alpha, newest.at(-1));
+    await assertReplays(service, alpha, newer);
+    assert.ok(existsSync(bundlePath(f, newer)), "the list limit does not delete the eleventh edition");
+    assert.equal(f.calls.length, beforeCappedRead);
+  });
+
 test("standalone pruning an empty approved dashboard archive does not create a retention cursor", (t) => {
   const f = fixture(t, ["alpha"], { dedicatedStoreCheckout: true });
   mkdirSync(join(f.store, "dashboard"), { mode: 0o700 });

@@ -35,7 +35,9 @@ function validRequest(operation, input) {
     case "wait": return only("runId") && uuid(input.runId);
     case "edition": return only("editionId") && uuid(input.editionId);
     case "history": {
-      if (!only("date") || typeof input.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) return false;
+      if (!only("date")) return false;
+      if (!Object.hasOwn(input, "date")) return true;
+      if (typeof input.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) return false;
       const date = new Date(`${input.date}T00:00:00Z`);
       return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === input.date;
     }

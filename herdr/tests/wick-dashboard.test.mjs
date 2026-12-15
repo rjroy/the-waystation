@@ -351,18 +351,9 @@ async function host(respond, { project = "alpha", zoom = 1, sidebarHidden = fals
     return handles[0];
   }
 
-  function type(value, submitButton) {
-    const inputs = elements(tree).filter(node => node.input && !node.attributes.get("disabled"));
-    assert.equal(inputs.length, 1, "the replay step exposes one input");
-    const { input } = inputs[0];
-    input.type(value);
-    frame();
-    if (!input.submit()) click(submitButton);
-  }
-
   frame();
   return {
-    calls, commands, step, until, action, click, scroll, type, configure,
+    calls, commands, step, until, action, click, scroll, configure,
     frames: () => ({ ...frames }),
     recurringTimers: () => [...timers].filter(timer => timer.repeat).length,
     render: () => tree, painted: () => painted,
@@ -763,7 +754,7 @@ test("Wick Dashboard can retry verification after a transport failure even if up
   assert.ok(!h.action(/^Refresh$/i), "the reconfirmed unavailable state disables generation again");
 });
 
-test("Wick Dashboard replays an exact archived edition by UTC day without refreshing, including on reselect", async () => {
+test("Wick Dashboard lists recent editions without date entry and replays the chosen same-day edition", async () => {
   const archived = edition(21, original, "The old orchard names belong to this archived briefing.", [
     paragraph("Original first block."), bars, paragraph("Original last block."),
   ], counts);
@@ -773,12 +764,13 @@ test("Wick Dashboard replays an exact archived edition by UTC day without refres
     [ref]: { tool: "wick_dashboard_read", project: "oldalpha", path: "docs/handoff.txt", excerpt: "Archived handoff." },
   };
   const alternate = edition(22, alpha, "A different edition from the same UTC day.");
+  alternate.publishedAt += 60_000;
   const h = await host(({ operation, params }) => {
     switch (operation) {
       case "dashboard.latest": return latest(alpha, saved);
       case "dashboard.refresh": return refresh(alpha, "fresh", null, saved.id);
       case "dashboard.history":
-        assert.deepEqual(params, { date: day });
+        assert.deepEqual(params, {});
         return { scope: alpha, editions: [alternate, archived].map(({ id, publishedAt }) => ({ id, publishedAt })) };
       case "dashboard.edition":
         assert.deepEqual(params, { editionId: archived.id });
@@ -790,12 +782,15 @@ test("Wick Dashboard replays an exact archived edition by UTC day without refres
   const startReplay = h.calls.length;
   h.click(/replay edition/i);
   await h.step();
-  h.type(day, /find|look ?up|continue|next|search|history|list/i);
-  await h.until(() => operation(h, "history").length === 1, "the UTC date lookup");
-  await h.step();
-  const archivedRow = new RegExp(archived.id);
-  if (h.action(archivedRow)) h.click(archivedRow);
-  else h.type(archived.id, /open|view|replay|load/i);
+  assert.ok(!elements(h.render()).some(node => node.kind === "input"), "replay does not ask for a date or ID");
+  const newestTime = /\b12:01\b/, olderTime = /\b12:00\b/;
+  await h.until(() => h.action(newestTime) && h.action(olderTime), "two selectable recent editions with publication times");
+  assert.match(text(h.action(newestTime)), newestTime, "the newer publication time is visible");
+  assert.match(text(h.action(olderTime)), olderTime, "the older publication time is visible");
+  assert.notEqual(h.action(newestTime), h.action(olderTime), "same-day editions have distinct controls");
+  assert.match(h.painted(), /12:01.*12:00/, "the newest edition is first");
+  assert.deepEqual(h.calls.slice(startReplay).map(({ operation }) => operation), ["dashboard.history"]);
+  h.click(olderTime);
   await h.until(() => saw(h, archived.document.brief.text), "the chosen archive page, not the other same-day edition");
   assert.match(h.painted(), /replay/i);
   assert.match(h.painted(), /as of|captured/i);
@@ -813,6 +808,33 @@ test("Wick Dashboard replays an exact archived edition by UTC day without refres
   await h.step(1_000);
   assert.ok(saw(h, archived.document.brief.text));
   assert.deepEqual(h.calls.slice(startReplay).map(({ operation }) => operation), ["dashboard.history", "dashboard.edition"]);
+});
+
+test("Wick Dashboard explains empty recent history and lets the reader return to an older latest briefing", async () => {
+  const older = edition(25, alpha, "The latest saved orchard briefing is more than a week old.");
+  older.capturedAt -= 8 * 24 * 60 * 60_000;
+  older.publishedAt -= 8 * 24 * 60 * 60_000;
+  const h = await host(({ operation, params }) => {
+    switch (operation) {
+      case "dashboard.latest": return { ...latest(alpha, older), available: false };
+      case "dashboard.history":
+        assert.deepEqual(params, {});
+        return { scope: alpha, editions: [] };
+      default: assert.fail(`empty history and disabled generation may not call ${operation}`);
+    }
+  });
+  await h.until(() => saw(h, older.document.brief.text) && h.action(/replay edition/i), "the older saved briefing");
+  h.click(/replay edition/i);
+  await h.until(() => operation(h, "history").length === 1 && /no (?:recent )?(?:saved )?editions|no recent history/i.test(h.painted()),
+    "an explanation that no recent archived editions are available");
+  assert.ok(!elements(h.render()).some(node => node.kind === "input"), "empty history does not fall back to date entry");
+  assert.ok(!h.action(/^Refresh$/i));
+  const returnToLive = /return to live|back to live|latest briefing/i;
+  h.click(returnToLive);
+  await h.until(() => saw(h, older.document.brief.text) && !h.action(returnToLive),
+    "the older latest briefing after leaving replay");
+  assert.equal(operation(h, "refresh").length, 0);
+  assert.equal(operation(h, "edition").length, 0, "return to live does not require an archived ID");
 });
 
 test("Wick Dashboard's native bar values stay available by keyboard and as narrow text without network activity", async () => {

@@ -28,6 +28,7 @@ const tests = [
   "tests/service-plugin-knowledge-host.test.mjs",
   "tests/service-plugin-knowledge-read.test.mjs",
   "tests/wick-opencode.test.mjs",
+  "tests/wick-worker.test.mjs",
   "tests/wick-dashboard-runner.test.mjs",
   "tests/wick-dashboard-binding.test.mjs",
   "tests/wick-dashboard-service.test.mjs",

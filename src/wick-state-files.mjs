@@ -57,6 +57,18 @@ export function writeWickStateFileLocked(store, name, state) {
     mkdirSync(dir, { mode: 0o700 });
     syncDirectory(dirname(store));
   }
+  writePrivateFile(dir, name, state);
+}
+
+// Admission already created the directory. Only the exclusive Wick producer
+// and its child may stage a completion before taking the canonical store lock.
+export function writeWickCompletion(store, name, state) {
+  const dir = stateDir(store);
+  if (!dir) throw new Error("Missing Wick state directory");
+  writePrivateFile(dir, name, state);
+}
+
+function writePrivateFile(dir, name, state) {
   const temp = join(dir, `.${randomUUID()}.tmp`);
   try {
     const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -68,4 +80,13 @@ export function writeWickStateFileLocked(store, name, state) {
     try { unlinkSync(temp); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
   }
+}
+
+export function removeWickStateFileLocked(store, name) {
+  const dir = stateDir(store);
+  if (!dir) return;
+  // A previous atomic replacement may be visible even if its sync failed.
+  syncDirectory(dir);
+  unlinkSync(join(dir, name));
+  syncDirectory(dir);
 }

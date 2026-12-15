@@ -152,6 +152,23 @@ test("dashboard operations use verified HTTPS and forward layout pins on every r
   assert.deepEqual(service.requests, expected);
 });
 
+test("dashboard adapter forwards recent history without a UTC date for pinned and portfolio scopes",
+  { timeout: 20_000 }, async (t) => {
+    const service = await fixture(t);
+    const editions = [
+      { id: otherEditionId, publishedAt: publishedAt + 60_000 },
+      { id: editionId, publishedAt },
+    ];
+    const pinned = { scope: alpha, editions };
+    service.replyWith({ body: pinned });
+    success(await service.invoke("history", {}, { project: "alpha" }), pinned, "pinned recent history");
+
+    const unpinned = { scope: portfolio, editions: [] };
+    service.replyWith({ body: unpinned });
+    success(await service.invoke("history", {}), unpinned, "empty portfolio recent history");
+    assert.deepEqual(service.requests, [post("history", { project: "alpha" }), post("history", {})]);
+  });
+
 test("dashboard verifies a configured alias and preserves the historical edition's original scope", { timeout: 20_000 }, async (t) => {
   const service = await fixture(t);
   const latest = savedLatest(alpha);

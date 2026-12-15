@@ -31,7 +31,7 @@ const operator = {
 };
 
 function fixtureRuntime({ service = true, guard = true, expectedModel = defaultModel,
-  recommendation = `Start with ${issueID}.`, outcome = "succeeded", onWait } = {}) {
+  recommendation = `Start with ${issueID}.`, outcome = "succeeded", onWait, closeFailure } = {}) {
   const calls = [];
   let terminal = false;
   let prompted = false;
@@ -69,6 +69,13 @@ function fixtureRuntime({ service = true, guard = true, expectedModel = defaultM
     async interrupt(params) {
       assert.equal(params.sessionID, sessionID);
       calls.push("interrupt");
+    },
+    async remove(params, options) {
+      assert.equal(params.sessionID, sessionID);
+      assert.notEqual(options.signal?.aborted, true, "fallback cleanup needs a live signal");
+      assert.ok(armed);
+      armed = false;
+      calls.push("session-removed");
     },
   };
   const transcript = {
@@ -117,6 +124,11 @@ function fixtureRuntime({ service = true, guard = true, expectedModel = defaultM
           assert.notEqual(options.signal?.aborted, true, "cleanup cannot use the cancelled request signal");
           assert.ok(armed);
           await setImmediate();
+          if (closeFailure) {
+            assert.ok(terminal, "the model turn completed before the cleanup failure");
+            calls.push("guard-close-failed");
+            throw closeFailure;
+          }
           armed = false;
           calls.push("guard-closed");
         },
@@ -186,6 +198,22 @@ test("Wick defers without submitting a prompt when the shared service has no Wic
   await assert.rejects(run(fixture), { code: "WICK_DEFERRED" });
   assert.deepEqual(fixture.calls, ["discover", "headers", "attach", "guard-open"]);
 });
+
+for (const { label, closeFailure, fallback } of [
+  { label: "service interrupted", closeFailure: { _tag: "ServiceUnavailableError" }, fallback: [] },
+  { label: "guard unloaded", closeFailure: { type: "rpc.unavailable" }, fallback: ["session-removed"] },
+]) {
+  test(`Wick does not treat post-turn cleanup failure as a free deferral (${label})`, async () => {
+    const fixture = fixtureRuntime({ closeFailure });
+    await assert.rejects(run(fixture), (error) => {
+      assert.notEqual(error?.code, "WICK_DEFERRED", "the completed turn must count toward the project limit");
+      return true;
+    });
+    assert.deepEqual(fixture.calls, [
+      "discover", "headers", "attach", "guard-open", "prompt", "guard-close-failed", ...fallback,
+    ]);
+  });
+}
 
 test("Wick does not publish failed-turn prose and closes the protected session", async () => {
   const fixture = fixtureRuntime({ outcome: "failed" });

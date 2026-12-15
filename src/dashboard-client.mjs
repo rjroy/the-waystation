@@ -28,7 +28,7 @@ export function validDashboardInput(operation, input) {
     case "wait":
       return fields(input, ["runId"]) && uuid(input.runId);
     case "history":
-      return fields(input, ["date"]) && calendarDate(input.date);
+      return fields(input, [], ["date"]) && (!Object.hasOwn(input, "date") || calendarDate(input.date));
     case "edition":
       return fields(input, ["editionId"]) && uuid(input.editionId);
     default:

@@ -180,7 +180,7 @@ The overview returns at most eight rows with the exact total. `overview` and `pr
 
 ### Wick: What's next?
 
-Wick is an optional background agent that recommends what deserves attention in each project. Waystation keeps only the latest answer per project. After the first evaluation, changes to that project's Waystation work items trigger another one. Opening the sidebar or its detail view reads the saved answer; neither sidebar actions nor repository file changes alone trigger an evaluation.
+Wick is an optional background agent that recommends what deserves attention in each project. Waystation keeps only the latest answer per project. After the first evaluation, Wick waits at least one hour after the project's last completed evaluation, even if it failed or its result was discarded. Wick evaluates again only if the project's Waystation work has changed, using the latest state. Opening the sidebar or its detail view reads the saved answer; neither sidebar actions nor repository file changes alone trigger an evaluation.
 
 Set `WAYSTATION_WICK=1` in the **Waystation service process** environment to opt in. See [Shared Wick model](#shared-wick-model) to choose the model.
 

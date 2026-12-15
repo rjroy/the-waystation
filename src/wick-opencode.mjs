@@ -62,9 +62,13 @@ async function assistantUsage(client, params, firstPage, options) {
 }
 
 async function completeTurn(client, sessionID, text, signal, collectUsage = false) {
-  const options = { signal };
   signal?.throwIfAborted();
-  await client.session.prompt({ sessionID, text }, options);
+  await client.session.prompt({ sessionID, text }, { signal });
+  return readTurnResult(client, sessionID, signal, collectUsage);
+}
+
+async function readTurnResult(client, sessionID, signal, collectUsage = false) {
+  const options = { signal };
   await client.experimental.session.wait({ sessionID }, options);
   signal?.throwIfAborted();
   const { data: [idle] } = await client.message.list(
@@ -335,20 +339,28 @@ export function createWickOpenCodeRunner({
       throw new WickDeferredError("The shared OpenCode service did not issue a protected Wick session");
     }
     let prose;
+    let submitted = false;
     try {
-      ({ prose } = await completeTurn(client, sessionID, text, signal));
-    } catch (cause) {
       signal?.throwIfAborted();
-      if (serviceUnavailable(cause)) throw new WickDeferredError("The shared OpenCode service was interrupted", { cause });
-      throw cause;
+      try {
+        await client.session.prompt({ sessionID, text }, { signal });
+      } catch (cause) {
+        signal?.throwIfAborted();
+        if (serviceUnavailable(cause)) throw new WickDeferredError("The shared OpenCode service was interrupted", { cause });
+        throw cause;
+      }
+      submitted = true;
+      ({ prose } = await readTurnResult(client, sessionID, signal));
     } finally {
       const cleanup = { signal: AbortSignal.timeout(cleanupTimeout) };
       try {
         await guard.close({ sessionID }, { location, ...cleanup });
       } catch (cause) {
+        // Once the prompt is accepted, cleanup failures must count as an evaluation.
+        const Unavailable = submitted ? Error : WickDeferredError;
         if (serviceUnavailable(cause)) {
           signal?.throwIfAborted();
-          throw new WickDeferredError("The shared OpenCode service was interrupted", { cause });
+          throw new Unavailable("The shared OpenCode service was interrupted", { cause });
         }
         if (!guardUnavailable.has(cause?.type)) throw cause;
         // The guard unloaded. Remove only the session it acknowledged, never the runtime.
@@ -358,7 +370,7 @@ export function createWickOpenCodeRunner({
           if (error?._tag !== "SessionNotFoundError") throw error;
         }
         signal?.throwIfAborted();
-        throw new WickDeferredError("The Wick guard became unavailable", { cause });
+        throw new Unavailable("The Wick guard became unavailable", { cause });
       }
     }
     signal?.throwIfAborted();
