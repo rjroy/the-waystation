@@ -14,6 +14,7 @@ const DASHBOARD_MOD = "wick-dashboard";
 const DASHBOARD_TITLE = "Wick Dashboard";
 const DEFAULT_HEIGHT = 132;
 const PREVIEW_HEIGHT = 42;
+const PREVIEW_LIMIT = 140;
 const LIST_BOTTOM = 4;
 const SCROLL_LINE = 24;
 const REFRESH_INTERVAL = 30_000;
@@ -59,17 +60,98 @@ function prose(t, value) {
   return displayText(value).split(/\n/).map(line => text(t, line).min_h(17).flex_none().whitespace_normal());
 }
 
+const escapeHtml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+function recommendationLine(line, limit = Infinity) {
+  const heading = /^ {0,3}(#{1,6})(?: +(.*?) *| *)$/u.exec(line);
+  const level = heading?.[1].length ?? 0;
+  const content = heading ? (heading[2] ?? "").replace(/(?:^| +)#+$/u, "") : line;
+  const parts = [];
+  const pending = [];
+  let offset = 0;
+
+  // Keep HTML-like tags intact as literal text. Only paired emphasis markers
+  // become markup, and underscores inside identifiers cannot open or close it.
+  for (const match of content.matchAll(/<!--.*?-->|<\/?[a-zA-Z](?:[^"'<>]|"[^"]*"|'[^']*')*>|\*+|_+/gu)) {
+    const [marker] = match;
+    const start = match.index;
+    parts.push({ value: content.slice(offset, start) });
+    const part = { value: marker };
+    parts.push(part);
+    offset = start + marker.length;
+    if (marker.startsWith("<") || marker.length > 3) continue;
+    const before = content.slice(Math.max(0, start - 2), start);
+    const after = content.slice(offset, offset + 2);
+    const beforeSpace = !before || /\s$/u.test(before);
+    const afterSpace = !after || /^\s/u.test(after);
+    const beforePunctuation = /[\p{P}\p{S}]$/u.test(before);
+    const afterPunctuation = /^[\p{P}\p{S}]/u.test(after);
+    const leftFlanking = !afterSpace && (!afterPunctuation || beforeSpace || beforePunctuation);
+    const rightFlanking = !beforeSpace && (!beforePunctuation || afterSpace || afterPunctuation);
+    const underscore = marker.startsWith("_");
+    const canOpen = leftFlanking && (!underscore || !rightFlanking || beforePunctuation);
+    const canClose = rightFlanking && (!underscore || !leftFlanking || afterPunctuation);
+
+    const opener = pending.findIndex(candidate => candidate.value === marker);
+    if (opener !== -1 && canClose) {
+      const [open, close] = marker.length === 1 ? ["<em>", "</em>"]
+        : marker.length === 2 ? ["<strong>", "</strong>"] : ["<strong><em>", "</em></strong>"];
+      pending[opener].emphasis = { open, close };
+      part.closesEmphasis = true;
+      pending.length = opener;
+    } else if (opener === -1 && canOpen) {
+      if (marker === "*" && content[offset] === ".") {
+        // Don't open emphasis on a filename wildcard. A valid closing marker
+        // can still come directly before an extension, as in *the suffix*.js.
+        const extension = /^\.[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*/u.exec(content.slice(offset))?.[0];
+        if (extension && content[offset + extension.length] !== "*") continue;
+      }
+      pending.push(part);
+    }
+  }
+  parts.push({ value: content.slice(offset) });
+
+  const visible = parts.filter(part => !part.emphasis && !part.closesEmphasis).map(part => part.value).join("");
+  const characters = limit === Infinity ? null : [...visible];
+  const truncated = characters !== null && characters.length > limit;
+  let remaining = truncated ? limit - 1 : Infinity;
+  let html = "";
+  const closing = [];
+  for (const part of parts) {
+    if (!remaining) break;
+    if (part.emphasis) {
+      html += part.emphasis.open;
+      closing.push(part.emphasis.close);
+    } else if (part.closesEmphasis) {
+      html += closing.pop();
+    } else if (truncated) {
+      const prefix = [...part.value].slice(0, remaining);
+      remaining -= prefix.length;
+      html += escapeHtml(prefix.join(""));
+    } else {
+      html += escapeHtml(part.value);
+    }
+  }
+  if (truncated) html += "…";
+  html += closing.reverse().join("");
+  return { level, html, text: truncated ? `${characters.slice(0, limit - 1).join("")}…` : visible };
+}
+
 function selectableReason(t, value) {
-  // Only our line breaks become markup. Keep everything from Wick as literal text.
-  const html = displayText(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;").replaceAll("\n", "<br>");
+  const lines = displayText(value).split("\n");
+  const html = lines.map((line, index) => {
+    const { level, html } = recommendationLine(line);
+    // A heading already ends its line. An empty line still gets its own break.
+    return level ? `<h${level}>${html}</h${level}>` : html + (index < lines.length - 1 ? "<br>" : "");
+  }).join("");
   return div().min_w(0).flex_none().text_size(12).line_height("17px").text_color(t.foreground)
-    .child(TextView.html("wick-reason", `<span>${html}</span>`).selectable(true).scrollable(false));
+    .child(TextView.html("wick-reason", `<div>${html}</div>`).selectable(true).scrollable(false));
 }
 
 function preview(answer) {
   const line = displayText(answer.text).trim().split("\n", 1)[0];
-  return line.length > 140 ? `${line.slice(0, 139)}…` : line;
+  const { level, html, text } = recommendationLine(line, PREVIEW_LIMIT);
+  return { html: `<span>${level ? `<strong>${html}</strong>` : html}</span>`, text };
 }
 
 export class WickSidebar {
@@ -140,7 +222,7 @@ export class WickSidebar {
             if (result.status === "rejected") failed = true;
             else if (result.value) rows.push({
               project: batch[index], iconProject: result.value.project, projectName: projectName(projectNames, batch[index]),
-              title: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
+               preview: preview(result.value), latestIssueCreatedAt: result.value.latestIssueCreatedAt,
             });
           });
         }
@@ -217,7 +299,7 @@ export class WickSidebar {
     for (const [index, row] of (scope?.rows ?? []).entries()) {
       const project = row.projectName ?? row.project;
       const art = projectIcon(row.iconProject);
-      const label = `${project}: ${row.title}`;
+      const label = `${project}: ${row.preview.text}`;
       const item = button(t, `wick-preview-${row.project}`, label, () => this.open(scope, row)).tooltip(label);
       if (index && !narrow) list.child(div().h(1).mx(7).flex_none().bg(t.border));
       list.child(narrow ? item.w(36).justify_center().child(art ? previewArt(art) : [...project][0].toUpperCase()) :
@@ -225,7 +307,9 @@ export class WickSidebar {
           .when(Boolean(art), el => el.gap(6).child(previewArtSlot(art)))
           .child(v_flex().min_w(0).flex_1()
           .child(text(t, project).text_size(13).font_semibold().truncate())
-          .child(text(t, row.title, t.muted).truncate())));
+          .child(div().min_w(0).h(17).text_size(12).line_height("17px").text_color(t.muted).truncate()
+            .child(TextView.html(`wick-preview-text-${row.project}`, row.preview.html)
+              .selectable(false).scrollable(false).truncate()))));
     }
     if (!narrow) {
       const message = !this.preferenceReady() ? "Reading Waystation settings…" :
