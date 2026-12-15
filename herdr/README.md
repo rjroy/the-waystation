@@ -319,8 +319,9 @@ The layout derives from shipped `main`. It adds `waystation-header`
 above the native search row, uses `waystation-creations` for the Creations
 list, and points the existing `agents` block at `waystation-activity`.
 It keeps the graphite base with The Guide palette,
-Source Sans 3 for the UI, lettered space marks by default, and the existing
-terminal font. Use a dark theme with this layout.
+Source Sans 3 for the UI, and the existing terminal font. Space marks default
+to Icon, with Letter as the fallback. If you've already chosen a setting,
+Herdr keeps your choice. Use a dark theme with this layout.
 
 ## Install and verify
 
