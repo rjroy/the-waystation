@@ -3,11 +3,9 @@ import { accessSync, constants, statSync } from "node:fs";
 import * as path from "node:path";
 import { TextDecoder } from "node:util";
 import { canonicalGitHubRepository, isCanonicalGitHubRepository } from "./github-repository.mjs";
-import { requireServiceConfig, serviceCreation } from "./service-client.mjs";
+import { identifier as safeId, projectSlug, requireServiceConfig, serviceCreation } from "./service-client.mjs";
 
-const safeId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
-const slug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
-const pathKind = (value) => typeof value !== "string" || value.length > 4096 || /[\0\r\n]/.test(value)
+export const pathKind = (value) => typeof value !== "string" || value.length > 4096 || /[\0\r\n]/.test(value)
   ? null : /^[A-Za-z]:[\\/]/.test(value) ? "windows" : value.startsWith("/") ? "posix" : null;
 
 class CheckoutChanged extends Error {}
@@ -200,7 +198,7 @@ function validate(operation, params) {
   const { project, systemId, folder, machine = null } = params;
   if (operation === "list") return;
   if (operation === "resolve") {
-    if (!slug(project) || !safeId(systemId) ||
+    if (!projectSlug(project) || !safeId(systemId) ||
         (folder !== undefined && pathKind(folder) === null)) throw new Error("Invalid Creation checkout or project scope");
   } else if (!pathKind(folder) || (machine !== null && !safeId(machine)) ||
       (systemId !== undefined && !safeId(systemId))) {
@@ -256,29 +254,4 @@ export async function creationRequest(operation, params, env = process.env, { in
   return identifyWithRoot ? { ...reply, root } : reply;
 }
 
-export const creationUsage = "Usage: waystation creation list | " +
-  "creation identify|remember --folder <absolute-folder> [--machine <alias>] [--system-id <id>] | " +
-  "creation resolve <project> <system-id> [--folder <absolute-folder>]";
-
-export function runCreation([operation, ...args], env = process.env) {
-  const params = {};
-  const flags = new Map();
-  if (operation === "resolve" && args.length >= 2) {
-    [params.project, params.systemId, ...args] = args;
-    flags.set("--folder", "folder");
-  } else if (operation === "identify" || operation === "remember") {
-    flags.set("--folder", "folder");
-    flags.set("--machine", "machine");
-    flags.set("--system-id", "systemId");
-  } else if (operation !== "list") {
-    throw new Error(creationUsage);
-  }
-  for (let i = 0; i < args.length; i += 2) {
-    const key = flags.get(args[i]);
-    const value = args[i + 1];
-    if (!key || Object.hasOwn(params, key) || !value || value.startsWith("--")) throw new Error(creationUsage);
-    params[key] = value;
-  }
-  if (flags.has("--machine") && !params.folder) throw new Error(creationUsage);
-  return creationRequest(operation, params, env);
-}
+export const creationOperations = [...parameters.keys()];

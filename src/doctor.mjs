@@ -8,8 +8,6 @@ import {
 } from "./store-init.mjs";
 import { readIssues, storePath } from "./work-query.mjs";
 
-export const doctorUsage = "Usage: WAYSTATION_STORE=<absolute-store-path> waystation doctor";
-
 const storeChecks = ["Store directory", "Store metadata", "Worker roster", "Project records", "Issue records",
   "Issue file reservations", "Canonical issued IDs", "Issued-ID continuity"];
 const historyGuidance = "Use the store's full Git checkout with committed ledger history, then rerun doctor.";
@@ -110,8 +108,7 @@ export function checkStoreIntegrity(configuredStore) {
   return checks;
 }
 
-export function runDoctor(args) {
-  if (args.length !== 0) throw new Error(doctorUsage);
+export function runDoctor() {
   const checks = checkStoreIntegrity(resolveStore());
   for (const { status, name, detail } of checks) console.log(`${status} ${name}${detail ? `: ${detail}` : ""}`);
   return checks.every(({ status }) => status === "PASS") ? 0 : 1;

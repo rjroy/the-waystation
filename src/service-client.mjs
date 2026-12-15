@@ -60,6 +60,21 @@ export function requireLocalCommandConfig(command, env = process.env) {
   }
 }
 
+export function parseServiceOrigin(configuredUrl, name = "WAYSTATION_URL") {
+  const originRequired = `${name} must be an HTTPS origin without credentials, path, query or fragment`;
+  if (typeof configuredUrl !== "string" || !/^https:\/\/[^/?#\\\s@]+\/?$/i.test(configuredUrl)) {
+    throw new Error(originRequired);
+  }
+  let url;
+  try { url = new URL(configuredUrl); }
+  catch { throw new Error(`${name} must be a valid HTTPS origin`); }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error(originRequired);
+  }
+  return url;
+}
+
 function serviceConfig(env) {
   serviceMode(env);
   if (env.WAYSTATION_MODE === "local") {
@@ -68,17 +83,8 @@ function serviceConfig(env) {
   const configuredUrl = env.WAYSTATION_URL;
   const project = env.WAYSTATION_PROJECT;
   if (configuredUrl === undefined) throw new Error("WAYSTATION_URL is required");
-  if (typeof configuredUrl !== "string" || !/^https:\/\/[^/?#\\\s@]+\/?$/i.test(configuredUrl)) {
-    throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
-  }
-  let url;
-  try { url = new URL(configuredUrl); }
-  catch { throw new Error("WAYSTATION_URL must be a valid HTTPS origin"); }
-  if (url.protocol !== "https:" || !url.hostname || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("WAYSTATION_URL must be an HTTPS origin without credentials, path, query or fragment");
-  }
-  if (project !== undefined && (!/^[a-z0-9]+$/.test(project) || project === "global")) {
+  const url = parseServiceOrigin(configuredUrl);
+  if (project !== undefined && !projectSlug(project)) {
     throw new Error("WAYSTATION_PROJECT must be a registered project slug");
   }
   return { url, project };
@@ -464,7 +470,7 @@ export async function serviceWork(env = process.env, signal, repository, { expec
   return work;
 }
 
-const identifier = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+export const identifier = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const hasKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
   keys.every((key) => Object.hasOwn(value, key));
 const exactKeys = (value, keys) => hasKeys(value, keys) && Object.keys(value).length === keys.length;
@@ -479,9 +485,9 @@ const issueArguments = {
   release: ["id", "epoch", "generation"], takeover: ["id", "previousSession", "epoch", "generation"],
   "transfer-preview": ["id", "destination"], "transfer-confirm": ["id", "destination", "token"],
 };
-const issueId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
-const projectSlug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
-const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+export const issueId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
+export const projectSlug = (value) => typeof value === "string" && /^[a-z0-9]+$/.test(value) && value !== "global";
+export const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const priority = (value) => [null, "P1", "P2", "P3", "P4"].includes(value);
 const status = (value) => ["observation", "open", "in-progress", "closed"].includes(value);
 const parentId = (value) => value === null || issueId(value);
@@ -797,8 +803,7 @@ export async function serviceObservation(operation, input, env = process.env) {
       });
     }
   }
-  const id = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
-  const revision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const id = issueId;
   const row = (item, status, response) => item && typeof item === "object" && !Array.isArray(item) &&
     id(item.id) && (project === undefined ? projectSlug(item.project) : item.project === canonicalScope(response)) &&
     typeof item.name === "string" && !!item.name.trim() &&
@@ -971,12 +976,11 @@ export async function serviceWorkIssue(id, env = process.env, signal, repository
 export async function serviceWick(operation, { project, repository, expectedProject, id } = {}, env = process.env) {
   const config = serviceConfig(env);
   const detail = operation === "issue";
-  const validId = (value) => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*$/.test(value);
   if ((!detail && operation !== "latest") || (project !== undefined && !projectSlug(project)) ||
       (repository !== undefined && !isCanonicalGitHubRepository(repository)) ||
       (repository && (config.project || project)) ||
       (!detail && (id !== undefined || expectedProject !== undefined)) ||
-      (detail && (!validId(id) || (repository ? !projectSlug(expectedProject) : expectedProject !== undefined)))) {
+      (detail && (!issueId(id) || (repository ? !projectSlug(expectedProject) : expectedProject !== undefined)))) {
     throw new Error("Invalid Wick request or project scope");
   }
   const selected = project ?? config.project;
@@ -1007,7 +1011,7 @@ export async function serviceWick(operation, { project, repository, expectedProj
       (selected ? result.project !== canonicalProject(result, selected) : !projectSlug(result.project)) ||
       !["disabled", "pending", "deferred", "running", "interrupted", "ready", "failed"].includes(result.status) ||
       (result.answer !== null && (!hasKeys(result.answer, answerFields) || !nonempty(result.answer.text) ||
-        !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(validId)))) {
+        !Array.isArray(result.answer.issueIds) || !result.answer.issueIds.every(issueId)))) {
     throw new Error("Invalid Wick latest response");
   }
   return {
