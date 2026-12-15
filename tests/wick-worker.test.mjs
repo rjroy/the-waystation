@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startService } from "../src/service-socket.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const intervalMs = 40;
+const hourMs = 60 * 60 * 1000;
 const latestRoute = "/v1/wick/latest";
 const otherModel = "openai/gpt-6.2-sol#high";
 
@@ -50,6 +53,60 @@ function gate() {
   return { promise, release };
 }
 
+function observeReconcileFailure(t) {
+  let failed = false;
+  const logError = console.error.bind(console);
+  t.mock.method(console, "error", (...args) => {
+    if (typeof args[0] === "string" && args[0].startsWith("waystation-wick ")) {
+      const { event, project } = JSON.parse(args[0].slice("waystation-wick ".length));
+      if (event === "reconcile_failed" && project === "alpha") failed = true;
+    }
+    logError(...args);
+  });
+  return () => failed;
+}
+
+function controlWickTime(t, dir) {
+  let now = Date.parse("2025-07-01T12:45:00Z");
+  const clock = join(dir, "clock");
+  const preload = join(dir, "clock.mjs");
+  function updateChildClock() {
+    const next = `${clock}.next`;
+    writeFileSync(next, String(now));
+    renameSync(next, clock);
+  }
+  updateChildClock();
+  // The service forks a fresh process per locked operation. Mock Date only for
+  // background Wick reconciliation there, leaving all scheduling timers real.
+  writeFileSync(preload, `
+    import { readFileSync } from "node:fs";
+    if (process.argv[2] === "--service-worker") {
+      process.once("message", ({ operation }) => {
+        if (!["wick-scan", "wick-begin", "wick-finish"].includes(operation)) return;
+        const now = Number(readFileSync(${JSON.stringify(clock)}, "utf8"));
+        globalThis.Date = class extends Date {
+          constructor(...args) { super(...(args.length ? args : [now])); }
+          static now() { return now; }
+        };
+      });
+    }
+  `);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const nodeOptions = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = [nodeOptions, `--import=${pathToFileURL(preload)}`].filter(Boolean).join(" ");
+  return {
+    advance(ms = hourMs) {
+      now += ms;
+      updateChildClock();
+      t.mock.timers.setTime(now);
+    },
+    restore() {
+      if (nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = nodeOptions;
+    },
+  };
+}
+
 function fixture(t, projects = ["alpha"]) {
   const dir = mkdtempSync("/tmp/opencode/ws-wick-");
   const store = join(dir, "store");
@@ -62,6 +119,7 @@ function fixture(t, projects = ["alpha"]) {
     WAYSTATION_MODE: "local", WAYSTATION_STORE: store,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(dir, "absent-gitconfig"),
   });
+  let clock;
   let server;
   async function stop() {
     if (!server) return;
@@ -73,7 +131,10 @@ function fixture(t, projects = ["alpha"]) {
   }
   t.after(async () => {
     try { await stop(); }
-    finally { rmSync(dir, { recursive: true, force: true }); }
+    finally {
+      clock?.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   function run(executable, args, input) {
     const result = spawnSync(executable, args, {
@@ -120,12 +181,32 @@ function fixture(t, projects = ["alpha"]) {
   }
   const waitForAnswer = (text, scope) => eventually(() => latest(scope),
     (body) => body.answer?.text === text, `Wick did not publish ${JSON.stringify(text)}`);
+  const issueFile = ({ id }) => join(store, "issues", `${id}.md`);
   return {
-    checkout, create, patch, read, latest, stop, transfer, waitForAnswer,
+    checkout, create, issueFile, patch, read, latest, stop, transfer, waitForAnswer,
+    controlTime: () => {
+      clock = controlWickTime(t, dir);
+      return clock.advance;
+    },
+    holdStoreLock() {
+      const fd = openSync(join(dir, ".store.waystation.lock"), "r+");
+      try {
+        const result = spawnSync("flock", ["-x", "-w", "3", "3"], {
+          cwd: dir, env, stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, `fixture failed to hold the canonical store lock: ${result.stderr}`);
+      } catch (error) {
+        closeSync(fd);
+        throw error;
+      }
+      // The retained descriptor shares the open-file description acquired by flock.
+      return () => closeSync(fd);
+    },
     git: (...args) => run("git", args),
     registration: (project) => join(store, "projects", `${project}.md`),
     wickState: (project) => join(dir, ".store.wick", `${project}.json`),
-    bytes: ({ id }) => readFileSync(join(store, "issues", `${id}.md`)),
+    bytes: (issue) => readFileSync(issueFile(issue)),
     async start(run, options = {}) {
       server = await startService({
         store, socket,
@@ -138,6 +219,7 @@ function fixture(t, projects = ["alpha"]) {
 test("Wick runs on startup and meaningful project work edits, not reads, raw observations, files or model changes",
   { timeout: 30000 }, async (t) => {
     const f = fixture(t, ["alpha", "beta"]);
+    const advanceTime = f.controlTime();
     const alpha = f.create({ name: "Alpha task", description: "Original detail" });
     f.create({ project: "beta", name: "Beta task" });
     const observation = f.create({ name: "Raw observation", status: "observation" });
@@ -159,6 +241,7 @@ test("Wick runs on startup and meaningful project work edits, not reads, raw obs
     assert.equal(alphaRun.snapshot.issues.find(({ id }) => id === alpha.id)?.status, "open");
     assert.ok(!alphaRun.snapshot.issues.some(({ id }) => id === observation.id), "raw observations are not Wick context");
 
+    advanceTime();
     f.patch(observation, { name: "Edited raw observation" });
     writeFileSync(join(f.checkout("alpha"), "untracked.txt"), "Not tracked by Waystation");
     assert.equal((await f.read("/v1/work", alphaScope)).status, 200);
@@ -180,8 +263,95 @@ test("Wick runs on startup and meaningful project work edits, not reads, raw obs
     assert.deepEqual(calls.slice(2).map(({ project, model }) => [project, model]), [["alpha", otherModel]]);
   });
 
+test("Wick waits a rolling hour per project before checkout or generation, including across restart",
+  { timeout: 30000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta", "witness"]);
+    const advanceTime = f.controlTime();
+    const alpha = f.create({ name: "Initial alpha task" });
+    const beta = f.create({ project: "beta", name: "Initial beta task" });
+    const betaScope = { project: "beta" };
+    const initialAlpha = gate();
+    const runs = [];
+    const checkouts = [];
+    let betaAvailable = false;
+    let polls = 0;
+    const options = {
+      resolveCheckout: ({ project }) => {
+        // The unavailable witness stays eligible. Two visits guarantee that
+        // a whole reconciliation completed even if a scan was already active.
+        if (project === "witness") { polls++; return null; }
+        checkouts.push(project);
+        return project === "beta" && !betaAvailable ? null : f.checkout(project);
+      },
+    };
+    const run = async ({ snapshot }) => {
+      const [{ name }] = snapshot.issues;
+      runs.push(name);
+      if (name === alpha.name) await initialAlpha.promise;
+      return `Recommendation for ${name}.`;
+    };
+    async function waitForPoll() {
+      const target = polls + 2;
+      await eventually(() => polls, (value) => value >= target, "Wick did not finish a reconciliation");
+    }
+
+    try {
+      await f.start(run, options);
+      await eventually(() => runs.includes(alpha.name), Boolean, "initial alpha run did not start");
+      advanceTime(hourMs / 4);
+      initialAlpha.release();
+      const firstAlpha = await f.waitForAnswer("Recommendation for Initial alpha task.");
+      const edit = f.patch(alpha, { name: "Intermediate alpha task" });
+      f.patch(edit, { name: "Current alpha task" });
+
+      advanceTime(hourMs / 4);
+      // The issue header is readable, but removing the body divider would
+      // fail a Wick snapshot. Beta must run without building alpha's snapshot.
+      const alphaBytes = f.bytes(alpha);
+      const headerEnd = alphaBytes.indexOf("\n---\n", 4);
+      assert.ok(headerEnd >= 0);
+      let firstBeta;
+      try {
+        writeFileSync(f.issueFile(alpha), alphaBytes.subarray(0, headerEnd + 5));
+        betaAvailable = true;
+        firstBeta = await f.waitForAnswer("Recommendation for Initial beta task.", betaScope);
+      } finally {
+        writeFileSync(f.issueFile(alpha), alphaBytes);
+      }
+      f.patch(beta, { name: "Current beta task" });
+      assert.deepEqual(runs, [alpha.name, beta.name], "beta can run while alpha is cooling down");
+      assert.equal(checkouts.filter((project) => project === "alpha").length, 1);
+      assert.deepEqual((await f.latest()).answer, firstAlpha.answer);
+
+      await f.stop();
+      const priorCheckouts = checkouts.length;
+      advanceTime(3 * hourMs / 4 - 1);
+      await f.start(run, options);
+      await waitForPoll();
+      assert.equal(checkouts.length, priorCheckouts, "neither project is eligible one millisecond before alpha's hour");
+      assert.deepEqual((await f.latest()).answer, firstAlpha.answer);
+      assert.deepEqual((await f.latest(betaScope)).answer, firstBeta.answer);
+
+      advanceTime(1);
+      await f.waitForAnswer("Recommendation for Current alpha task.");
+      assert.deepEqual(checkouts.slice(priorCheckouts), ["alpha"], "beta still has its own cooldown");
+      assert.deepEqual((await f.latest(betaScope)).answer, firstBeta.answer);
+      advanceTime(hourMs / 4);
+      await f.waitForAnswer("Recommendation for Current beta task.", betaScope);
+
+      const completedCheckouts = checkouts.length;
+      advanceTime();
+      await waitForPoll();
+      assert.equal(checkouts.length, completedCheckouts, "unchanged snapshots do not reach checkout after the hour");
+      assert.deepEqual(runs, [alpha.name, beta.name, "Current alpha task", "Current beta task"]);
+    } finally {
+      initialAlpha.release();
+    }
+  });
+
 test("Wick defers an unavailable checkout and sees a cross-project blocker close", { timeout: 30000 }, async (t) => {
   const f = fixture(t, ["alpha", "beta"]);
+  const advanceTime = f.controlTime();
   const blocker = f.create({ project: "beta", name: "External blocker" });
   const blocked = f.create({ name: "Blocked alpha task", blocked_by: [blocker.id] });
   let alphaAvailable = false;
@@ -201,6 +371,7 @@ test("Wick defers an unavailable checkout and sees a cross-project blocker close
   alphaAvailable = true;
   await f.waitForAnswer("Wait for the blocker.");
   assert.deepEqual(calls, ["beta", "alpha"]);
+  advanceTime();
   f.patch(blocker, { status: "closed" });
   await f.waitForAnswer("The task can proceed.");
   assert.equal(calls.filter((project) => project === "alpha").length, 2);
@@ -208,6 +379,7 @@ test("Wick defers an unavailable checkout and sees a cross-project blocker close
 
 test("Wick coalesces edits in flight and never publishes a superseded reply", { timeout: 30000 }, async (t) => {
   const f = fixture(t);
+  const advanceTime = f.controlTime();
   let task = f.create({ name: "Initial task" });
   const superseded = gate();
   const newest = gate();
@@ -221,6 +393,7 @@ test("Wick coalesces edits in flight and never publishes a superseded reply", { 
       return `Recommendation for ${name}.`;
     });
     await f.waitForAnswer("Recommendation for Initial task.");
+    advanceTime();
     task = f.patch(task, { name: "Superseded task" });
     await eventually(() => names.includes("Superseded task"), Boolean, "superseded run did not start");
     task = f.patch(task, { name: "Intermediate task" });
@@ -232,6 +405,12 @@ test("Wick coalesces edits in flight and never publishes a superseded reply", { 
     }
     assert.deepEqual(names, ["Initial task", "Superseded task"]);
     superseded.release();
+    await eventually(() => f.latest(), ({ status }) => status === "ready" || names.includes("Newest task"),
+      "superseded run did not finish");
+    advanceTime(hourMs - 1);
+    await delay(intervalMs * 10);
+    assert.deepEqual(names, ["Initial task", "Superseded task"], "a discarded run still spent a model evaluation");
+    advanceTime(1);
     await eventually(() => names.includes("Newest task"), Boolean, "newest run did not start");
     assert.equal((await f.latest()).answer.text, "Recommendation for Initial task.");
     newest.release();
@@ -243,19 +422,21 @@ test("Wick coalesces edits in flight and never publishes a superseded reply", { 
   }
 });
 
-test("Wick retains the last answer on failure and does not retry the same input after restart",
+test("Wick retains the last answer on failure, suppresses unchanged retries, and throttles changed input",
   { timeout: 30000 }, async (t) => {
     const f = fixture(t);
+    const advanceTime = f.controlTime();
     let task = f.create({ name: "Working task" });
     const names = [];
     const run = ({ snapshot }) => {
       const name = snapshot.issues.find(({ id }) => id === task.id)?.name;
       names.push(name);
-      if (name === "Failed task") throw new Error("Private runner diagnostics");
+      if (name.startsWith("Failed")) throw new Error("Private runner diagnostics");
       return `Recommendation for ${name}.`;
     };
     await f.start(run);
     const approved = await f.waitForAnswer("Recommendation for Working task.");
+    advanceTime();
     task = f.patch(task, { name: "Failed task" });
     const failed = await eventually(() => f.latest(), ({ status }) => status === "failed", "Wick did not report failure");
     assert.deepEqual(failed.answer, approved.answer);
@@ -271,9 +452,21 @@ test("Wick retains the last answer on failure and does not retry the same input 
     await delay(intervalMs * 10);
     assert.deepEqual(names, ["Working task", "Failed task"]);
 
+    advanceTime();
+    await delay(intervalMs * 10);
+    assert.deepEqual(names, ["Working task", "Failed task"], "the same failed snapshot is not retried after the hour");
+
+    task = f.patch(task, { name: "Failed again" });
+    await eventually(() => names.includes("Failed again"), Boolean, "changed input did not run after the hour");
+    await eventually(() => f.latest(), ({ status }) => status === "failed", "Wick did not report the second failure");
     f.patch(task, { name: "Repaired task" });
+    advanceTime(hourMs - 1);
+    await delay(intervalMs * 10);
+    assert.deepEqual(names, ["Working task", "Failed task", "Failed again"], "a failed run still spent a model evaluation");
+    assert.deepEqual((await f.latest()).answer, approved.answer);
+    advanceTime(1);
     await f.waitForAnswer("Recommendation for Repaired task.");
-    assert.deepEqual(names, ["Working task", "Failed task", "Repaired task"]);
+    assert.deepEqual(names, ["Working task", "Failed task", "Failed again", "Repaired task"]);
   });
 
 test("Wick latest preserves prose and links only IDs in the selected project without editing work",
@@ -305,6 +498,7 @@ test("Wick latest preserves prose and links only IDs in the selected project wit
 test("Wick latest reports the newest issue creation time, including closed issues and observations",
   { timeout: 30000 }, async (t) => {
     const f = fixture(t, ["alpha", "beta", "empty"]);
+    const advanceTime = f.controlTime();
     const alphaCreated = "2025-02-01T00:00:00.000Z";
     const betaCreated = "2025-03-01T00:00:00.000Z";
     f.create({ name: "Older open task" }, "2025-01-01T00:00:00.000Z");
@@ -319,9 +513,11 @@ test("Wick latest reports the newest issue creation time, including closed issue
     assert.equal((await f.latest({ project: "beta" })).latestIssueCreatedAt, betaCreated);
     assert.equal((await f.latest({ project: "empty" })).latestIssueCreatedAt, null);
 
+    advanceTime();
     newest = f.patch(newest, { name: "Check the grafts" }, "2025-04-01T00:00:00.000Z");
     assert.equal((await f.waitForAnswer("Check the grafts (open).")).latestIssueCreatedAt, alphaCreated,
       "editing the issue and replacing the saved answer do not change the sort key");
+    advanceTime();
     f.patch(newest, { status: "closed" }, "2025-05-01T00:00:00.000Z");
     const closed = await f.waitForAnswer("Check the grafts (closed).");
     assert.equal(closed.latestIssueCreatedAt, alphaCreated, "the closed issue still outranks the older open issue");
@@ -454,47 +650,81 @@ test("Wick retries a deferred runner on a later check of the unchanged snapshot"
   assert.deepEqual(f.bytes(row), before);
 });
 
-test("Wick recovers a failed finish on the next check without restarting the producer", { timeout: 30000 }, async (t) => {
-  const f = fixture(t);
-  const row = f.create({ name: "Unchanged task after persistence failure" });
-  const before = f.bytes(row);
-  const finish = gate();
-  const state = f.wickState("alpha");
-  let calls = 0;
-  let finishFailed = false;
-  const logError = console.error.bind(console);
-  t.mock.method(console, "error", (...args) => {
-    if (typeof args[0] === "string" && args[0].startsWith("waystation-wick ")) {
-      const { event, project } = JSON.parse(args[0].slice("waystation-wick ".length));
-      if (event === "reconcile_failed" && project === "alpha") finishFailed = true;
-    }
-    logError(...args);
-  });
-
-  try {
-    await f.start(async () => {
+for (const { recovery, restart } of [
+  { recovery: "on the next poll", restart: false },
+  { recovery: "after restarting before the next poll", restart: true },
+]) {
+  test(`Wick retries a failed finish ${recovery} without another model call`, { timeout: 30000 }, async (t) => {
+    const f = fixture(t);
+    const row = f.create({ name: "Unchanged task after persistence failure" });
+    const before = f.bytes(row);
+    const finish = gate();
+    const answer = "Answer whose finish could not persist.";
+    const state = f.wickState("alpha");
+    let calls = 0;
+    const finishFailed = observeReconcileFailure(t);
+    const run = async () => {
       calls++;
-      if (calls === 1) {
-        await finish.promise;
-        return "Answer whose finish could not persist.";
-      }
-      return "Recovered recommendation without restart.";
-    });
-    await eventually(() => f.latest(), ({ status }) => status === "running", "first attempt did not start");
-    // Invalidate persisted state permissions only while finish is in flight.
-    // The store refuses this even when the tests run as root.
-    chmodSync(state, 0o644);
+      await finish.promise;
+      return answer;
+    };
+
     try {
-      finish.release();
-      await eventually(() => finishFailed, Boolean, "finish did not encounter the controlled state failure");
+      await f.start(run, restart ? { intervalMs: 60_000 } : {});
+      await eventually(() => f.latest(), ({ status }) => status === "running", "first attempt did not start");
+      // The state store refuses these permissions even when the tests run as root.
+      chmodSync(state, 0o644);
+      try {
+        finish.release();
+        await eventually(finishFailed, Boolean, "finish did not encounter the controlled state failure");
+        assert.equal(JSON.parse(readFileSync(state, "utf8")).attempt.status, "running");
+        if (restart) await f.stop(); // Keep the failure in place until the first producer has stopped.
+      } finally {
+        chmodSync(state, 0o600);
+      }
+      if (restart) await f.start(run);
+      await f.waitForAnswer(answer);
+      assert.equal(calls, 1, "only persistence should retry after a completed model call");
+      assert.deepEqual(f.bytes(row), before);
     } finally {
-      chmodSync(state, 0o600);
+      finish.release();
     }
-    assert.equal(JSON.parse(readFileSync(state, "utf8")).attempt.status, "running");
-    await f.waitForAnswer("Recovered recommendation without restart.");
-    assert.equal(calls, 2);
-    assert.deepEqual(f.bytes(row), before);
-  } finally {
-    finish.release();
-  }
-});
+  });
+}
+
+test("Wick retries a finish that timed out on the canonical store lock after restart without another model call",
+  { timeout: 30000 }, async (t) => {
+    const f = fixture(t);
+    const row = f.create({ name: "Unchanged task after lock contention" });
+    const before = f.bytes(row);
+    const finish = gate();
+    const finishFailed = observeReconcileFailure(t);
+    const answer = "Original recommendation before the finish timed out.";
+    let calls = 0;
+    const run = async () => {
+      calls++;
+      await finish.promise;
+      return answer;
+    };
+
+    try {
+      // Restart before the first producer's next poll can retry persistence.
+      await f.start(run, { intervalMs: 60_000 });
+      await eventually(() => f.latest(), ({ status }) => status === "running", "first attempt did not start");
+      const releaseStoreLock = f.holdStoreLock();
+      try {
+        finish.release();
+        await eventually(finishFailed, Boolean, "finish did not time out while the canonical store lock was held");
+        assert.equal(JSON.parse(readFileSync(f.wickState("alpha"), "utf8")).attempt.status, "running");
+      } finally {
+        releaseStoreLock();
+      }
+      await f.stop();
+      await f.start(run);
+      await f.waitForAnswer(answer);
+      assert.equal(calls, 1, "recover the completed result without calling the model again");
+      assert.deepEqual(f.bytes(row), before);
+    } finally {
+      finish.release();
+    }
+  });

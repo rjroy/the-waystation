@@ -21,7 +21,7 @@ import { KnowledgeConflictError, KnowledgeGrantDeniedError, KnowledgeNotFoundErr
 import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-host-auth.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 import { creationOperation, creationRequest, resolveWickCheckout } from "./creation-checkouts.mjs";
-import { reconcileWickLocked, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
+import { reconcileWickLocked, stageWickFinish, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
 import { dashboardService } from "./dashboard-service.mjs";
 import { dashboardOperation } from "./dashboard-store.mjs";
 import { effectiveWickModel, saveWickModelLocked } from "./settings-store.mjs";
@@ -564,7 +564,7 @@ const queuedReadOperations = new Set([
 // A separate process keeps synchronous flock and filesystem work off the listener.
 function startWorker(input, finish, producerFd) {
   const stdio = ["ignore", "ignore", "ignore", "ipc", "pipe"];
-  if (producerFd !== undefined) stdio.push(producerFd); // fd 5: dashboard producer lease
+  if (producerFd !== undefined) stdio.push(producerFd); // fd 5: producer lease
   const child = spawn(process.execPath, [workerFile, "--service-worker"], {
     detached: true, stdio,
   });
@@ -1055,8 +1055,8 @@ export async function startService({
     if (signal?.aborted) throw new Error("Service startup cancelled");
     dashboardHandler.startRetention();
     if (wickConfig) {
-      wickWorker = startWickWorker(store, wickConfig, (operation, request) =>
-        wickPool.run(`wick-${operation}`, undefined, undefined, request).promise, fallbackModel);
+      wickWorker = startWickWorker(store, wickConfig, (operation, request, producerFd) =>
+        wickPool.run(`wick-${operation}`, undefined, undefined, request, undefined, producerFd).promise, fallbackModel);
     }
     server.stopWorkers = abort;
     server.once("close", () => {
@@ -1093,6 +1093,7 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
   process.once("message", ({ store, operation, scope, id, request }) => {
     let message;
     try {
+      if (operation === "wick-finish") stageWickFinish(store, request);
       const value = operation === "startup"
         ? withStoreLockTimeout(store, () => projectRecords(store).map(({ slug, aliases }) => ({ slug, aliases })), 3)
         : operation === "work" ? work(store, scope, request)

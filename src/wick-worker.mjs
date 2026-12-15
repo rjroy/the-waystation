@@ -9,12 +9,14 @@ import { resolveIssueId } from "./project-records.mjs";
 import { effectiveWickModel } from "./settings-store.mjs";
 import { workIssueDetail } from "./work-view.mjs";
 import { defaultWickModel, validWickModel } from "./wick-model.mjs";
-import { readWickStateFile, writeWickStateFileLocked } from "./wick-state-files.mjs";
+import { readWickStateFile, removeWickStateFileLocked, writeWickCompletion, writeWickStateFileLocked } from "./wick-state-files.mjs";
 
 const intervalDefault = 15_000;
+const refreshIntervalMs = 60 * 60_000;
 const runTimeoutMs = 5 * 60_000;
 const maxAnswerBytes = 64 * 1024;
 const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const validTime = (value) => Number.isSafeInteger(value) && value >= 0;
 const isText = (text) => typeof text === "string" && text.trim() !== "" && Buffer.byteLength(text) <= maxAnswerBytes &&
   Buffer.from(text).toString("utf8") === text;
 
@@ -37,6 +39,7 @@ function readState(store, project, epoch) {
   const state = readWickStateFile(store, `${project}.json`, 8 * maxAnswerBytes);
   if (state === undefined) return empty;
   if (state?.version !== 1 || typeof state.epoch !== "string" ||
+      (state.completedAtMs !== undefined && !validTime(state.completedAtMs)) ||
       (state.answer !== null && (!digest(state.answer?.fingerprint) || !isText(state.answer.text))) ||
       (state.attempt !== null && (!digest(state.attempt?.fingerprint) ||
         typeof state.attempt.runId !== "string" || !["running", "failed", "ready"].includes(state.attempt.status)))) {
@@ -70,54 +73,142 @@ function snapshot(store, project, records, projectIds) {
   return { input, fingerprint: createHash("sha256").update(JSON.stringify(input)).digest("hex") };
 }
 
-// Only the exclusive producer scans and begins attempts, and neither can run
-// while a previous recommendation is in flight. A running marker encountered
-// here is abandoned, whether the producer restarted or finish failed to persist.
+// Pending finishes are handled before eligibility. A running marker still
+// considered for a recommendation is an abandoned attempt.
 const processed = ({ answer, attempt }, fingerprint) =>
   answer?.fingerprint === fingerprint || (attempt?.fingerprint === fingerprint && attempt.status !== "running");
 
-// All these store operations run in a bounded child while holding the canonical
-// store lock. The model invocation runs only in the daemon, outside that lock.
-export function reconcileWickLocked(store, operation, request) {
-  const projects = projectRecords(store);
-  const records = readIssues(store, projects);
-  const epoch = readStoreEpoch(store);
-  if (operation === "scan") {
-    const ids = new Map(projects.map(({ slug }) => [slug, []]));
-    for (const item of records.values()) {
-      if (item.status !== "observation") ids.get(item.project).push(item.id);
-    }
-    return projects.map(({ slug: project }) => {
-      const state = readState(store, project, epoch);
-      const { fingerprint } = snapshot(store, project, records, ids.get(project));
-      return processed(state, fingerprint) ? null : { project, fingerprint };
-    }).filter(Boolean);
-  }
-  const { project, fingerprint, runId } = request;
-  if (!projects.some(({ slug }) => slug === project)) return operation === "finish" ? "discarded" : null;
+function coolingDown(store, registration, epoch, state, now) {
+  const recent = ({ completedAtMs }) => completedAtMs !== undefined && now - completedAtMs < refreshIntervalMs;
+  // Renames preserve project identity but leave prior Wick state at the old slug.
+  return recent(state) || registration.aliases?.some((alias) => recent(readState(store, alias, epoch)));
+}
+
+const finishFile = (project) => `${project}.done`;
+
+function readFinish(store, project) {
+  const finish = readWickStateFile(store, finishFile(project), 8 * maxAnswerBytes);
+  if (finish === undefined) return undefined;
+  if (finish?.version !== 1 || finish.project !== project || typeof finish.epoch !== "string" ||
+      typeof finish.runId !== "string" || !digest(finish.fingerprint) || !validTime(finish.completedAtMs) ||
+      (finish.text !== null && !isText(finish.text))) throw new Error("Invalid Wick completion");
+  return finish;
+}
+
+function completionRecord({ project, fingerprint, runId, text, completedAtMs }, epoch) {
+  return {
+    version: 1, epoch, project, fingerprint, runId, text: isText(text) ? text : null,
+    completedAtMs: completedAtMs ?? Date.now(),
+  };
+}
+
+const sameAttempt = (finish, epoch, runId, fingerprint) =>
+  finish.epoch === epoch && finish.runId === runId && finish.fingerprint === fingerprint;
+
+// The finish child holds the producer lease. Stage before waiting for the
+// canonical lock, then verify the attempt against the store under that lock.
+export function stageWickFinish(store, request) {
+  if (request.deferred) return;
+  const { project, epoch, runId, fingerprint } = request;
+  const finish = readFinish(store, project);
+  if (finish && !sameAttempt(finish, epoch, runId, fingerprint)) return;
+  writeWickCompletion(store, finishFile(project), finish ?? completionRecord(request, epoch));
+}
+
+function applyFinish(store, projects, registration, epoch, request) {
+  const { project, fingerprint, runId, text, deferred, completedAtMs } = request;
   const state = readState(store, project, epoch);
-  const current = snapshot(store, project, records);
-  if (operation === "begin") {
-    if (current.fingerprint !== fingerprint || processed(state, fingerprint)) return null;
-    // Settings saves take this same lock, so the admitted model cannot change.
-    const model = effectiveWickModel(store, request.fallbackModel);
-    state.attempt = { fingerprint, runId, status: "running" };
-    writeState(store, project, state);
-    return { input: current.input, model };
-  }
-  if (state.attempt?.runId !== runId) return "discarded";
-  const superseded = current.fingerprint !== fingerprint;
-  if (superseded || request.deferred) {
+  if (state.attempt?.runId !== runId || state.attempt.fingerprint !== fingerprint) return "discarded";
+  if (state.attempt.status !== "running") return state.attempt.status;
+  const superseded = registration.slug !== project ||
+    snapshot(store, project, readIssues(store, projects)).fingerprint !== fingerprint;
+  if (!deferred) state.completedAtMs = completedAtMs;
+  if (superseded || deferred) {
     state.attempt = null;
     writeState(store, project, state);
     return superseded ? "discarded" : "deferred";
   }
-  const text = request.text;
   const status = isText(text) ? "ready" : "failed";
   state.attempt.status = status;
   if (status === "ready") state.answer = { fingerprint, text };
   writeState(store, project, state);
   return status;
+}
+
+function replayFinish(store, projects, registration, epoch, finish) {
+  const outcome = finish.epoch === epoch ? applyFinish(store, projects, registration, epoch, finish) : "discarded";
+  removeWickStateFileLocked(store, finishFile(finish.project));
+  return outcome;
+}
+
+function recoverFinishes(store, projects, registration, epoch) {
+  for (const project of [registration.slug, ...(registration.aliases ?? [])]) {
+    const finish = readFinish(store, project);
+    if (finish) replayFinish(store, projects, registration, epoch, finish);
+  }
+}
+
+// All these store operations run in a bounded child while holding the canonical
+// store lock. The model invocation runs only in the daemon, outside that lock.
+export function reconcileWickLocked(store, operation, request) {
+  const projects = projectRecords(store);
+  const epoch = readStoreEpoch(store);
+  if (operation === "scan") {
+    const now = Date.now();
+    const unsavedProjects = new Set(request?.unsavedProjects);
+    const eligible = new Map();
+    const pending = [];
+    for (const registration of projects) {
+      const { slug, aliases } = registration;
+      if (unsavedProjects.has(slug) || aliases?.some((alias) => unsavedProjects.has(alias))) continue;
+      try { recoverFinishes(store, projects, registration, epoch); }
+      catch {
+        pending.push({ project: slug, finishFailed: true });
+        continue;
+      }
+      const state = readState(store, slug, epoch);
+      if (!coolingDown(store, registration, epoch, state, now)) eligible.set(slug, { state, ids: [] });
+    }
+    if (eligible.size === 0) return pending;
+    const records = readIssues(store, projects);
+    for (const item of records.values()) {
+      if (item.status !== "observation") eligible.get(item.project)?.ids.push(item.id);
+    }
+    for (const [project, { state, ids }] of eligible) {
+      const { fingerprint } = snapshot(store, project, records, ids);
+      if (!processed(state, fingerprint)) pending.push({ project, fingerprint });
+    }
+    return pending;
+  }
+  const { project, fingerprint, runId } = request;
+  const registration = projects.find(({ slug, aliases }) => slug === project ||
+    (operation === "finish" && aliases?.includes(project)));
+  if (!registration) return operation === "finish" ? "discarded" : null;
+  if (operation === "begin") {
+    recoverFinishes(store, projects, registration, epoch);
+    const state = readState(store, project, epoch);
+    if (coolingDown(store, registration, epoch, state, Date.now())) return null;
+    const current = snapshot(store, project, readIssues(store, projects));
+    if (current.fingerprint !== fingerprint || processed(state, fingerprint)) return null;
+    // Settings saves take this same lock, so the admitted model cannot change.
+    const model = effectiveWickModel(store, request.fallbackModel);
+    state.attempt = { fingerprint, runId, status: "running" };
+    writeState(store, project, state);
+    return { input: current.input, model, epoch };
+  }
+  if (request.epoch !== undefined && request.epoch !== epoch) return "discarded";
+  if (request.deferred) return applyFinish(store, projects, registration, epoch, request);
+  let finish = readFinish(store, project);
+  if (finish && !sameAttempt(finish, epoch, runId, fingerprint)) {
+    // Resolve the existing record before staging a result for another attempt.
+    replayFinish(store, projects, registration, epoch, finish);
+    finish = undefined;
+  }
+  if (!finish) {
+    finish = completionRecord(request, epoch);
+    writeWickStateFileLocked(store, finishFile(project), finish);
+  }
+  return replayFinish(store, projects, registration, epoch, finish);
 }
 
 function linkedIds(text, findIssue, project, projects) {
@@ -172,7 +263,7 @@ function takeProducerLock(store) {
     }
     const current = lstatSync(path);
     if (current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("Wick producer lock changed");
-    return () => closeSync(fd);
+    return { fd, release: () => closeSync(fd) };
   } catch (error) {
     closeSync(fd);
     throw error;
@@ -180,10 +271,12 @@ function takeProducerLock(store) {
 }
 
 export function startWickWorker(store, { run, checkout, intervalMs }, perform, fallbackModel) {
-  let releaseProducer = takeProducerLock(store);
+  const producer = takeProducerLock(store);
+  let releaseProducer = producer.release;
   const controller = new AbortController();
   const { signal } = controller;
   const activity = new Map();
+  const pendingFinishes = new Map();
   let timer;
   let reconciling = false;
   let checkFailed = false;
@@ -192,6 +285,14 @@ export function startWickWorker(store, { run, checkout, intervalMs }, perform, f
     releaseProducer?.();
     releaseProducer = null;
   };
+
+  async function saveFinish(project) {
+    const { request, report, defer } = pendingFinishes.get(project);
+    const outcome = await perform("finish", request, producer.fd);
+    pendingFinishes.delete(project);
+    if (outcome === "deferred") defer();
+    else report(outcome);
+  }
 
   async function recommendation(candidate, trigger) {
     const { project, fingerprint } = candidate;
@@ -228,9 +329,9 @@ export function startWickWorker(store, { run, checkout, intervalMs }, perform, f
         deferred = !runSignal.aborted && error?.code === "WICK_DEFERRED";
       }
       if (signal.aborted) { report("cancelled"); return; }
-      const outcome = await perform("finish", { ...attempt, text, deferred });
-      if (outcome === "deferred") defer();
-      else report(outcome);
+      const request = { ...attempt, epoch: admitted.epoch, text, deferred, completedAtMs: Date.now() };
+      pendingFinishes.set(project, { request, report, defer });
+      await saveFinish(project);
     } finally {
       if (activity.get(project)?.status === "running") activity.delete(project);
     }
@@ -239,19 +340,31 @@ export function startWickWorker(store, { run, checkout, intervalMs }, perform, f
   async function reconcile(trigger) {
     reconciling = true;
     try {
-      const pending = await perform("scan");
+      let failed = false;
+      function recordFailure(project) {
+        if (!signal.aborted && !checkFailed) log("reconcile_failed", { trigger, project });
+        failed = true;
+      }
+      async function check(project, task) {
+        try { await task(); }
+        catch { recordFailure(project); }
+      }
+      // Retry each unsaved result once per poll. Skip projects still waiting for
+      // persistence so a broken state file cannot block unrelated projects.
+      for (const project of pendingFinishes.keys()) {
+        if (signal.aborted) return;
+        await check(project, () => saveFinish(project));
+      }
+      if (signal.aborted) return;
+      const pending = await perform("scan", { unsavedProjects: [...pendingFinishes.keys()] });
       const pendingProjects = new Set(pending.map(({ project }) => project));
       for (const project of activity.keys()) if (!pendingProjects.has(project)) activity.delete(project);
-      // One model run globally and per project. Snapshot changes during a run
-      // coalesce at publication, then the next check picks up the newest input.
-      let failed = false;
+      // One model run globally. The first eligible check after a completion
+      // uses the newest snapshot, coalescing edits made while Wick waits.
       for (const candidate of pending) {
         if (signal.aborted) return;
-        try { await recommendation(candidate, trigger); }
-        catch {
-          if (!signal.aborted && !checkFailed) log("reconcile_failed", { trigger, project: candidate.project });
-          failed = true;
-        }
+        if (candidate.finishFailed) recordFailure(candidate.project);
+        else await check(candidate.project, () => recommendation(candidate, trigger));
       }
       checkFailed = failed;
     } catch {
