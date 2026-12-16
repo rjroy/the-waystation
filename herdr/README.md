@@ -215,19 +215,28 @@ Saving does not start a run, enable generation, or alter existing output.
 
 ### Read Wick Magazine
 
-Select **Wick Magazine** beside **Wick Dashboard** in a ready Space. This
-opens the saved issue directly, without a Dashboard refresh or model call.
-Choose a story in **Contents**, use **Previous page** or **Next page**, or
-return to **Contents**. **Inspect sources** shows the current page's
-evidence. The local bookmark holds an address and scroll position, not an
-offline copy. Reopening checks the saved edition and scope again.
+Select **M** (**Wick Magazine**) beside **What’s next?** or in the folded
+rail. On Linux, if `~/.local/share/wick/latest.html` has been published,
+one click opens it in your default browser on this computer. No ready
+Space or Waystation connection is needed to open that local file, even
+when a remote Space is selected. If the browser cannot open it, Herdr
+reports the error instead of switching to the native reader.
+
+On Windows, or when there is no local HTML edition on Linux, **M**
+opens or selects the native Wick tab in a ready Space. This reads the
+saved issue without a Dashboard refresh or model call. Choose a story
+in **Contents**, use **Previous page** or **Next page**, or return to
+**Contents**. **Inspect sources** shows the current page's evidence.
+The native bookmark holds an address and scroll position, not an offline
+copy. Reopening the native reader checks the saved edition and scope again.
 
 **No magazine yet.** means no issue is published for this scope. **Check
 for a magazine** only reads the feed. If access changes or an issue expires,
 check the configured HTTPS origin and project pin. An older adapter or
 service might not support magazines; update the service, adapter, sidebar
-and dashboard mod together. Select Dashboard explicitly to read the legacy
-briefing. Neither feed substitutes for the other.
+and dashboard mod together. Choose **Dashboard archive** in the native
+Wick tab to read saved Dashboard briefings. Neither feed substitutes
+for the other.
 
 Magazine figures use the [same Linux profile and private cache](#read-wick-dashboard)
 as Dashboard. The adapter fetches the authorized page even on a cache hit,
@@ -237,9 +246,8 @@ belong in the layout. See [authority access and retention](../README.md#wick-mag
 
 ### Read Wick Dashboard
 
-1. With a Space ready, select the **Wick Dashboard** icon beside
-   **What’s next?** or in the folded rail. This opens or selects one
-   native dashboard tab in that Space. Switch back to your terminal as
+1. In the native Wick tab, choose **Dashboard archive**. To open the live
+   briefing, choose **Return to live**. Switch back to your terminal as
    usual. The briefing uses the effective URL and layout pin, not the
    terminal's current directory.
 2. In live mode the tab shows the latest eligible saved edition before

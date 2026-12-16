@@ -650,6 +650,7 @@ function herdrClients(f) {
   const context = vm.createContext({ URL });
   const config = { command: adapter, args: [], url: f.tls.url, project: "alpha" };
   const api = {
+    checking: () => false,
     async exec(file, args) {
       assert.equal(file, adapter);
       const { url, operation, params, project } = JSON.parse(args.at(-1));
@@ -659,12 +660,14 @@ function herdrClients(f) {
     },
     closeOverlay() {},
     hc() {},
+    home: () => "/fixture/home",
     layout: () => ({
       spaces: { content: { mod: "waystation-creations", props: { part: "spaces", waystationService: config } } },
       sidebar: {}, wick: {},
     }),
     layoutOptions: () => ({}),
     machines() { return []; },
+    notify() { assert.fail("The client and detail overlay must not post Herdr notifications"); },
     openOverlay() {},
     panes() { return []; },
     run(command) { assert.fail(`The client and detail overlay must not run Herdr commands: ${command}`); },

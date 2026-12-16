@@ -155,6 +155,7 @@ function glyphFill(node, glyph) {
 async function host(state, target = mod) {
   const calls = [];
   const clipboard = [];
+  const notifications = [];
   const pending = [];
   const timers = new Set();
   let elapsed = 0;
@@ -235,6 +236,11 @@ async function host(state, target = mod) {
     closeOverlay: id => state.onCloseOverlay?.(id) ?? null,
     openOverlay: args => calls.push({ command: "overlay", args }),
     exec: (file, args, options) => state.exec?.(file, args, options) ?? null,
+    home: () => state.home ?? "/fixture/home",
+    notify: notification => {
+      notifications.push({ ...notification });
+      return `notification-${notifications.length}`;
+    },
     appHome: () => state.appHome ?? profile,
     readTextFile: async (path, options) => state.readTextFile?.(path, options) ?? null,
     writeTextFile: async (path, value, expected) => state.writeTextFile(path, value, expected),
@@ -299,7 +305,7 @@ async function host(state, target = mod) {
     try { return render(cx); }
     finally { rendering = false; }
   };
-  return { view, calls, clipboard, cx, settle, tick };
+  return { view, calls, clipboard, notifications, cx, settle, tick };
 }
 
 test("expanded Waystation sidebar headings show five distinct section icons", async () => {
@@ -2281,23 +2287,95 @@ async function clickRow(h, row) {
   await h.settle();
 }
 
-async function wickReaderSidebar(state) {
+const wickReaderHome = "/fixture/Wick Reader's Home";
+const wickLatestHtml = `${wickReaderHome}/.local/share/wick/latest.html`;
+
+function wickReaderExec(exec, {
+  published = false, launches = [],
+  open = () => ({ code: published ? 0 : 2, stdout: "", stderr: "" }),
+} = {}) {
+  return async (file, args, options) => {
+    if (file === "/usr/bin/test") {
+      assert.deepEqual([...args], ["-f", wickLatestHtml]);
+      assert.equal(options?.on ?? null, null, "look up the edition on the desktop host");
+      return { code: published ? 0 : 1, stdout: "", stderr: "" };
+    }
+    if (file === "/usr/bin/xdg-open") {
+      launches.push({ file, args: [...args], on: options?.on ?? null });
+      return open();
+    }
+    return exec(file, args, options);
+  };
+}
+
+async function wickReaderSidebar(state, standalone) {
   const configured = withService(linuxService);
   const { mod, props } = find(configured, "wick").content;
   const sidebar = await host({
     ...state,
-    layout: configured, creationProps: props, liveCreations: true,
+    home: wickReaderHome, layout: configured, creationProps: props, liveCreations: true,
     agents: [], terminals: [],
-    exec: serviceExec(linuxService, [], ({ operation }) => {
+    exec: wickReaderExec(serviceExec(linuxService, [], ({ operation }) => {
       assert.equal(operation, "projects.list");
       return serviceResult({ projects: [] });
-    }),
+    }), standalone),
   }, mod);
   await sidebar.settle();
   return sidebar;
 }
 
 const magazineProbeKey = spaceId => `waystation.wick-magazine-probe.v1:${spaceId}`;
+
+test("Wick Magazine M opens the local latest HTML in one click from a remote space", async t => {
+  for (const layout of ["ready", "loading"]) {
+    await t.test(layout, async () => {
+      const space = nativeSpace("remote/wick", "/fixture/remote", "remote", { active: true });
+      const launches = [];
+      const shared = {};
+      const sidebar = await wickReaderSidebar({
+        spaces: [space], machines: [{ name: "remote", layout }], shared,
+      }, { published: true, launches });
+      const action = actionableRows(sidebar.view.render(), "Wick Magazine").find(row => text(row) === "M");
+      assert.ok(action, "the sidebar offers an M button for Wick Magazine");
+      assert.deepEqual(launches, [], "rendering the sidebar must not open the browser");
+
+      await clickRow(sidebar, action);
+      assert.deepEqual(launches, [{ file: "/usr/bin/xdg-open", args: [wickLatestHtml], on: null }],
+        "one click launches the local opener with the home-relative edition as a single argument");
+      assert.equal(action.isDisabled, false, "the desktop opener does not require a ready remote layout");
+      assert.equal(action.tabStop, true);
+      assert.deepEqual(sidebar.calls, [], "do not open a picker, native tab, or terminal");
+      assert.equal(shared[magazineProbeKey(space.id)], undefined, "the local opener does not wait for a native reader");
+    });
+  }
+});
+
+test("Wick Magazine M reports a failed browser opener without native navigation", async t => {
+  for (const [failure, open] of [
+    ["nonzero exit", () => ({ code: 4, stdout: "", stderr: "Desktop opener failed" })],
+    ["startup error", () => { throw new Error("Desktop opener could not start"); }],
+  ]) {
+    await t.test(failure, async () => {
+      const space = nativeSpace("local/wick", "/fixture/local", null, { active: true });
+      const launches = [];
+      const shared = {};
+      const sidebar = await wickReaderSidebar({
+        spaces: [space], machines: [{ name: null, layout: "ready" }], shared,
+      }, { published: true, launches, open });
+      const action = actionableRows(sidebar.view.render(), "Wick Magazine").find(row => text(row) === "M");
+      assert.ok(action && !action.isDisabled);
+
+      await clickRow(sidebar, action);
+      assert.equal(launches.length, 1, "try the browser opener once");
+      assert.equal(sidebar.notifications.length, 1, "show exactly one notification");
+      const [notification] = sidebar.notifications;
+      assert.equal(notification.level, "error");
+      assert.match(`${notification.title} ${notification.body ?? ""}`, /wick/i);
+      assert.deepEqual(sidebar.calls, [], "opening the browser failed, so leave Herdr navigation alone");
+      assert.equal(shared[magazineProbeKey(space.id)], undefined, "do not start native fallback");
+    });
+  }
+});
 
 async function acknowledgeMagazineProbe(sidebar, shared, spaceId) {
   const key = magazineProbeKey(spaceId);
@@ -2311,7 +2389,7 @@ async function acknowledgeMagazineProbe(sidebar, shared, spaceId) {
   await sidebar.tick(25);
 }
 
-test("Wick Magazine opens or reselects one native mod tab per ready space without changing terminals", async () => {
+test("Wick Magazine without local HTML opens or reselects one native mod tab per ready space without changing terminals", async () => {
   const shell = { id: "tab-shell", name: "Wick Magazine", active: true };
   const remoteShell = { id: "remote/tab-shell", name: "Shell", active: true };
   const restored = { id: "remote/tab-restored", name: "My briefing", active: false };
@@ -2323,10 +2401,11 @@ test("Wick Magazine opens or reselects one native mod tab per ready space withou
     { pane: "remote/pane-shell", tab: remoteShell.id, terminal: "remote/terminal-remote" },
   ];
   const shared = {};
+  const launches = [];
   const sidebar = await wickReaderSidebar({
     spaces: [local, remote], panes, shared,
     machines: [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }],
-  });
+  }, { launches });
   async function invoke() {
     const row = actionableRows(sidebar.view.render(), "Wick Magazine")[0];
     assert.ok(row, "the sidebar offers a Wick Magazine action");
@@ -2365,11 +2444,13 @@ test("Wick Magazine opens or reselects one native mod tab per ready space withou
   remote.tabs.pop();
   panes.shift();
   assertOpens(await invoke(), remote);
+  assert.deepEqual(launches, [], "an unpublished local edition does not launch the desktop opener");
 });
 
-test("Wick Magazine cannot open a tab without a ready shown space", async () => {
+test("Wick Magazine in native-only mode cannot open a tab without a ready shown space", async () => {
   for (const status of ["none", "loading", "unavailable"]) {
     const sidebar = await wickReaderSidebar({
+      window: { platform: "windows", active: true, visible: true },
       spaces: [
         nativeSpace("local", "/fixture/local"),
         nativeSpace("remote/other", "/fixture/remote", "remote", { active: status !== "none" }),
@@ -2395,6 +2476,8 @@ async function assertMagazineWithoutDashboardGeneration(session, reader) {
 
 test("the Wick sidebar replaces the live Dashboard entry with Magazine without generating a briefing", async () => {
   const session = settingsSession(profile, {}, { dashboardDestination: null });
+  session.state.home = wickReaderHome;
+  session.state.exec = wickReaderExec(session.state.exec);
   const [space] = session.state.spaces;
   const shell = { id: "tab-shell", name: "Shell", active: true };
   const [readerTab] = space.tabs;
