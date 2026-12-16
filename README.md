@@ -199,6 +199,29 @@ WAYSTATION_URL=https://waystation.example.ts.net waystation service wick latest 
 
 For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in-herdr). Wick's mascot reference is `public/assets/moth-atlas.webp` from the `rjroy.github.io` vault. The sprite sheet is not a runtime dependency.
 
+### Wick Magazine
+
+[Open Wick Magazine in Herdr](herdr/README.md#read-wick-magazine) to read a saved issue. This is a separate feed of V2 pages, not a new Dashboard format. Its only public operations are HTTPS `POST /v1/wick/magazine/manifest` and `/page` under the same prefix. A project pin is a selector, **not authentication**: admit only readers trusted with the whole portfolio. An empty feed, missing edition, or failed read never starts a job.
+
+**The packaged daemon reads saved issues by default.** To publish an authored JSON manuscript without calling a model, [configure the private Magazine socket](docs/waystation-installer.md#optional-local-magazine-publishing) and use `waystation-magazine publish` on the service host. Never forward the socket through ingress.
+
+The [editor assignment](docs/wick-editor-assignment.md) and [editorial brief](docs/wick-editorial-brief.md) describe a separate, standalone HTML edition. The JSON publisher does not accept HTML. The package installs no daily schedule.
+
+**Commissioning is separate from manual publication.** Neither a Dashboard setting, saved Wick model, environment variable, nor the operator CLI enables spending. Commissioning requires a separately approved authority integration calling `startService` with `magazine: { operatorSocket, dashboardDirectory, reserveInference }`. Use the upgraded guarded OpenCode host in a neutral directory. The trusted reservation implementation must enforce the approved HTTPS provider, configuration revision, model and spending ceiling for each run, verify the binding before disclosure, and settle the reservation even on cancellation. No such live provider grant is included. Do not substitute a local estimate or a model's assertion of its cost.
+
+On the commissioning host, set `WAYSTATION_MAGAZINE_SOCKET` to the separate owner-only (0600) Unix socket in a private directory. The CLI takes one JSON object on stdin; keep approvals and replies private:
+
+```sh
+waystation-magazine commission < approved-request.json
+waystation-magazine status < job-id.json
+```
+
+- A commission contains `requestId`, an absolute `deadline` in Unix milliseconds (within 24 hours), and `authorization`. The latter contains `scope` (`project` or null plus the exact `projects` list), `knowledge` (eligible `{project,path}` pairs), `provider` (`endpoint`, `model`, `revision`), and `budget` (`maxAssignments` up to 8, positive `maxCost` in provider units, `maxActiveMs` up to 2,400,000). Treat submitted evidence and drafts as provider disclosures. No automatic scheduling or image calls.
+- `status`, `pause`, `resume`, and `cancel` take `{"jobId":"…"}`. Pause drains an admitted assignment; resume never extends a deadline. Jobs run serially and share Dashboard's producer slot. Retry a lost acknowledgement with the **same** request ID and approval. A held or unknown outcome does not automatically retry. Reconcile uncertain charges with the provider by run ID; an unconfirmed guard also blocks new opens until cleanup succeeds.
+- The private sibling `.<store-name>.magazine/` holds the ledger, temporary drafts and immutable issues. Keep it out of Git. Only the atomically switched head index makes a bundle readable. Standalones have their own edition IDs and never replace the full issue. Reads require current exact membership and identity. Retention is seven days plus eligible heads, with a 64-bundle/128 MiB archive ceiling. The ledger retains ordinary outcomes for seven days and unresolved outcomes for operator review. Capacity exhaustion holds publication rather than discarding a readable issue.
+
+Roll out the service reader, adapter and both Herdr mods before any writer. Verify empty and saved reads with generation off. For rollback, stop commissions and retain compatible readers and bundles. This does not change the Dashboard chain, tracked-archive policy or OS launcher.
+
 ### Wick Dashboard
 
 [Open Wick Dashboard in Herdr](herdr/README.md#read-wick-dashboard) for a dated briefing on one project or the whole portfolio. It reads the latest saved edition for the layout's scope. Saved editions and replay remain readable with generation off. The dashboard does not change project work.
@@ -216,16 +239,28 @@ WAYSTATION_WICK_DASHBOARD_DIRECTORY=/absolute/path/to/wick-neutral
 
 Omit `WAYSTATION_WICK_DASHBOARD` to leave generation off. This setting is independent of `WAYSTATION_WICK=1`, which starts the periodic **What's next?** worker. Both use the [shared Wick model](#shared-wick-model) and the shared OpenCode service's existing provider connection.
 
+#### Roll out V2 publication
+
+V1 is the default for new editions. Before enabling V2 writes, upgrade the shared OpenCode guard and roll out dual readers to the service, CLI, archive tooling, and every supported Herdr installation (both adapter and dashboard mod). Verify mixed V1/V2 replay with generation off and check [Herdr's Linux figure cache](herdr/README.md#read-wick-dashboard) on clients that will display figures. Only then set `WAYSTATION_WICK_DASHBOARD_PUBLICATION_VERSION=2` in the Waystation service process environment. This selects the format; it does not enable generation.
+
+To stop V2 writes, unset the version setting to return the writer to V1, or turn generation off entirely. Keep the dual readers in place for saved V1 and V2 editions, including replay with generation off. Do not downgrade readers over an archive that contains V2 editions.
+
+#### Guard and privacy
+
 On the shared OpenCode host, use a dedicated absolute directory outside every Git or Mercurial checkout. Set `dashboardDirectory` in the existing Waystation plugin entry's `options` to the same canonical absolute path as `WAYSTATION_WICK_DASHBOARD_DIRECTORY`; keep the existing HTTPS configuration, do not add a second plugin entry, and do not register this directory as a project. The host guard refuses to open a dashboard session if the configured directory and active project location do not match, if the directory overlaps a VCS checkout, or if it cannot verify the model configuration.
 
-The guard exposes ten scoped, read-only investigation tools for registered verified checkouts, Git, Waystation data, and the preceding edition. Evidence is requested only through `POST /v1/wick/dashboard/investigate` with an ephemeral token bound to that run; this is not arbitrary shell access or delegation. The guard denies all other tools and permissions, isolates the prompt and admitted investigation results from ambient session context, and limits a run to eight model steps, 24 tool calls, 16 KiB per tool result, and a five-minute lease. It refuses nonempty provider, model, or selected-variant request-body overlays, and defers if it cannot verify those settings. These are host-guard limits, not a promise of exactly one model request.
+The guard allows only scoped tools for verified registered checkouts, Git, Waystation data, and eligible editions. Investigation uses `POST /v1/wick/dashboard/investigate` with an ephemeral token bound to the run, not shell access or delegation. The guard isolates the prompt and tool results from ambient session context. It refuses nonempty provider, model, or variant overrides in the request body and defers if it cannot verify those settings.
 
-The generated edition's `evidence.sources` registry retains every successful investigation result, including excerpts not cited by the generated prose, so the evidence trail can be inspected during replay. These results are archived and expire with the edition under the [archive retention policy](#wick-dashboard-archive). Retained editions created before live investigation remain replayable. Treat provider access, ingress reachability, and archive retention as privacy boundaries: the selected provider receives evidence returned during the run, and every client admitted by trusted HTTPS ingress can request the permitted portfolio and archive scope. Keep secrets and unrelated private data out of registered checkout and Waystation content. If the authority opts in to tracking the archive in Git, keep the store repository and its remotes private. Saved editions and replay remain available with generation disabled.
+Successful evidence reads are saved in `evidence.sources` even if the edition does not cite them, and expire with it under the [archive retention policy](#wick-dashboard-archive). V2 history reads, including the preceding edition, are the exception: they require the exact project scope and return run-only context with no source ID. Waystation does not include those results in evidence, diagnostics, logs, or the new edition's payload. Existing V1 editions keep any stored prior-edition excerpts until the containing edition expires. The provider still receives evidence and run context; this exception does not limit provider retention or prevent paraphrase. Keep secrets and unrelated private data out of registered checkouts and Waystation content. If you opt in to Git tracking for the archive, keep the store repository and remotes private.
+
+V2 can run one optional draft check for structural feedback, including rough fit and contrast estimates. Wick does not see a render, and the check neither verifies claims nor approves publication. Dashboard figures come from validated geometry, with no automated image generation or image ingestion.
 
 #### Limits and recovery
 
 - Selecting the live tab can refresh a stale edition. Freshness defaults to one hour from publication; `WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS` overrides it in positive whole milliseconds. There is no scheduled refresh or automatic retry. An empty portfolio does not call the model.
-- Per store, one run can be active, starts are at least one minute apart, and a run has a five-minute deadline. Matching requests join it; other scopes get busy rather than queuing. After a failure, automatic refresh has a five-minute cooldown. **Refresh** skips freshness and that cooldown, not the other limits. The guard allows up to eight model steps and 24 investigation tool calls per run; these limits do not promise a fixed number of model requests. Evidence and generated JSON are each capped at 64 KiB, so a briefing can cover a subset of the available work.
+- Per store, one run can be active, starts are at least one minute apart, and a run has a five-minute deadline. Matching requests join it; other scopes get busy rather than queuing. After a failure, automatic refresh has a five-minute cooldown. **Refresh** skips freshness and that cooldown, not the other limits.
+- Under the five-minute lease, the guard allows up to eight model steps and 24 tool calls, including V2 history and draft checks. These limits do not promise a fixed number of model requests. Investigation results are capped at 16 KiB each. The initial snapshot is capped at 32 KiB. Evidence and V2 history context share a 64 KiB budget; the generated document has its own 64 KiB limit. A briefing can cover only part of the available work.
+- V2 allows four nested group levels, 128 flow nodes, 512 marks, and 2,048 points per document, with at most 16 figures and 512 KiB of compiled SVG per batch.
 - A failed update does not replace a saved edition. Look for `waystation-dashboard` in the service logs to trace refreshes and see whether cleanup was confirmed for the run ID.
 
 **If cleanup is pending**, only the original OpenCode guard instance recorded for that run can confirm it. Reconnect to that instance if it is still running, then try **Refresh**. A replacement guard cannot confirm cleanup, even on the same host and directory. Neither an expired deadline nor a Waystation restart clears the block. If the original guard identity is lost, there is no supported override: saved editions and replay remain available within their scope, but generation stays blocked. Do not delete the lock, edit the run state, or restore older state to bypass the block.

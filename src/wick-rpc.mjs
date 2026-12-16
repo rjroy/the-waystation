@@ -1,4 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { magazineKinds } from "./magazine-assignment.mjs";
 
 const key = { type: "string", minLength: 1, maxLength: 256 };
 const shape = (properties, required = Object.keys(properties)) => ({
@@ -12,6 +13,8 @@ const capabilityLength = 43;
 const evidenceToken = { type: "string", minLength: capabilityLength, maxLength: capabilityLength };
 export const validDashboardEvidenceToken = (value) =>
   typeof value === "string" && value.length === capabilityLength && !/[^A-Za-z0-9_-]/.test(value);
+export const dashboardSnapshotHeading = "\nWaystation evidence snapshot:\n";
+export const dashboardPublicationSnapshotBytes = 32 * 1024;
 
 export const wickRpc = Rpc.define({
   id: "waystation-wick",
@@ -31,8 +34,13 @@ export const dashboardRpc = Rpc.define({
   methods: {
     identity: { input: shape({}), output: shape({ binding: key }), errors: unavailable },
     open: {
-      input: shape({ runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key, evidenceToken },
-        ["runID", "deadline", "model"]),
+      input: shape({
+        runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key, evidenceToken,
+        publicationVersion: { type: "integer", enum: [1, 2] },
+        assignment: { type: "string", enum: magazineKinds },
+        provider: shape({ endpoint: { type: "string", maxLength: 512 }, model: key, revision: key }),
+        promptDigest: { type: "string", minLength: 64, maxLength: 64 },
+      }, ["runID", "deadline", "model"]),
       output: session,
       errors: unavailable,
     },

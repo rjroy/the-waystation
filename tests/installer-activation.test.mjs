@@ -28,13 +28,14 @@ function writeJson(path, value) {
   write(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function writeApp(dir, version, marker) {
+function writeApp(dir, version, marker, { magazineCli = false } = {}) {
   const bin = {
     waystation: "./bin/waystation.mjs",
     "waystation-service": "./bin/waystation-service.mjs",
     ...(version === nextVersion ? {} : { "waystation-backup": "./bin/waystation-backup.mjs" }),
     "waystation-migrate": "./bin/waystation-migrate.mjs",
     ...(version === nextVersion ? { "waystation-herdr": "./bin/waystation-herdr.mjs" } : {}),
+    ...(magazineCli ? { "waystation-magazine": "./bin/waystation-magazine.mjs" } : {}),
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   writeJson(join(dir, "package.json"), { name: "the-waystation", version, type: "module", bin, exports });
@@ -84,7 +85,7 @@ function writeOpenCodeConfig(path, ...plugins) {
 `);
 }
 
-function fixture(t, form = "string") {
+function fixture(t, form = "string", { magazineCli = false } = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-activation-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
@@ -111,7 +112,7 @@ function fixture(t, form = "string") {
 
   const marker = join(dir, "unexpected-command");
   writeApp(appDir, currentVersion, marker);
-  writeApp(nextAppDir, nextVersion, marker);
+  writeApp(nextAppDir, nextVersion, marker, { magazineCli });
   writeHerdrPayload(join(artifact, "herdr"));
   writeJson(join(herdrHome, "layouts/main.json"), { id: "stock-layout" });
 
@@ -333,11 +334,18 @@ for (const kind of ["wrapper", "foreign symlink"]) {
   });
 }
 
-function lifecycleFixture(t, { herdr = false, backup = false } = {}) {
-  const f = fixture(t, "object");
+function optInMagazine(f, magazineSocket) {
+  const host = JSON.parse(readFileSync(f.config, "utf8"));
+  writeJson(f.config, { ...host, service: { ...host.service, magazineSocket } });
+}
+
+function lifecycleFixture(t, { herdr = false, backup = false, magazine = false } = {}) {
+  const f = fixture(t, "object", { magazineCli: magazine });
   const herdrActivation = herdr ? configureHerdrActivation(f) : undefined;
   const backupActivation = backup ? existingBackup(f) : undefined;
   if (backupActivation) optInBackup(f, backupActivation.path);
+  const magazineSocket = magazine ? join(dirname(f.service.socket), "magazine.sock") : undefined;
+  if (magazine) optInMagazine(f, magazineSocket);
   const receipt = join(f.env.XDG_STATE_HOME, "waystation/receipts/upgrade.json");
   mkdirSync(dirname(receipt), { recursive: true, mode: 0o700 });
   const before = {
@@ -351,7 +359,7 @@ function lifecycleFixture(t, { herdr = false, backup = false } = {}) {
     f.service.store, f.artifact, f.appDir, f.env.TMPDIR,
     ...(backupActivation ? [backupActivation.packageLink, backupActivation.previousApp] : []),
   ].map((path) => [path, snapshot(path)]);
-  return { ...f, receipt, before, untouched, herdrActivation, backupActivation };
+  return { ...f, receipt, before, untouched, herdrActivation, backupActivation, magazineSocket };
 }
 
 function approvedDigest(f) {
@@ -836,6 +844,89 @@ function readinessTarget(f, appDir) {
     entrypoint: join(appDir, "bin/waystation-service.mjs"), socket: f.service.socket };
 }
 
+test("linked magazine opt-in is planned, activated, verified and rolled back", (t) => {
+  const f = lifecycleFixture(t, { magazine: true });
+  const { status, body } = plan(f);
+  assert.equal(status, 0, JSON.stringify(body.errors));
+  assert.ok(JSON.stringify(body).includes(f.magazineSocket), "preview must identify the opted-in socket");
+  const approve = body.activation.digest;
+  const registration = { unit: f.service.unit, unitSource: f.service.unitSource };
+  const oldTarget = readinessTarget(f, f.appDir);
+  const newTarget = { ...readinessTarget(f, f.nextAppDir), magazineSocket: f.magazineSocket };
+  const applied = publicCommand(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.deepEqual(applied.body.operations, [
+    ["inspect", registration], ["verify", oldTarget], ["activate", newTarget, join(f.nextAppDir, "bin/waystation.mjs")],
+  ]);
+
+  const unit = readFileSync(f.service.unitSource, "utf8");
+  const assignments = [...unit.matchAll(/ WAYSTATION_MAGAZINE_SOCKET=(\S+)/g)];
+  assert.equal(assignments.length, 1, "the inline ExecStart must assign the magazine socket once");
+  assert.equal(assignments[0][1].replace(/^%t(?=\/)/, f.service.runtimeDir), f.magazineSocket);
+  assert.equal(unit.replace(assignments[0][0], ""), f.before.unit.toString("utf8")
+    .replace(oldTarget.entrypoint, newTarget.entrypoint), "preserve the other unit bytes");
+  assert.ok(!readFileSync(f.openCodeConfig, "utf8").includes(f.magazineSocket), "keep the operator socket out of client configuration");
+  assertUnrelatedState(f);
+
+  const active = snapshot(f.dir);
+  const verified = publicCommand(f, "verify", { approve });
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(verified.body.operations, [["verify", newTarget]]);
+  assert.deepEqual(snapshot(f.dir), active, "verify must not write");
+
+  const rolledBack = publicCommand(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.deepEqual(rolledBack.body.operations, [["inspect", registration], ["activate", oldTarget, f.before.cli]]);
+  assertRestored(f);
+});
+
+test("linked magazine socket must be an absolute, distinct sibling in a private directory", (t) => {
+  const f = fixture(t, "string", { magazineCli: true });
+  const cases = [
+    ["relative", "magazine.sock"],
+    ["same as the service socket", f.service.socket],
+    ["in another directory", join(f.service.runtimeDir, "magazine.sock")],
+    ["in a non-private directory", join(dirname(f.service.socket), "magazine.sock")],
+  ];
+  for (const [name, socket] of cases) {
+    if (name === "in a non-private directory") chmodSync(dirname(f.service.socket), 0o755);
+    optInMagazine(f, socket);
+    const { status, body } = plan(f);
+    assert.equal(status, 1, `plan accepted a magazine socket ${name}`);
+    assert.ok(body.errors?.some(({ code }) => ["config_invalid", "target_drift"].includes(code)),
+      JSON.stringify(body.errors));
+  }
+});
+
+test("linked magazine opt-in refuses a candidate without the packaged magazine CLI", (t) => {
+  const f = fixture(t);
+  const manifest = join(f.nextAppDir, "package.json");
+  const cli = join(f.nextAppDir, "bin/waystation-magazine.mjs");
+  assert.equal(JSON.parse(readFileSync(manifest, "utf8")).bin["waystation-magazine"], undefined);
+  assert.equal(lstatSync(cli, { throwIfNoEntry: false }), undefined);
+  assert.equal(plan(f).status, 0, "the same candidate remains compatible without the opt-in");
+
+  optInMagazine(f, join(dirname(f.service.socket), "magazine.sock"));
+  for (const state of ["missing CLI", "unlisted executable"]) {
+    if (state === "unlisted executable") {
+      write(cli, readFileSync(join(f.nextAppDir, "bin/waystation.mjs")), 0o700);
+    }
+    const { status, body } = plan(f);
+    assert.equal(status, 1, `a candidate with ${state} must not receive an approved plan`);
+    assert.ok(body.errors?.some(({ code, path }) => code === "artifact_incompatible" &&
+      [manifest, cli].includes(path)), JSON.stringify(body.errors));
+  }
+});
+
+test("linked magazine plan rejects a different socket already recorded in the unit", (t) => {
+  const f = lifecycleFixture(t, { magazine: true });
+  const otherSocket = join(dirname(f.service.socket), "other-magazine.sock");
+  write(f.service.unitSource, f.before.unit.toString("utf8")
+    .replace("WAYSTATION_INGRESS=", `WAYSTATION_MAGAZINE_SOCKET=${otherSocket} WAYSTATION_INGRESS=`));
+  assertDrift(plan(f), f.service.unitSource);
+});
+
 test("upgrade retires a configured managed backup launcher and rollback restores its exact raw link", (t) => {
   const f = lifecycleFixture(t, { backup: true });
   const backup = f.backupActivation;
@@ -994,6 +1085,8 @@ test("public upgrade commands dispatch to approved service targets and verify wi
   assert.deepEqual(applied.body.operations, [
     ["inspect", registration], ["verify", oldTarget], ["activate", newTarget, join(f.nextAppDir, "bin/waystation.mjs")],
   ]);
+  assert.doesNotMatch(readFileSync(f.service.unitSource, "utf8"), /WAYSTATION_MAGAZINE_SOCKET=/,
+    "omitting service.magazineSocket must not enable the operator socket");
   assert.deepEqual(snapshot(unmanaged.path), unmanagedBefore, "an unconfigured sibling must be left alone");
   const prior = priorUpgradeReceipt(f.receipt);
   assert.equal(prior.transaction.digest, approve, "no opt-in means existing approvals retain their meaning");

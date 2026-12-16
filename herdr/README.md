@@ -213,6 +213,28 @@ The [shared setting](../README.md#shared-wick-model) survives service restarts
 and applies to future recommendations and Dashboard runs for all projects.
 Saving does not start a run, enable generation, or alter existing output.
 
+### Read Wick Magazine
+
+Select **Wick Magazine** beside **Wick Dashboard** in a ready Space. This
+opens the saved issue directly, without a Dashboard refresh or model call.
+Choose a story in **Contents**, use **Previous page** or **Next page**, or
+return to **Contents**. **Inspect sources** shows the current page's
+evidence. The local bookmark holds an address and scroll position, not an
+offline copy. Reopening checks the saved edition and scope again.
+
+**No magazine yet.** means no issue is published for this scope. **Check
+for a magazine** only reads the feed. If access changes or an issue expires,
+check the configured HTTPS origin and project pin. An older adapter or
+service might not support magazines; update the service, adapter, sidebar
+and dashboard mod together. Select Dashboard explicitly to read the legacy
+briefing. Neither feed substitutes for the other.
+
+Magazine figures use the [same Linux profile and private cache](#read-wick-dashboard)
+as Dashboard. The adapter fetches the authorized page even on a cache hit,
+compiles its validated geometry locally and releases the files after the
+last display. No launcher override, operator socket or provider credentials
+belong in the layout. See [authority access and retention](../README.md#wick-magazine).
+
 ### Read Wick Dashboard
 
 1. With a Space ready, select the **Wick Dashboard** icon beside
@@ -230,11 +252,29 @@ Saving does not start a run, enable generation, or alter existing output.
    edition to go stale. **Refresh** is disabled when generation is off.
 3. Choose **Replay edition** to see up to ten editions from the past seven
    days in the current scope, newest first. Select an edition by its UTC
-   publication time. Replay shows the original capture time, scope, text,
-   and chart values. A pinned layout can replay only that project's archive.
+   publication time. Replay shows the saved capture time, scope, text,
+   values, and figures. A pinned layout can replay only that project's archive.
    Replay does not refresh or call the model, even if you reselect the tab.
    Select **Return to live** to load the latest eligible edition, even
    when it is older than seven days, and resume live updates.
+
+The replay list can include both V1 and V2 editions, even with generation
+off. V2 pages label **Fact**, **Interpretation**, and **Imagination**.
+Use **Inspect sources** where available to see what a passage or figure
+references. Columns stack at narrow widths without changing reading order.
+Figures are illustrative diagrams, not generated images. Replay uses the
+saved composition, not a screenshot, so width and theme can change.
+
+On Linux, the local adapter uses `HERDR_APP_HOME` when set. Otherwise it
+uses `$XDG_CONFIG_HOME/herdr-app` if `XDG_CONFIG_HOME` is nonempty, or
+`$HOME/.config/herdr-app` if it is unset or empty. The path must be
+absolute; an invalid override or XDG config path does not fall back.
+The profile must already exist, be owned and writable by your user, and have no
+symlink components or write access for others. The adapter uses a private
+`wick-assets/` cache there for compiled figures (up to 256 files and 8 MiB),
+not for the archive. It checks access to the exact saved edition even on
+a cache hit. If graphics are unavailable, the caption and text equivalent
+stay readable.
 
 The standard layout mounts a second instance of `wick-dashboard` in the
 visible 8 px `work-bottom` spacer to detect when you return to the tab.

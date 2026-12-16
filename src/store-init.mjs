@@ -99,10 +99,11 @@ export function readStoreWorkerRoster(store) {
 export function validateControlRecords(store) {
   try {
     assertStoreDirectory(store);
-    readStoreEpoch(store);
-    readStoreIssuedIds(store);
+    const epoch = readStoreEpoch(store);
+    const issuedIds = readStoreIssuedIds(store);
     readStoreWorkerRoster(store);
     assertStoreDirectory(join(store, "projects"));
+    return { epoch, issuedIds };
   } catch (error) {
     if (error.code === "ENOENT") fail(`Store missing or damaged; initialize a new store or recover missing metadata: ${store}`);
     throw error;
@@ -543,14 +544,20 @@ function runLocked(store, { command, slug, newSlug, repository, name }) {
   else register(store, slug, repository, name);
 }
 
+const storeLockPath = store => join(dirname(store), `.${basename(store)}.waystation.lock`);
+export class StoreLockBusyError extends Error {}
+
+// A persistent sibling lock allows initialization and registration to share
+// the same inode even before the data directory exists.
+export function openStoreLock(store) {
+  return openSync(storeLockPath(store), constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+}
+
 // An optional inherited fd must remain open for the entire outer operation.
 // Acquiring flock on the shared open-file description is safely reentrant.
 function acquireStoreLock(store, action, inheritedFd, timeoutSeconds) {
-  const parent = dirname(store);
-  // A persistent sibling lock allows initialization and registration to share
-  // the same inode even before the data directory exists.
-  const lockPath = join(parent, `.${basename(store)}.waystation.lock`);
-  const fd = inheritedFd ?? openSync(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+  const lockPath = storeLockPath(store);
+  const fd = inheritedFd ?? openStoreLock(store);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1) fail(`Invalid lock file: ${lockPath}`);
@@ -558,9 +565,11 @@ function acquireStoreLock(store, action, inheritedFd, timeoutSeconds) {
     if (!pathStat.isFile() || pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) fail(`Invalid lock file: ${lockPath}`);
     // Without a command, util-linux flock interprets "3" as a descriptor.
     // The parent retains the lock through its shared open-file description.
-    const args = timeoutSeconds === undefined ? ["-x", "3"] : ["-x", "-w", String(timeoutSeconds), "3"];
+    const wait = timeoutSeconds === undefined ? [] : timeoutSeconds === 0 ? ["-n"] : ["-w", String(timeoutSeconds)];
+    const args = ["-x", ...wait, "3"];
     const result = spawnSync("flock", args, { stdio: ["inherit", "inherit", "inherit", fd] });
     if (result.error) fail(`Cannot acquire required flock lock: ${result.error.message}`);
+    if (timeoutSeconds === 0 && !result.signal && result.status === 1) throw new StoreLockBusyError("Store lock busy");
     if (result.signal || result.status !== 0) fail("Cannot acquire required flock lock");
     const lockedPath = lstatSync(lockPath);
     if (!lockedPath.isFile() || lockedPath.dev !== stat.dev || lockedPath.ino !== stat.ino) fail(`Invalid lock file: ${lockPath}`);
@@ -574,9 +583,13 @@ export function withStoreLock(store, action, inheritedFd) {
   return acquireStoreLock(store, action, inheritedFd);
 }
 
-export function withStoreLockTimeout(store, action, timeoutSeconds) {
+export function withStoreLockNoWait(store, action) {
+  return acquireStoreLock(store, action, undefined, 0);
+}
+
+export function withStoreLockTimeout(store, action, timeoutSeconds, inheritedFd) {
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) fail("Invalid store lock timeout");
-  return acquireStoreLock(store, action, undefined, timeoutSeconds);
+  return acquireStoreLock(store, action, inheritedFd, timeoutSeconds);
 }
 
 export function runAdmin(command) {

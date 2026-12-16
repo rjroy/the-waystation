@@ -160,7 +160,10 @@ function copyHerdr(payload) {
 
 function makeAppBinsExecutable(app) {
   const { bin } = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
-  for (const [command, relativePath] of Object.entries(appBins)) {
+  // Older artifacts remain installable; only the authority needs this CLI.
+  const commands = { ...appBins };
+  if (Object.hasOwn(bin ?? {}, "waystation-magazine")) commands["waystation-magazine"] = "./bin/waystation-magazine.mjs";
+  for (const [command, relativePath] of Object.entries(commands)) {
     if (bin?.[command] !== relativePath) fail("manifest_invalid", `Unexpected package bin for ${command}.`);
     const path = join(app, relativePath);
     inspectPath(path, "file", { code: "manifest_invalid" });

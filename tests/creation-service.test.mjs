@@ -673,9 +673,10 @@ function herdrClients(f) {
     setShared() { assert.fail("The client and detail overlay must not publish shared state"); },
     window() { return { platform: "linux" }; },
   };
+  let sequence = 0;
   const stubs = new Map(Object.entries({
     herdr: api,
-    crypto: { createHash },
+    crypto: { createHash, randomUUID: () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}` },
     "gpui-kit": { div() {} },
     "gpui-base": { Button: {}, h_flex() {}, ScrollHandle: { new: () => ({}) }, TextView: {}, v_flex() {} },
     "./sidebar.js": {

@@ -8,9 +8,12 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { captureDashboardEvidence } from "../src/dashboard-evidence.mjs";
 import { dashboardOperation } from "../src/dashboard-store.mjs";
 import { startService } from "../src/service-socket.mjs";
 import { readStoreEpoch } from "../src/store-init.mjs";
+import { projectRecords } from "../src/work-query.mjs";
+import { page, prose } from "./herdr-wick-publication-fixtures.mjs";
 
 const admin = fileURLToPath(new URL("../bin/waystation.mjs", import.meta.url));
 const dashboardMigrate = fileURLToPath(new URL("../scripts/waystation-dashboard-migrate.mjs", import.meta.url));
@@ -153,10 +156,11 @@ function fixture(t, projects = ["alpha"], {
       gates.add(stalled);
       return stalled;
     },
-    async start(generate = () => document("Fixture briefing.")) {
+    async start(generate = () => document("Fixture briefing."), options = {}) {
       const socket = join(cwd, `s${sockets++}`);
       const server = await startService({
         store, socket, dashboard: {
+          ...options,
           clock: () => now,
           runner(input) {
             calls.push(input);
@@ -907,6 +911,17 @@ test("new Dashboard publications record the investigation prompt version",
     assert.equal(edition.schemaVersion, 1, "bumping the prompt does not change the replay document format");
   });
 
+test("dashboard service accepts publicationVersion 2 and rejects invalid versions", async (t) => {
+  const f = fixture(t);
+  const generate = () => page(prose("fact", "Fixture briefing.", ["alpha"]));
+  for (const publicationVersion of [0, 3, "2", null]) {
+    await assert.rejects(f.start(generate, { publicationVersion }), /Invalid dashboard configuration/,
+      `invalid publicationVersion: ${JSON.stringify(publicationVersion)}`);
+  }
+  const service = await f.start(generate, { publicationVersion: 2 });
+  assert.equal((await service.latest(alpha)).edition, null, "the service starts with discovery V2 enabled");
+});
+
 test("pinned runner evidence excludes private content and external blocker records; output resolves against captured evidence",
   { timeout: 30_000 }, async (t) => {
     const f = fixture(t, ["alpha", "beta"]);
@@ -941,6 +956,36 @@ test("pinned runner evidence excludes private content and external blocker recor
     assert.deepEqual(edition.document, structured);
   });
 
+test("dashboard snapshot represents closed and active leads across projects under budget pressure", (t) => {
+  const projects = ["alpha", "beta", "gamma"];
+  const f = fixture(t, projects);
+  const padding = "standalone evidence ".repeat(10);
+  for (const project of ["alpha", "beta"]) {
+    for (let i = 0; i < 5; i++) f.create({ project, name: `Active lead ${i}: ${padding}` });
+    for (let i = 0; i < 2; i++) {
+      f.edit(f.create({ project, name: `Completed lead ${i}: ${padding}` }), { status: "closed" });
+    }
+  }
+
+  // Use the existing budget seam to force omissions without a large store fixture.
+  const budget = 3000;
+  const evidence = captureDashboardEvidence(
+    f.store, projectRecords(f.store), { project: null, projects }, budget, { publicationVersion: 2 },
+  );
+  assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= budget);
+  assert.deepEqual(evidence.projects.map(({ project }) => project).sort(), projects);
+  assert.deepEqual(evidence.totals, { open: 10, "in-progress": 0, closed: 4, blocked: 0 });
+  assert.deepEqual(evidence.coverage, {
+    totalProjects: 3, includedProjects: 3, totalIssues: 14, includedIssues: evidence.issues.length, partial: true,
+  });
+  assert.ok(evidence.issues.length < evidence.coverage.totalIssues);
+  for (const project of ["alpha", "beta"]) {
+    const statuses = evidence.issues.filter((issue) => issue.project === project).map(({ status }) => status);
+    assert.ok(statuses.includes("open"), `${project} has an active lead in the snapshot`);
+    assert.ok(statuses.includes("closed"), `${project} has a closed lead in the snapshot`);
+  }
+});
+
 const investigateName = (name) => `wick_dashboard_${name}`;
 
 function investigation(run, postTool) {
@@ -964,6 +1009,113 @@ async function retrieved(reply, expected) {
   assert.ok(JSON.stringify(body).includes(expected), `missing ${expected}: ${JSON.stringify(body)}`);
   return body;
 }
+
+test("dashboard closed search matches only visible titles and descriptions in the requested project",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const titleQuery = "Handbook index";
+    const bodyQuery = "Offline replay";
+    const byTitle = f.edit(f.create({
+      name: `${titleQuery} Authorization: Basic DENIED_FIXTURE_TITLE`,
+      notes: "DENIED_FIXTURE_NOTES",
+    }), { status: "closed" });
+    const byBody = f.edit(f.create({
+      name: "Replay implementation",
+      description: `${bodyQuery}\npassword=DENIED_FIXTURE_BODY\n${"Visible filler. ".repeat(320)}DENIED_FIXTURE_TAIL`,
+    }), { status: "closed" });
+    const active = f.create({ name: titleQuery, description: bodyQuery });
+    const external = f.edit(f.create({ ...beta, name: titleQuery, description: bodyQuery }), { status: "closed" });
+
+    const hiddenQueries = [
+      "DENIED_FIXTURE_TITLE", "DENIED_FIXTURE_BODY", "DENIED_FIXTURE_TAIL", "DENIED_FIXTURE_NOTES", byTitle.id,
+    ];
+    const hiddenHits = [];
+    let titleHit, bodyHit, miss, outside;
+    const service = await f.start(async (run, postTool) => {
+      const search = (query, scope = alpha) => investigation(run, postTool)("search_closed", { ...scope, query });
+      titleHit = await search(titleQuery);
+      bodyHit = await search(bodyQuery);
+      miss = await search("Unmatched fixture phrase");
+      for (const query of hiddenQueries) hiddenHits.push(await search(query));
+      outside = await search(titleQuery, beta);
+      return page(prose("fact", "Closed work can be investigated.", ["alpha"]));
+    }, { publicationVersion: 2 });
+
+    const edition = await publish(service, "discover-closed-issues", alpha);
+    for (const [label, payload, evidence] of [
+      ["runner snapshot", f.calls[0].evidence, f.calls[0].evidence],
+      ["saved edition", edition, edition.evidence],
+    ]) {
+      const lead = evidence.issues.find(({ id }) => id === byTitle.id);
+      assert.ok(lead?.name.includes(titleQuery), `${label} includes the closed lead's visible title`);
+      assert.doesNotMatch(JSON.stringify(payload), /DENIED_FIXTURE_TITLE/, `${label} redacts the credential`);
+    }
+    for (const [reply, issue, query] of [[titleHit, byTitle, titleQuery], [bodyHit, byBody, bodyQuery]]) {
+      const { ref, ...source } = await retrieved(Promise.resolve(reply), issue.id);
+      const visible = JSON.stringify(source);
+      assert.ok(visible.includes(query));
+      assert.ok(!visible.includes(active.id), "active issues do not match");
+      assert.ok(!visible.includes(external.id), "other projects do not match");
+      assert.doesNotMatch(visible, /DENIED_FIXTURE_/);
+      assert.deepEqual(edition.evidence.sources[ref], source, "a visible hit is registered as evidence");
+    }
+    const { ref: missRef, ...missBody } = miss.body;
+    for (const [i, { status, body }] of hiddenHits.entries()) {
+      const { ref, ...hitBody } = body;
+      assert.deepEqual({ status, body: hitBody }, { status: miss.status, body: missBody },
+        `${hiddenQueries[i]} must be indistinguishable from a miss`);
+      assert.equal(ref === undefined, missRef === undefined);
+    }
+    await denied(Promise.resolve(outside), "closed search cannot select a project outside the run");
+  });
+
+test("dashboard V2 history and prior excerpts are scoped to the run and never registered as evidence",
+  { timeout: 30_000 }, async (t) => {
+    const f = fixture(t, ["alpha", "beta"]);
+    const olderText = "Archived alpha excerpt.";
+    const priorText = "Latest alpha excerpt.";
+    const portfolioText = "Archived portfolio excerpt.";
+    const archiveTexts = [olderText, priorText, portfolioText];
+    const v1 = await f.start(() => document(archiveTexts[f.calls.length - 1]));
+    const older = await publish(v1, "history-older", alpha);
+    f.advance(5 * minute);
+    const prior = await publish(v1, "history-prior", alpha);
+    f.advance(2 * minute);
+    const portfolio = await publish(v1, "history-portfolio", {});
+    await v1.close();
+    f.advance(older.publishedAt + sevenDays - minute - portfolio.publishedAt);
+
+    const output = page(prose("fact", "Fresh publication from the current scope.", ["alpha"]));
+    let lookup, list, exact, preceding, wrongScope, expired;
+    const v2 = await f.start(async (run, postTool) => {
+      lookup = investigation(run, postTool);
+      list = await lookup("history", {});
+      exact = await lookup("edition", { editionId: older.id });
+      preceding = await lookup("prior_edition", {});
+      wrongScope = await lookup("edition", { editionId: portfolio.id });
+      f.advance(2 * minute);
+      expired = await lookup("edition", { editionId: older.id });
+      return output;
+    }, { publicationVersion: 2 });
+    const edition = await publish(v2, "history-ephemeral", alpha);
+
+    for (const [reply, expected] of [[list, [older.id, prior.id]], [exact, [older.id, olderText]],
+      [preceding, [prior.id, priorText]]]) {
+      assert.equal(reply.status, 200, JSON.stringify(reply.body));
+      assert.deepEqual(Object.keys(reply.body), ["context"], "ephemeral context carries no citation or other fields");
+      assert.equal(typeof reply.body.context, "string");
+      for (const value of expected) assert.ok(reply.body.context.includes(value), `missing ${value}`);
+    }
+    assert.ok(!list.body.context.includes(portfolio.id), "the list requires the exact same scope");
+    assert.ok(!list.body.context.includes(olderText), "listing does not retrieve prose");
+    await denied(Promise.resolve(wrongScope), "an overlapping project set does not authorize an exact edition");
+    await denied(Promise.resolve(expired), "an edition that expires during a run is no longer readable");
+    await denied(lookup("history", {}), "a finished run cannot read history");
+    assert.deepEqual(Object.keys(edition.evidence.sources ?? {}), [], "history creates no evidence registry entries");
+    for (const text of archiveTexts) {
+      assert.ok(!JSON.stringify(edition).includes(text), "archived prose does not enter the new publication");
+    }
+  });
 
 test("a pinned Dashboard run investigates checkout and Waystation data and replays its cited provenance",
   { timeout: 30_000 }, async (t) => {

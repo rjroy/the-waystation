@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
@@ -8,7 +8,10 @@ import {
 import { basename, dirname, isAbsolute, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { startHttpsFixture } from "./https-fixture.mjs";
 
+const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../scripts/waystation-herdr-remote.mjs", import.meta.url));
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const packaged = fileURLToPath(new URL("../herdr/", import.meta.url));
@@ -72,16 +75,19 @@ function stopPublishedWorker() {
   };
 }
 
-function fixture(t, {
-  rolloutDependencies = false, adapterDependency = false, realAdapter = false, stopBeforeVerify = false,
-  probeUrls, installerUrl = url,
-} = {}) {
+function scratch(t) {
   const root = mkdtempSync("/tmp/opencode/ws-");
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
     assert.equal(existsSync(root), false, `fixture not removed: ${root}`);
   });
+  return root;
+}
 
+function fixture(t, {
+  rolloutDependencies = false, adapterDependency = false, realAdapter = false, stopBeforeVerify = false,
+  probeUrls, installerUrl = url, caFile, root = scratch(t),
+} = {}) {
   const path = join(root, "bin");
   for (const name of ["hc", "herdr-app"]) {
     write(join(path, name), `#!/usr/bin/env node\n${text(join(fixtures, `${name}.mjs`))}`, 0o700);
@@ -92,6 +98,7 @@ function fixture(t, {
 
   const localEnv = profileEnv(join(root, "local"));
   const remoteEnv = profileEnv(join(root, "remote"));
+  if (caFile) remoteEnv.NODE_EXTRA_CA_CERTS = caFile;
   const profile = join(remoteEnv.XDG_CONFIG_HOME, "herdr-app");
   remoteEnv.HERDR_APP_HOME = profile;
   const artifact = join(root, "the-waystation-2.3.4");
@@ -156,16 +163,16 @@ function fixture(t, {
     interruptHook,
   }));
   const env = { ...localEnv, PATH: path, WS_HERDR_REMOTE_FIXTURE: control };
+  const options = { cwd: localEnv.HOME, env, encoding: "utf8", timeout: 20_000 };
   function invoke(args) {
-    const result = spawnSync(process.execPath, [cli, ...args], {
-      cwd: localEnv.HOME, env, encoding: "utf8", timeout: 20_000,
-    });
+    const result = spawnSync(process.execPath, [cli, ...args], options);
     assert.ifError(result.error);
     assert.equal(result.signal, null);
     return result;
   }
   const target = ["--machine", machine.name, "--profile", profile];
   const release = staged => [...target, "--artifact", staged];
+  const applyArgs = (digest, staged = artifact) => ["apply", ...release(staged), "--approve", digest];
   const publicationRoot = join(remoteEnv.HOME, ".waystation-herdr-remote", createHash("sha256").update(profile).digest("hex"));
   return {
     profile, artifact, adapter, previous, layout, module, manifest, icon, sidebar, state, initialLayout, rewrittenState,
@@ -189,7 +196,12 @@ function fixture(t, {
       return next;
     },
     plan: (staged = artifact) => invoke(["plan", ...release(staged)]),
-    apply: (digest, staged = artifact) => invoke(["apply", ...release(staged), "--approve", digest]),
+    apply: (digest, staged) => invoke(applyArgs(digest, staged)),
+    async applyWithService(digest) {
+      // The HTTPS fixture runs on the test process's event loop.
+      const { stdout } = await exec(process.execPath, [cli, ...applyArgs(digest)], options);
+      return JSON.parse(stdout);
+    },
     verify: (receipt, { explicit = true } = {}) => invoke([
       "verify", ...(explicit ? target : ["--machine", machine.name]), "--receipt", receipt,
     ]),
@@ -531,10 +543,28 @@ test("HCR-01: discovers an hc user@IP target and plans on its native worker", (t
   planChanges(f);
 });
 
-test("remote client plans the real Herdr adapter and its transitive Wick model dependency", (t) => {
-  const f = fixture(t, { realAdapter: true });
+test("remote client rehearses and publishes the real Herdr adapter with its transitive PNG module", async (t) => {
+  const root = scratch(t);
+  const reads = [];
+  let f;
+  const { url: installerUrl, caFile } = await startHttpsFixture(t, root, {
+    async handler(req, res) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      reads.push({
+        method: req.method, path: req.url, body: Buffer.concat(chunks).toString("utf8"),
+        published: text(f.layout) !== f.initialLayout,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        available: true, scope: { projects: ["ws"], project: "ws" }, edition: null, run: null, outcome: null,
+      }));
+    },
+  });
+  f = fixture(t, { root, realAdapter: true, installerUrl, caFile });
   const plan = planChanges(f);
-  for (const relative of [adapterPath, adapterDependencyPath, "app/src/wick-model.mjs"]) {
+  const pngPath = "app/src/magazine-png.mjs";
+  for (const relative of [adapterPath, adapterDependencyPath, "app/src/wick-model.mjs", pngPath]) {
     const expected = createHash("sha256").update(readFileSync(join(f.artifact, relative))).digest("hex");
     assert.ok(plan.changes.some(({ path, before, after }) =>
       path.endsWith(`/${relative}`) && before === null && after === expected),
@@ -542,6 +572,13 @@ test("remote client plans the real Herdr adapter and its transitive Wick model d
   }
   assert.ok(!f.events().some(({ event }) => ["adapter", "check", "layout-write"].includes(event)),
     "planning inspects the actual dependency graph without executing it or publishing to the disposable profile");
+
+  assert.equal((await f.applyWithService(plan.digest)).phase, "verified");
+  assert.deepEqual(reads, [false, true].map(published => ({
+    method: "POST", path: "/v1/wick/dashboard/latest", body: JSON.stringify({ project: "ws" }), published,
+  })), "the worker must load the actual adapter off-profile before cutover and from the published release after it");
+  const installedPng = plan.changes.find(({ path }) => path.endsWith(`/${pngPath}`)).path;
+  assert.deepEqual(readFileSync(installedPng), readFileSync(join(f.artifact, pngPath)));
 });
 
 test("HCR-02: recovery reads projects.list from the older installed adapter", (t) => {

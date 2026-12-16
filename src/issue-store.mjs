@@ -108,6 +108,11 @@ function readState(store, image) {
   const projects = image ? readProjects(join(store, "projects"), {
     names: image.names("projects"), read: (_path, name) => parseProject(image.read(`projects/${name}`), name),
   }) : projectRecords(store);
+  const ledgerText = image ? image.read("issued-ids.md").toString("utf8") : readFileSync(join(store, "issued-ids.md"), "utf8");
+  return { ...validatedState(store, projects, parseIssuedIds(ledgerText), image), ledgerText };
+}
+
+function validatedState(store, projects, ids, image) {
   const records = readIssues(store, projects, image);
   const dividers = new Map();
   for (const item of records.values()) {
@@ -115,8 +120,6 @@ function readState(store, image) {
     if (dividers.has(item.body_divider)) invalid("duplicate issue divider metadata");
     dividers.set(item.body_divider, item.id);
   }
-  const ledgerText = image ? image.read("issued-ids.md").toString("utf8") : readFileSync(join(store, "issued-ids.md"), "utf8");
-  const ids = parseIssuedIds(ledgerText);
   validateCanonicalIssuedIds(ids, projects);
   const issued = new Set(ids);
   validateIssueReservations(issued, records);
@@ -133,7 +136,18 @@ function readState(store, image) {
     records.set(id, issue);
   }
   validateGraph(records);
-  return { projects, records, ids, issued, ledgerText, dividers };
+  return { projects, records, ids, issued, dividers };
+}
+
+// Read-only batch queries. The registrations and validated control records
+// must come from the same uninterrupted store lock as the issue files.
+export function readIssueSnapshotLocked(store, projects, issuedIds) {
+  const state = validatedState(store, projects, issuedIds);
+  return {
+    get: id => output(getIssue(state, id), state.records),
+    find: request => findIssues(state, request),
+    values: () => state.records.values(),
+  };
 }
 
 export function validateCanonicalIssuedIds(ids, projects) {

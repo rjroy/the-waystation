@@ -8,6 +8,7 @@ import { dirname, resolve } from "node:path";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { readerDestinationKey } from "../../tests/herdr-wick-magazine-fixtures.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = "/fixture/herdr-profile";
@@ -218,7 +219,10 @@ async function host(state, target = mod) {
     // view's runtime by value, not by JS reference.
     shared: key => JSON.parse(JSON.stringify(state.shared?.[key] ?? null)),
     window: () => state.window === undefined ? { platform: "linux", active: true, visible: true } : state.window,
-    run: (command, args) => calls.push({ command, args }),
+    run: (command, args) => {
+      calls.push({ command, args });
+      state.onRun?.(command, args);
+    },
     setAgentOrder: order => state.onAgentOrder?.([...order]),
     setShared: (key, value) => {
       const published = JSON.parse(JSON.stringify(value ?? null));
@@ -1640,14 +1644,15 @@ const settingsContent = variant => ({
 });
 
 function settingsSession(profileHome, { files = new Map(), modStorage = new Map() } = {},
-  { installerUrl = linuxService.url, intercept } = {}) {
+  { installerUrl = linuxService.url, intercept, dashboardDestination = "dashboard" } = {}) {
   const installed = { ...linuxService, url: installerUrl, project: settingsProject };
   const configured = withService(installed);
   const wick = find(configured, "wick");
   wick.size.px = wick.min + 100;
   const calls = [], closedOverlays = [];
   const state = {
-    appHome: profileHome, layout: configured, liveCreations: true, shared: {}, timeOrigin: settingsEpoch,
+    appHome: profileHome, layout: configured, liveCreations: true, timeOrigin: settingsEpoch,
+    shared: dashboardDestination === null ? {} : { [readerDestinationKey("settings-space")]: dashboardDestination },
     agents: [{ ...agent("settings-agent", "blocked", "Inspect the fixture checkout"), space: "settings-space" }],
     terminals: [], machines: [{ name: null, layout: "ready" }],
     spaces: [nativeSpace("settings-space", repo.folder, null, {
@@ -1706,9 +1711,11 @@ function settingsSession(profileHome, { files = new Map(), modStorage = new Map(
               evidence: { projects: [{ project: settingsProject }], issues: [], series: [] },
             },
           });
-          case "dashboard.refresh": return serviceResult({
-            scope: settingsScope, status: "fresh", run: null, latestEditionId: settingsDashboardId,
-          });
+           case "dashboard.refresh": return serviceResult({
+             scope: settingsScope, status: "fresh", run: null, latestEditionId: settingsDashboardId,
+           });
+           case "dashboard.sweepGraphics": return serviceResult({});
+           case "magazine.manifest": return serviceResult({ scope: settingsScope, manifest: null });
           default: assert.fail(`Unexpected operation: ${operation}`);
         }
       })(file, args, options);
@@ -1942,10 +1949,10 @@ test("Local Waystation settings retargets live consumers and discards late resul
   const current = settingsContent("Saved");
   let oldOverviewReads = 0, oldDashboardRefreshes = 0;
   const session = settingsSession(profile, {}, {
-    intercept({ url, operation }) {
+    intercept({ url, operation, params }) {
       if (url !== linuxService.url) return;
       if (operation === "observation.overview" && ++oldOverviewReads > 1) return lateObservation.promise;
-      if (operation === "dashboard.refresh") {
+      if (operation === "dashboard.refresh" && params.trigger === "manual") {
         oldDashboardRefreshes++;
         return lateDashboard.promise;
       }
@@ -1958,11 +1965,10 @@ test("Local Waystation settings retargets live consumers and discards late resul
   const activityRow = () => clickable(activity.view.render(), "Inspect the fixture checkout");
   await visit(creations);
   await Promise.all([visit(observations), visit(wick)]);
-  for (let turn = 0; turn < 6 && !oldDashboardRefreshes; turn++) {
-    dashboard.view.render();
-    await dashboard.tick(100, { settleTasks: false });
-  }
-  assert.equal(oldDashboardRefreshes, 1, "hold a dashboard refresh from the old URL in flight");
+  const refresh = clickable(await visit(dashboard), "Refresh");
+  assert.ok(refresh && !refresh.isDisabled, "an explicit Dashboard still offers manual Refresh");
+  await refresh.click({}, dashboard.cx);
+  assert.equal(oldDashboardRefreshes, 1, "hold a manual dashboard refresh from the old URL in flight");
   for (const [panel, key] of panels) assert.ok(text(panel.view.render()).includes(old[key]), `fixture renders old ${key}`);
   assert.ok(markImages(activityRow()).length, "fixture renders an Activity icon from the old authority");
   const oldWickDialog = await openSettingsConsumer(session, wick, old.wick);
@@ -2275,7 +2281,7 @@ async function clickRow(h, row) {
   await h.settle();
 }
 
-async function wickDashboardSidebar(state) {
+async function wickReaderSidebar(state) {
   const configured = withService(linuxService);
   const { mod, props } = find(configured, "wick").content;
   const sidebar = await host({
@@ -2291,8 +2297,22 @@ async function wickDashboardSidebar(state) {
   return sidebar;
 }
 
-test("Wick Dashboard opens or reselects one native mod tab per ready space without changing terminals", async () => {
-  const shell = { id: "tab-shell", name: "Wick Dashboard", active: true };
+const magazineProbeKey = spaceId => `waystation.wick-magazine-probe.v1:${spaceId}`;
+
+async function acknowledgeMagazineProbe(sidebar, shared, spaceId) {
+  const key = magazineProbeKey(spaceId);
+  const request = shared[key];
+  assert.equal(request?.phase, "probe", "the sidebar requests proof from the installed reader");
+  assert.match(request.nonce, /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i);
+  assert.ok(Number.isSafeInteger(request.expiresAt));
+  // Model the separate reader runtime replying after the click. Its real
+  // observer is independently exercised in wick-dashboard.test.mjs.
+  shared[key] = { phase: "ready", nonce: request.nonce, expiresAt: request.expiresAt };
+  await sidebar.tick(25);
+}
+
+test("Wick Magazine opens or reselects one native mod tab per ready space without changing terminals", async () => {
+  const shell = { id: "tab-shell", name: "Wick Magazine", active: true };
   const remoteShell = { id: "remote/tab-shell", name: "Shell", active: true };
   const restored = { id: "remote/tab-restored", name: "My briefing", active: false };
   const local = nativeSpace("space-local", "/fixture/local", null, { active: true, tabs: [shell] });
@@ -2302,40 +2322,36 @@ test("Wick Dashboard opens or reselects one native mod tab per ready space witho
     { pane: "pane-shell", tab: shell.id, terminal: "terminal-local" },
     { pane: "remote/pane-shell", tab: remoteShell.id, terminal: "remote/terminal-remote" },
   ];
-  const sidebar = await wickDashboardSidebar({
-    spaces: [local, remote], panes,
+  const shared = {};
+  const sidebar = await wickReaderSidebar({
+    spaces: [local, remote], panes, shared,
     machines: [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }],
   });
   async function invoke() {
-    const row = actionableRows(sidebar.view.render(), "Wick Dashboard")[0];
-    assert.ok(row, "the sidebar offers a Wick Dashboard action");
-    assert.equal(text(row).trim(), "", "the dashboard button is icon-only");
-    const icons = elements(row, node => typeof node.svgPath === "string");
-    assert.deepEqual(icons.map(node => node.svgPath), ["mods/waystation-creations/icons/wick-dashboard.svg"]);
-    assert.equal(icons[0].boxSize, 18);
-    assert.equal(row.label, "Wick Dashboard");
-    assert.equal(row.tip, "Wick Dashboard");
+    const row = actionableRows(sidebar.view.render(), "Wick Magazine")[0];
+    assert.ok(row, "the sidebar offers a Wick Magazine action");
     assert.equal(row.tabStop, true);
     assert.equal(row.isDisabled, false, "the shown space is ready");
     const before = sidebar.calls.length;
     await clickRow(sidebar, row);
+    await acknowledgeMagazineProbe(sidebar, shared, (local.active ? local : remote).id);
     return sidebar.calls.slice(before);
   }
   function assertOpens(calls, space) {
     assert.deepEqual(calls.map(call => call.command), ["tab.new"], "only open a tab, with no overlay or terminal action");
     assert.equal(calls[0].args.mod, "wick-dashboard");
     assert.equal(calls[0].args.space, space.id);
-    assert.notEqual(calls[0].args.focus, false, "the new dashboard comes to the foreground");
+    assert.notEqual(calls[0].args.focus, false, "Magazine comes to the foreground");
   }
   function assertSelects(calls, tab) {
     assert.deepEqual(calls.map(call => [call.command, call.args?.id]), [["tab.select", tab.id]],
       "select the existing tab by ID without reopening or changing either shell");
   }
 
-  // Neither the same-named shell nor the dashboard in an inactive space is the target.
+  // Neither the same-named shell nor the Wick reader in an inactive space is the target.
   assertOpens(await invoke(), local);
 
-  // Report the host's result after the dashboard has been renamed, put away,
+  // Report the host's result after the reader has been renamed, put away,
   // and the original shell brought to the foreground again.
   const renamed = { id: "tab-briefing", name: "Daily reading", active: false, settled: true };
   local.tabs.push(renamed);
@@ -2351,9 +2367,9 @@ test("Wick Dashboard opens or reselects one native mod tab per ready space witho
   assertOpens(await invoke(), remote);
 });
 
-test("Wick Dashboard cannot open a tab without a ready shown space", async () => {
+test("Wick Magazine cannot open a tab without a ready shown space", async () => {
   for (const status of ["none", "loading", "unavailable"]) {
-    const sidebar = await wickDashboardSidebar({
+    const sidebar = await wickReaderSidebar({
       spaces: [
         nativeSpace("local", "/fixture/local"),
         nativeSpace("remote/other", "/fixture/remote", "remote", { active: status !== "none" }),
@@ -2361,11 +2377,137 @@ test("Wick Dashboard cannot open a tab without a ready shown space", async () =>
       machines: [{ name: null, layout: "ready" },
         { name: "remote", layout: status === "none" ? "ready" : status }],
     });
-    const row = actionableRows(sidebar.view.render(), "Wick Dashboard")[0];
-    assert.ok(row, "the sidebar still offers a disabled Wick Dashboard action");
+    const row = actionableRows(sidebar.view.render(), "Wick Magazine")[0];
+    assert.ok(row, "the sidebar still offers a disabled Wick Magazine action");
     if (!row.isDisabled) await clickRow(sidebar, row);
     assert.deepEqual(sidebar.calls, [], `${status}: no tab, overlay, or terminal command`);
-    assert.equal(row.isDisabled, true, `${status}: dashboard action is disabled`);
+    assert.equal(row.isDisabled, true, `${status}: Magazine action is disabled`);
+  }
+});
+
+async function assertMagazineWithoutDashboardGeneration(session, reader) {
+  const tree = await visit(reader);
+  assert.deepEqual(session.calls.filter(({ operation }) => operation === "dashboard.refresh")
+    .map(({ params }) => params.trigger), [], "opening the reader must not request Dashboard generation");
+  assert.ok(session.calls.some(({ operation }) => operation === "magazine.manifest"), "the real reader loads Magazine");
+  assert.match(text(tree), /No magazine yet\./, "an empty Magazine must not fall back to Dashboard");
+}
+
+test("the Wick sidebar replaces the live Dashboard entry with Magazine without generating a briefing", async () => {
+  const session = settingsSession(profile, {}, { dashboardDestination: null });
+  const [space] = session.state.spaces;
+  const shell = { id: "tab-shell", name: "Shell", active: true };
+  const [readerTab] = space.tabs;
+  const readerPane = session.state.panes.pop();
+  space.tabs.splice(0, 1, shell);
+  session.state.panes.push({ pane: "pane-shell", tab: shell.id, terminal: "fixture-shell" });
+  const activations = [];
+  session.state.onRun = (command, args) => {
+    if (command !== "tab.new") return;
+    activations.push({ space: args.space, mod: args.mod, destination: session.state.shared[readerDestinationKey(space.id)] });
+    shell.active = false;
+    readerTab.name = args.name;
+    space.tabs.push(readerTab);
+    session.state.panes.push(readerPane);
+  };
+  const sidebar = await session.mount("wick");
+  const observer = await session.mount("wick-dashboard-observer");
+  const panel = await visit(sidebar);
+  const action = actionableRows(panel, "Wick Magazine")[0];
+  assert.ok(action && !action.isDisabled && action.tabStop, "Magazine is directly reachable in a ready space");
+  await clickRow(sidebar, action);
+  assert.deepEqual(activations, [], "no native activation before the real installed observer acknowledges support");
+  observer.view.render();
+  await observer.tick(1);
+  await sidebar.tick(25);
+  assert.deepEqual(activations, [{ space: space.id, mod: "wick-dashboard", destination: "magazine" }],
+    "declare Magazine before creating the native reader tab");
+  assert.notEqual(readerTab.name, "Wick Dashboard", "the native tab must not be labelled for Dashboard");
+  await assertMagazineWithoutDashboardGeneration(session, await session.mount("dashboard"));
+  assert.deepEqual(actionableRows(panel, "Wick Dashboard"), [], "there is no live Dashboard action beside Magazine");
+});
+
+test("restoring a default Wick tab without a sidebar click does not generate a Dashboard briefing", async t => {
+  for (const saved of [null, "dashboard"]) {
+    await t.test(saved === null ? "no saved mode" : "old Dashboard default", async () => {
+      const legacy = new Map();
+      const session = settingsSession(profile, { modStorage: new Map([["wick-dashboard", legacy]]) },
+        { dashboardDestination: null });
+      const [space] = session.state.spaces;
+      if (saved !== null) legacy.set(readerDestinationKey(space.id), saved);
+      await assertMagazineWithoutDashboardGeneration(session, await session.mount("dashboard"));
+    });
+  }
+});
+
+test("P3-01 a new sidebar cannot activate a legacy live reader from the Magazine action", async t => {
+  for (const restored of [false, true]) {
+    await t.test(restored ? "restored legacy tab" : "cold legacy reader", async () => {
+      const shell = { id: "shell", name: "Shell", active: true };
+      const oldTab = { id: "old-wick", name: "Wick Dashboard", active: false };
+      const space = nativeSpace("mixed-reader", "/fixture/mixed", null, {
+        active: true, tabs: restored ? [shell, oldTab] : [shell],
+      });
+      const panes = [
+        { pane: "shell-pane", tab: shell.id, terminal: "fixture-shell" },
+        ...(restored ? [{ pane: "old-wick-pane", tab: oldTab.id, mod: "wick-dashboard", terminal: null }] : []),
+      ];
+      // The installed old reader accepts native Dashboard activation and
+      // requests an open refresh. It does not understand the shared magazine
+      // destination or reply to a current reader capability handshake.
+      const calls = [];
+      const shared = { [readerDestinationKey(space.id)]: "magazine" };
+      const sidebar = await wickReaderSidebar({
+        spaces: [space], panes, machines: [{ name: null, layout: "ready" }],
+        shared,
+        onRun(command, args) {
+          if ((command === "tab.new" && args.mod === "wick-dashboard" && args.focus !== false) ||
+              (command === "tab.select" && args.id === oldTab.id)) {
+            calls.push({ operation: "dashboard.refresh", trigger: "open" });
+          }
+        },
+      });
+      const magazine = actionableRows(sidebar.view.render(), "Wick Magazine")[0];
+      assert.ok(magazine && !magazine.isDisabled, "try Magazine before the sidebar knows the reader version");
+      await clickRow(sidebar, magazine);
+      assert.equal(shared[magazineProbeKey(space.id)]?.phase, "probe");
+      await sidebar.tick(2_000);
+      assert.equal(shared[magazineProbeKey(space.id)], null, "the unanswered probe expires");
+      assert.deepEqual(calls, [], "unsupported Magazine entry must not activate the old live reader");
+      assert.deepEqual(actionableRows(sidebar.view.render(), "Wick Dashboard"), [],
+        "the sidebar must not fall back to a legacy generation action");
+    });
+  }
+});
+
+test("P3-01 mismatched or expired reader proofs cannot activate a Wick tab", async t => {
+  for (const mismatch of ["nonce", "expiry", "late"]) {
+    await t.test(mismatch, async () => {
+      const shell = { id: "probe-shell", name: "Shell", active: true };
+      const space = nativeSpace("stale-proof-space", "/fixture/stale", null, { active: true, tabs: [shell] });
+      const key = magazineProbeKey(space.id);
+      const timeOrigin = Date.parse("2026-12-13T12:00:00Z");
+      const staleNonce = "7f9306f7-7e33-4a89-83a2-57dcef51e5c1";
+      const shared = { [key]: { phase: "ready", nonce: staleNonce, expiresAt: timeOrigin - 1 } };
+      const sidebar = await wickReaderSidebar({
+        spaces: [space], panes: [{ pane: "shell-pane", tab: shell.id, terminal: "fixture-shell" }],
+        machines: [{ name: null, layout: "ready" }], shared, timeOrigin,
+      });
+      const action = actionableRows(sidebar.view.render(), "Wick Magazine")[0];
+      assert.ok(action && !action.isDisabled);
+      await clickRow(sidebar, action);
+      const challenge = shared[key];
+      assert.equal(challenge.phase, "probe", "stored readiness cannot substitute for a new challenge");
+      assert.notEqual(challenge.nonce, staleNonce);
+      assert.deepEqual(sidebar.calls, []);
+      shared[key] = { ...challenge, phase: "ready",
+        ...(mismatch === "nonce" ? { nonce: staleNonce } : {}),
+        ...(mismatch === "expiry" ? { expiresAt: challenge.expiresAt + 1 } : {}),
+      };
+      await sidebar.tick(mismatch === "late" ? challenge.expiresAt - timeOrigin : 25);
+      assert.deepEqual(sidebar.calls, [], "only a current, unexpired reply can activate the tab");
+      assert.notEqual(shared[readerDestinationKey(space.id)], "magazine");
+    });
   }
 });
 

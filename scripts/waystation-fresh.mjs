@@ -26,7 +26,7 @@ function freshPaths({ host, config, directory }) {
     fail("activation_unsupported", config, "Fresh activation requires an explicit absent application and local linked service.");
   }
   const { cli, backupCli } = activation;
-  const { unit, unitSource, node, runtimeDir, store, socket } = service;
+  const { unit, unitSource, node, runtimeDir, store, socket, magazineSocket } = service;
   const scopes = [config, directory, openCodeConfig, cli, unit, unitSource, store, runtimeDir, herdrHome, node,
     ...(backupCli ? [backupCli] : [])];
   if (!scopes.every(cleanAbsolute)) {
@@ -59,7 +59,8 @@ function freshPaths({ host, config, directory }) {
     app, openCodeConfig, cli, cliTarget, unit, unitSource, wants, runtimeDir, runtimeName, store, socketParent,
     backupCli,
     waystationService,
-    readiness: { unit, unitSource, node, entrypoint, socket },
+    readiness: { unit, unitSource, node, entrypoint, socket,
+      ...(magazineSocket === undefined ? {} : { magazineSocket }) },
   };
 }
 
@@ -226,14 +227,15 @@ function openCodeImage(config, before, app, store, owner, service, inspectLocal)
   };
 }
 
-function unitImage({ store, runtimeName, readiness: { socket, node, entrypoint } }) {
+function unitImage({ store, runtimeName, readiness: { socket, magazineSocket, node, entrypoint } }) {
+  const magazine = magazineSocket === undefined ? "" : ` WAYSTATION_MAGAZINE_SOCKET=${magazineSocket}`;
   return [
     "[Unit]",
     "Description=Waystation local service",
     "",
     "[Service]",
     "Type=exec",
-    `ExecStart=/usr/bin/env -i WAYSTATION_STORE=${store} WAYSTATION_SOCKET=${socket} WAYSTATION_INGRESS=local ${node} ${entrypoint}`,
+    `ExecStart=/usr/bin/env -i WAYSTATION_STORE=${store} WAYSTATION_SOCKET=${socket} WAYSTATION_INGRESS=local${magazine} ${node} ${entrypoint}`,
     `RuntimeDirectory=${runtimeName}`,
     "RuntimeDirectoryMode=0700",
     // An already provisioned private directory is also supported and must survive stopping the unit.
@@ -276,6 +278,7 @@ export function planFreshCore(input) {
     fail(drift, socketParent, "Expected an existing runtime directory with the service user's group.");
   }
   absent(readiness.socket);
+  if (readiness.magazineSocket !== undefined) absent(readiness.magazineSocket);
   executable(readiness.node, drift);
   executable(cliTarget, "artifact_incompatible");
   const configEntry = waystationService && inspectPath(openCodeConfig, "file", { code: drift, optional: true });

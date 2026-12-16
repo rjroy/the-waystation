@@ -194,12 +194,16 @@ function matchesServiceArgs(args, node, entrypoint) {
   return Array.isArray(args) && args.length === 2 && args[0] === node && args[1] === entrypoint;
 }
 
-function validateReadinessPaths({ unit, node, entrypoint, socket }) {
+function validateReadinessPaths({ unit, node, entrypoint, socket, magazineSocket }) {
   if (!cleanAbsolute(node) || !["node", "nodejs"].includes(basename(node)) ||
       !cleanAbsolute(entrypoint) || basename(entrypoint) !== "waystation-service.mjs") {
     fail(serviceUnverified, unit, "An explicit Node executable and Waystation service entrypoint are required.");
   }
   if (!cleanAbsolute(socket)) fail(socketUnverified, unit, "An explicit absolute service socket path is required.");
+  if (magazineSocket !== undefined &&
+      (!cleanAbsolute(magazineSocket) || magazineSocket === socket || dirname(magazineSocket) !== dirname(socket))) {
+    fail(socketUnverified, unit, "The magazine socket must be a distinct absolute path beside the service socket.");
+  }
 }
 
 function privateSocket(socket) {
@@ -273,7 +277,7 @@ export function createUserServiceRuntime({
   }
 
   // Return only temporary failures to the polling loop. All other failures throw immediately.
-  async function checkReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUnit, waitForNodeExec) {
+  async function checkReadiness({ unit, unitSource, node, entrypoint, socket, magazineSocket }, inspectUnit, waitForNodeExec) {
     const effective = await inspectUnit({ unit, unitSource });
     const active = effective.get("ActiveState");
     const subState = effective.get("SubState");
@@ -304,6 +308,12 @@ export function createUserServiceRuntime({
       if (waitForNodeExec) return mismatch;
       throw mismatch;
     }
+    const pending = await checkSocket(socket, pid);
+    if (pending || magazineSocket === undefined) return pending;
+    return checkSocket(magazineSocket, pid);
+  }
+
+  async function checkSocket(socket, pid) {
     const before = privateSocket(socket);
     if (!before) return new PlanError(socketUnverified, socket, "The service socket has not appeared.");
     let proof;
@@ -344,13 +354,14 @@ export function createUserServiceRuntime({
     await verifyReadiness(target, inspectUserUnit);
   }
 
-  async function activateUserUnit({ unit, unitSource, node, entrypoint, socket }) {
-    validateReadinessPaths({ unit, node, entrypoint, socket });
+  async function activateUserUnit(target) {
+    const { unit, unitSource } = target;
+    validateReadinessPaths(target);
     await inspectUserUnit({ unit, unitSource });
     await systemctl(unit, ["daemon-reload"]);
     await inspectUserUnit({ unit, unitSource });
     await systemctl(unit, ["restart", "--", unitName]);
-    await verifyReadiness({ unit, unitSource, node, entrypoint, socket }, inspectUserUnit, { waitForNodeExec: true });
+    await verifyReadiness(target, inspectUserUnit, { waitForNodeExec: true });
   }
 
   async function inspectAbsentUserUnit({ unit, unitSource, allowExistingSource = false }) {

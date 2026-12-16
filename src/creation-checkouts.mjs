@@ -253,6 +253,15 @@ function verifiedWickCommon(folder, github) {
 export function resolveWickCheckout(store, project) {
   const readLocked = (action) => withStoreLockTimeout(store, () => action(projectRecords(store)), 1);
   const records = readLocked((snapshot) => snapshot);
+  const root = resolveWickCheckoutSnapshot(records, project);
+  if (!root) return null;
+  try { return readLocked((current) => sameRecords(current, records) ? root : null); }
+  catch { return null; }
+}
+
+// Batch verifiers supply all authority registrations, not just the selected
+// scope, and must fence that snapshot again after the Git inspections.
+export function resolveWickCheckoutSnapshot(records, project) {
   project = resolveProjectId(records, project);
   const record = records.find(({ slug }) => slug === project);
   if (!record || basename(record.common) !== ".git") return null;
@@ -263,7 +272,7 @@ export function resolveWickCheckout(store, project) {
     if (!github || repositoryScope(effective, github, project).status !== 200 ||
         verifiedWickCommon(root, github) !== record.common ||
         !sameRecords(effective, effectiveRecords(records))) return null;
-    return readLocked((current) => sameRecords(current, records) ? root : null);
+    return root;
   } catch {
     return null;
   }

@@ -5,9 +5,11 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateDashboardDocument } from "../src/dashboard-document.mjs";
 import plugin from "../src/server.mjs";
 import { startService } from "../src/service-socket.mjs";
 import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
+import { dashboardSnapshotHeading } from "../src/wick-rpc.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
@@ -698,7 +700,10 @@ test("Dashboard host admits a fresh neutral session without project injection or
   const schema = host.dashboardContract.methods.open.input;
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(Object.keys(schema.properties).sort(),
-    ["binding", "deadline", "evidenceToken", "model", "runID"], "only an opaque capability, no caller-provided scope or paths");
+    ["assignment", "binding", "deadline", "evidenceToken", "model", "promptDigest", "provider", "publicationVersion", "runID"],
+    "only internal run options and magazine binding fields, no caller-provided scope or paths");
+  assert.deepEqual([...schema.required].sort(), ["deadline", "model", "runID"],
+    "legacy runs require only the original fields");
 
   const snapshotMessage = { role: "user", content: [{ type: "text", text: "FIXTURE_BOUNDED_SNAPSHOT" }] };
   const offered = { read: {}, waystation_work: {}, waystation_knowledge_get: {}, subagent: {}, write: {}, execute: {} };
@@ -740,6 +745,40 @@ test("Dashboard host admits a fresh neutral session without project injection or
   assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
   assert.ok(host.sessions.has(foregroundID));
+});
+
+test("incomplete magazine admission cannot open a Dashboard session or grant tools", async (t) => {
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    investigate() { assert.fail("rejected runs must not reach investigation"); },
+  });
+  const legacy = {
+    ...dashboardInput(), binding: await dashboardBinding(host),
+    evidenceToken: Buffer.alloc(32, 8).toString("base64url"),
+  };
+  const magazine = {
+    assignment: "review",
+    provider: {
+      endpoint: "https://inference.fixture.invalid/v1", model: "openai/gpt-6.2-sol#medium", revision: "fixture",
+    },
+    promptDigest: "a".repeat(64),
+  };
+  const { assignment, provider, promptDigest } = magazine;
+  for (const [label, partial] of [
+    ["no assignment", { provider, promptDigest }],
+    ["no provider", { assignment, promptDigest }],
+    ["no prompt digest", { assignment, provider }],
+    ["provider alone", { provider }],
+    ["prompt digest alone", { promptDigest }],
+  ]) {
+    const result = await host.dashboard("open", { ...legacy, ...partial });
+    assert.equal(result?.fixtureError, "guard_unavailable", `${label} must not fall back to Dashboard`);
+    assert.equal(result?.sessionID, undefined);
+    assert.deepEqual(host.created, [], "rejected admission must not create a session with tool grants");
+  }
+  const issued = await host.dashboard("open", legacy);
+  assert.match(issued?.sessionID ?? "", /^ses_/, "rejected admission must not fence the otherwise valid legacy run");
+  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding: legacy.binding }), {});
 });
 
 const investigationTools = [
@@ -817,12 +856,15 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   const foreground = await host.dispatch("session", "context", context(foregroundID, [user], operator.id));
   assert.deepEqual(Object.keys(foreground.tools).filter((tool) => investigationTools.includes(tool)), []);
   assert.ok(Object.hasOwn(foreground.tools, "read"));
-  async function inaccessible(pending) {
+  async function inaccessible(pending, expectedCalls = 1) {
     // Executors may throw or return a diagnostic, but never issue a ref or contact the authority.
     const output = await Promise.resolve(pending).catch(() => null);
     assert.doesNotMatch(JSON.stringify(output ?? null), /fixture-retrieved-reference/);
     assert.ok(!JSON.stringify(output ?? null).includes(evidenceToken));
-    assert.equal(routed.length, 1);
+    assert.equal(routed.length, expectedCalls);
+  }
+  for (const tool of ["search_closed", "history", "edition", "check_draft"].map((name) => `wick_dashboard_${name}`)) {
+    await assert.rejects(host.dispatch("tool", "execute.before", { ...event, tool }), `${tool} is V2 only`);
   }
   await inaccessible(invoke(foregroundID, operator.id));
   await inaccessible(invoke(foregroundID, agent));
@@ -830,9 +872,315 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   const stop = new AbortController();
   stop.abort();
   await inaccessible(invoke(id, agent, input, stop.signal));
+  const prior = await callDashboardTool(host, id, "wick_dashboard_prior_edition", {}, "call_legacy_prior");
+  assert.deepEqual(prior, { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." },
+    "V1 still receives its prior edition as citable evidence");
   assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
-  await inaccessible(invoke(id, agent));
+  await inaccessible(invoke(id, agent), 2);
   assert.ok(host.sessions.has(foregroundID));
+});
+
+async function startDashboardToolTurn(host, id, text) {
+  const { agent } = host.sessions.get(id);
+  await host.dispatch("session", "prompt", {
+    sessionID: id, messageID: "msg_publication_prompt", delivery: "steer", prompt: { text },
+  });
+  await host.dispatch("session", "model.request", {
+    sessionID: id, agent, kind: "primary", model: defaultModel, headers: {},
+  });
+}
+
+async function callDashboardTool(host, sessionID, tool, input, id, { mayDeny = false } = {}) {
+  const { agent } = host.sessions.get(sessionID);
+  const event = { sessionID, agent, tool, input, messageID: "msg_publication_step", id, codemode: false };
+  const definition = host.tools.get(tool);
+  assert.ok(definition, `${tool} must have a registered executor`);
+  let result;
+  try {
+    await host.dispatch("tool", "execute.before", event);
+    result = await definition.execute(input, { ...event, signal: new AbortController().signal });
+  } catch (error) {
+    if (mayDeny && !(error instanceof assert.AssertionError)) return null;
+    throw error;
+  }
+  await host.dispatch("tool", "execute.after", { ...event, status: "completed", result });
+  return JSON.parse(result.content);
+}
+
+const publicationToken = Buffer.alloc(32, 5).toString("base64url");
+async function openPublicationTurn(host, text = "Fixture V2 prompt.") {
+  const binding = await dashboardBinding(host);
+  const { sessionID: id } = await host.dashboard("open", {
+    ...dashboardInput(), binding, evidenceToken: publicationToken, publicationVersion: 2,
+  });
+  assert.match(id ?? "", /^ses_/);
+  await startDashboardToolTurn(host, id, text);
+  return id;
+}
+
+function publicationContext(host, sessionID) {
+  return {
+    sessionID, agent: host.sessions.get(sessionID).agent, model: defaultModel, options: {},
+    tools: { ...Object.fromEntries(host.tools), read: {}, execute: {} },
+    system: [{ type: "text", text: "FIXTURE_AMBIENT_SYSTEM" }],
+    messages: [{ role: "user", content: [{ type: "text", text: "FIXTURE_AMBIENT_MESSAGE" }] }],
+  };
+}
+
+test("Dashboard V2 routes closed search as evidence and replays only ephemeral history context", async (t) => {
+  const search = "wick_dashboard_search_closed";
+  const history = "wick_dashboard_history";
+  const edition = "wick_dashboard_edition";
+  const prior = "wick_dashboard_prior_edition";
+  const draft = "wick_dashboard_check_draft";
+  const editionId = "d68e54c5-9561-4a76-b99a-fab982a803fb";
+  const searchInput = { project: "alpha", query: "portable handoffs" };
+  const found = { ref: "source-closed-fixture", excerpt: "Completed handoff work." };
+  const contexts = { [history]: editionId, [edition]: "Selected edition excerpt.", [prior]: "Prior edition excerpt." };
+  const routed = [];
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    investigate(body) {
+      routed.push(body);
+      if (body.tool === search) return found;
+      const extra = { ref: "source-history-must-not-leak", text: "FIXTURE_UNRELATED_RESULT", nested: { private: "FIXTURE_PRIVATE" } };
+      if (body.tool === edition && body.input.editionId !== editionId) return extra;
+      return { context: contexts[body.tool], ...extra };
+    },
+  });
+  const id = await openPublicationTurn(host);
+  const context = () => publicationContext(host, id);
+  const offered = await host.dispatch("session", "context", context());
+  assert.deepEqual(Object.keys(offered.tools).sort(), [...investigationTools, search, history, edition, draft].sort());
+  assert.deepEqual(offered.system, []);
+  assert.deepEqual(offered.messages, [{ role: "user", content: [{ type: "text", text: "Fixture V2 prompt." }] }]);
+
+  const scoped = [[search, searchInput], [history, {}], [edition, { editionId }], [prior, {}]];
+  for (const [tool, input] of scoped) {
+    const { additionalProperties, properties, required } = host.tools.get(tool).input;
+    assert.equal(additionalProperties, false, tool);
+    assert.deepEqual(Object.keys(properties).sort(), Object.keys(input).sort(), tool);
+    assert.deepEqual([...required].sort(), Object.keys(input).sort(), tool);
+  }
+  assert.deepEqual(await callDashboardTool(host, id, search, searchInput, "call_publication_search"), found);
+  for (const [tool, input] of scoped.slice(1)) {
+    assert.deepEqual(await callDashboardTool(host, id, tool, input, `call_${tool}`), { context: contexts[tool] });
+  }
+  const missingContext = { editionId: "27bb655b-ae69-43c6-92d1-343df4876f84" };
+  const unavailable = await callDashboardTool(host, id, edition, missingContext, "call_bad_history");
+  assert.equal(typeof unavailable.error, "string");
+  assert.deepEqual(Object.keys(unavailable), ["error"]);
+  const escaped = await callDashboardTool(host, id, search, { ...searchInput, root: host.repo },
+    "call_unscoped_search", { mayDeny: true });
+  if (escaped !== null) assert.equal(typeof escaped.error, "string");
+  assert.deepEqual(routed, [...scoped, [edition, missingContext]].map(([tool, input]) =>
+    ({ runId: dashboardRunID, evidenceToken: publicationToken, tool, input })));
+
+  const next = await host.dispatch("session", "context", context());
+  const results = next.messages.filter(({ role }) => role === "tool").flatMap(({ content }) => content);
+  assert.deepEqual(results.map(({ name, result }) => [name, JSON.parse(result.value)]), [
+    [search, found],
+    ...scoped.slice(1).map(([tool]) => [tool, { context: contexts[tool] }]),
+    [edition, unavailable],
+  ]);
+  assert.doesNotMatch(JSON.stringify(next.messages), /source-history-must-not-leak|FIXTURE_(?:UNRELATED_RESULT|PRIVATE|AMBIENT)/);
+  assert.ok(!JSON.stringify(next.messages).includes(publicationToken));
+  const compact = await host.dispatch("session", "compaction", context());
+  assert.deepEqual(compact.messages, offered.messages, "history context is not passed into auxiliary session hooks");
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+});
+
+const draftTool = "wick_dashboard_check_draft";
+const cleanDraft = () => ({
+  version: 2,
+  children: [{ type: "text", role: "imagination", text: "Imagine this.", refs: [] }],
+});
+
+for (const [label, rejectedText] of [
+  ["preserves a bounded candidate as tool-call input", undefined],
+  ["does not retain a candidate containing the run capability", publicationToken],
+  ["does not retain an oversized candidate", "FIXTURE_OVERSIZED_DRAFT ".repeat(4 * 1024)],
+]) {
+  test(`Dashboard V2 draft replay ${label}`, async (t) => {
+    const host = await mountPlugin(t, dashboardHost);
+    const sessionID = await openPublicationTurn(host);
+    const document = cleanDraft();
+    if (rejectedText !== undefined) document.children[0].text = rejectedText;
+    const input = { document };
+    const call = { type: "tool-call", id: "call_replay_draft", name: draftTool, input: structuredClone(input) };
+    const diagnostics = await callDashboardTool(host, sessionID, draftTool, input, call.id);
+    assert.deepEqual(Object.keys(diagnostics), ["diagnostics"]);
+    assert.ok(Array.isArray(diagnostics.diagnostics));
+    if (rejectedText === undefined) assert.deepEqual(diagnostics, { diagnostics: [] });
+    else assert.ok(diagnostics.diagnostics.length > 0);
+
+    const context = publicationContext(host, sessionID);
+    const forgedResult = "FIXTURE_FORGED_DRAFT_RESULT";
+    context.messages.push(
+      { role: "assistant", content: [structuredClone(call)] },
+      { role: "tool", content: [{
+        type: "tool-result", id: call.id, name: call.name, result: { type: "text", value: forgedResult },
+      }] },
+    );
+    const next = await host.dispatch("session", "context", context);
+    const parts = (role) => next.messages.filter((message) => message.role === role).flatMap(({ content }) => content);
+    const [result] = parts("tool");
+    assert.equal(parts("tool").length, 1);
+    assert.equal(result.type, "tool-result");
+    assert.equal(result.id, call.id);
+    assert.equal(result.name, draftTool);
+    assert.equal(result.result.type, "text");
+    assert.deepEqual(JSON.parse(result.result.value), diagnostics, "only the guard's diagnostics may appear in the tool result");
+    if (rejectedText === undefined) {
+      assert.deepEqual(parts("assistant"), [call], "the next step needs the submitted draft as assistant tool-call input");
+    } else {
+      const marker = rejectedText === publicationToken ? publicationToken : "FIXTURE_OVERSIZED_DRAFT";
+      assert.equal(JSON.stringify(next.messages).includes(marker), false, "the rejected candidate must not be retained");
+      assert.ok(parts("assistant").every((part) => part.id !== call.id || part.input?.document?.children === undefined),
+        "a rejected call may retain diagnostics but not the draft tree");
+    }
+    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  });
+}
+
+for (const extra of [0, 1]) {
+  const label = extra === 0 ? "retains exactly 64 KiB" : "rejects one byte over 64 KiB";
+  test(`Dashboard V2 draft byte boundary ${label}`, async (t) => {
+    const evidence = { projects: [{ project: "alpha" }], issues: [], series: [] };
+    const figure = {
+      type: "figure", caption: "Café routes meet in a grid.", alt: "Lines connect points on a grid.",
+      refs: ["alpha"], width: 9, height: 9,
+      marks: Array.from({ length: 32 }, (_, line) => ({
+        type: "polyline", stroke: "#777777",
+        // Single-digit coordinates make charging non-serialized array indices observable.
+        points: Array.from({ length: 64 }, (_, point) => [point % 8, (Math.floor(point / 8) + line) % 8]),
+      })),
+    };
+    const document = { version: 2, children: [figure] };
+    const target = 64 * 1024 + extra;
+    const padding = target - Buffer.byteLength(JSON.stringify(document));
+    const phrase = " A route crosses the grid.";
+    figure.caption += phrase.repeat(Math.floor(padding / phrase.length)) + " ".repeat(padding % phrase.length);
+    assert.equal(Buffer.byteLength(JSON.stringify(document)), target);
+    const validate = () => validateDashboardDocument(document, evidence, { requireRefs: true });
+    if (extra === 0) assert.equal(validate(), document, "the publication validator admits the exact byte limit");
+    else assert.throws(validate, /invalid dashboard document/i);
+
+    const host = await mountPlugin(t, dashboardHost);
+    const sessionID = await openPublicationTurn(host, `Fixture V2 prompt.${dashboardSnapshotHeading}${JSON.stringify(evidence)}`);
+    const id = "call_draft_byte_boundary";
+    const result = await callDashboardTool(host, sessionID, draftTool, { document }, id);
+    const next = await host.dispatch("session", "context", publicationContext(host, sessionID));
+    const call = next.messages.filter(({ role }) => role === "assistant")
+      .flatMap(({ content }) => content).find((part) => part.id === id);
+    assert.deepEqual(Object.keys(result), ["diagnostics"]);
+    if (extra === 0) {
+      assert.ok(call?.input?.document?.children, "the guard must retain a valid draft at the exact JSON byte limit");
+      assert.deepEqual(call.input, { document });
+      assert.deepEqual(result.diagnostics, []);
+    } else {
+      assert.equal(call?.input?.document?.children, undefined, "the guard must not retain the oversized draft");
+      assert.ok(Array.isArray(result.diagnostics) && result.diagnostics.length > 0);
+    }
+    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  });
+}
+
+test("Dashboard V2 checks one draft locally and returns only bounded diagnostics", async (t) => {
+  const routed = [];
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    investigate(body) { routed.push(body); return {}; },
+  });
+  const id = await openPublicationTurn(host);
+  const { additionalProperties, properties, required } = host.tools.get(draftTool).input;
+  assert.equal(additionalProperties, false);
+  assert.deepEqual(Object.keys(properties), ["document"]);
+  assert.deepEqual(required, ["document"]);
+
+  const marker = "FIXTURE_DRAFT_MUST_NOT_BE_ECHOED";
+  const document = cleanDraft();
+  document.children[0] = { type: "text", role: "fact", text: marker, refs: [] };
+  const checked = await callDashboardTool(host, id, draftTool, { document }, "call_invalid_draft");
+  assert.deepEqual(Object.keys(checked), ["diagnostics"]);
+  assert.ok(Array.isArray(checked.diagnostics) && checked.diagnostics.length > 0);
+  assert.ok(checked.diagnostics.every((code) => typeof code === "string" && /^[a-z][a-z0-9_:-]*$/i.test(code)));
+  assert.ok(Buffer.byteLength(JSON.stringify(checked)) <= 1024, "draft diagnostics must be compact");
+  assert.ok(!JSON.stringify(checked).includes(marker));
+
+  const repeated = await callDashboardTool(host, id, draftTool, { document: cleanDraft() },
+    "call_second_draft", { mayDeny: true });
+  if (repeated !== null) {
+    assert.equal(typeof repeated.error, "string", "a fresh tool-call ID does not renew draft checking");
+    assert.deepEqual(Object.keys(repeated), ["error"]);
+  }
+  assert.deepEqual(routed, [], "draft checking must not contact the evidence authority");
+  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+});
+
+test("Dashboard V2 rejects an invalid final answer after a clean local draft check", async (t) => {
+  const routed = [];
+  const host = await mountPlugin(t, {
+    ...dashboardHost,
+    investigate(body) { routed.push(body); return {}; },
+  });
+  const checked = cleanDraft();
+  const invalidFinal = cleanDraft();
+  invalidFinal.children[0].role = "fact";
+  const prompts = [];
+  let diagnostics;
+  let readFinal = false;
+  const runner = createWickOpenCodeRunner({
+    discover: async () => endpoint,
+    headers: async () => headers,
+    makeClient: async () => ({
+      rpc(contract) {
+        assert.equal(contract.id, "waystation-wick-dashboard");
+        return {
+          open(input) {
+            assert.equal(input.publicationVersion, 2);
+            return host.dashboard("open", input);
+          },
+          cancel: (input) => host.dashboard("cancel", input),
+        };
+      },
+      session: {
+        async prompt({ sessionID: id, text }) {
+          prompts.push(text);
+          await startDashboardToolTurn(host, id, text);
+        },
+      },
+      experimental: { session: {
+        async wait({ sessionID: id }) {
+          diagnostics = await callDashboardTool(host, id, draftTool, { document: checked }, "call_clean_draft");
+          await host.dispatch("session", "model.request", {
+            sessionID: id, agent: host.sessions.get(id).agent, kind: "primary", model: defaultModel, headers: {},
+          });
+        },
+      } },
+      message: {
+        async list({ type }) {
+          if (type === "idle") return { data: [{ outcome: "succeeded" }] };
+          assert.equal(type, "assistant");
+          readFinal = true;
+          return { data: [{
+            time: { completed: 1 }, finish: "stop", content: [{ type: "text", text: JSON.stringify(invalidFinal) }],
+          }] };
+        },
+      },
+    }),
+  });
+  await assert.rejects(runner({
+    dashboardDirectory: host.neutral, runId: dashboardRunID, deadline: dashboardInput().deadline,
+    evidenceToken: publicationToken, publicationVersion: 2, evidence: { projects: [], issues: [], series: [] },
+  }), /document|reference|citation/i);
+  assert.deepEqual(diagnostics, { diagnostics: [] }, "the checked candidate was valid");
+  assert.equal(readFinal, true, "failure came after the normal guarded turn produced its final answer");
+  assert.equal(prompts.length, 1, "draft checking did not submit a second prompt");
+  assert.match(prompts[0], /\binspir\w*\b[\s\S]*?\bsurpris\w*\b[\s\S]*?\binform\w*\b[\s\S]*?\bcelebrat\w*\b/i);
+  assert.doesNotMatch(prompts[0], /80%|20%|frame possibilities as questions/i);
+  assert.deepEqual(routed, []);
+  assert.equal(host.removed.length, 1, "the invalid final answer still closes its guarded session");
 });
 
 for (const [label, options] of [

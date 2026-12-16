@@ -6,8 +6,9 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, join, relative } from "node:path";
 import { ArtifactError, inventoryArtifact } from "./waystation-artifact.mjs";
 import {
-  activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectPath, inspectPlan, linkState,
+  activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectMagazineSocket, inspectPath, inspectPlan, linkState,
   permittedPreviousBackup, PlanError, receiptMatchesHerdr, receiptMatchesUpgrade, retainedApplication, retainedBackup,
+  serviceUpgradeLock,
 } from "./waystation-install.mjs";
 
 const drift = "target_drift";
@@ -33,11 +34,13 @@ function failureDetail(operation, error) {
   return safeFailureCodes.has(code) ? ` ${operation} cause: ${code}.` : "";
 }
 
-function assertRuntime(runtime) {
+function assertRuntime(runtime, magazineSocket) {
   if (managedRuntime(runtime)) {
     if (["inspectUserUnit", "activateUserUnit", "verifyUserUnit"].some((key) => typeof runtime[key] !== "function")) {
       fail("runtime_required", null, "Expected the complete user-service runtime adapter.");
     }
+  } else if (magazineSocket !== undefined) {
+    fail("runtime_required", null, "Magazine activation and rollback require the managed service readiness adapter.");
   } else if (typeof runtime?.reloadUserManager !== "function" || typeof runtime?.restartUserUnit !== "function") {
     fail("runtime_required", null, "An explicit user-service runtime adapter is required.");
   }
@@ -69,7 +72,8 @@ function overlaps(a, b) {
 function authorizeTargets(host, transaction, config, receipt) {
   const { service, appDir, herdrHome, openCodeConfig } = host;
   const paths = transaction.changes.map(({ path }) => path);
-  const scope = [config, appDir, herdrHome, openCodeConfig, service.store, service.socket, service.runtimeDir, service.unit, service.unitSource,
+  const scope = [config, appDir, herdrHome, openCodeConfig, service.store, service.socket, service.magazineSocket,
+    service.runtimeDir, service.unit, service.unitSource,
     transaction.artifact?.directory, transaction.previousBackup?.directory, ...paths].filter((path) => typeof path === "string");
   if (!cleanAbsolute(transaction.artifact?.directory) || !cleanAbsolute(receipt) ||
       scope.some((path) => overlaps(path, receipt))) {
@@ -102,6 +106,7 @@ async function authorizeFresh(host, transaction, config, receipt) {
   const expected = { before: null, after: {
     unit: service.unit, unitSource: service.unitSource, node: service.node,
     entrypoint: join(artifact.directory, "app/bin/waystation-service.mjs"), socket: service.socket,
+    ...(service.magazineSocket === undefined ? {} : { magazineSocket: service.magazineSocket }),
   } };
   let matches;
   try {
@@ -361,7 +366,7 @@ function markRecovery(journal) {
 }
 
 async function underLock(unitSource, operation, { create = true } = {}) {
-  const lock = join(dirname(unitSource), `.${basename(unitSource)}.upgrade.lock`);
+  const lock = serviceUpgradeLock(unitSource);
   const errorCode = "activation_lock_failed";
   const busy = 73;
   ownedParent(unitSource, drift);
@@ -488,14 +493,23 @@ async function undo(transaction, journal, runtime, unitName, required) {
     terminalState(transaction, journal, "before");
     verifyPreviousApplication(transaction.previousApp);
   });
+  inspectTransactionMagazine(transaction, "before");
   mark(journal, "rolled_back");
 }
 
-function requireAbsentSocket(transaction) {
+function inspectTransactionMagazine(transaction, phase) {
+  const { before, after } = transaction.readiness;
+  if (after.magazineSocket !== undefined) {
+    inspectMagazineSocket(after.magazineSocket, { requireAbsent: phase === "before" && before?.magazineSocket === undefined });
+  }
+}
+
+function requireAbsentSockets(transaction) {
   const { socket } = transaction.readiness.after;
   if (inspectPath(socket, "socket", { code: drift, optional: true })) {
     fail(drift, socket, "Fresh install requires the configured service socket to be absent.");
   }
+  inspectTransactionMagazine(transaction, "before");
 }
 
 function registrationFor(transaction) {
@@ -531,11 +545,11 @@ async function undoFresh(transaction, journal, runtime, required) {
     await runtime.stopFreshUserUnit({ ...transaction.readiness.after });
     exactImages();
   } else if (!needsReload) {
-    requireAbsentSocket(transaction);
+    requireAbsentSockets(transaction);
     await runtime.inspectAbsentUserUnit(source === "after" ? { ...target, allowExistingSource: true } : target);
     exactImages();
   }
-  requireAbsentSocket(transaction);
+  requireAbsentSockets(transaction);
 
   mark(journal, needsReload ? "fresh_removing" : "rolling_back");
   for (let index = herdrExisting.length - 1; index >= 0; index--) {
@@ -550,7 +564,7 @@ async function undoFresh(transaction, journal, runtime, required) {
   }
   const removed = () => {
     terminalState(transaction, journal, "before");
-    requireAbsentSocket(transaction);
+    requireAbsentSockets(transaction);
   };
   removed();
   if (needsReload) await runtime.reloadAfterFreshRemoval(target);
@@ -582,6 +596,7 @@ async function repeatUpgrade(artifact, config, receipt, approve) {
   return underLock(transaction.readiness.after.unitSource, () => {
     verifyArtifact(transaction.artifact);
     terminalState(transaction, journal, "after");
+    inspectTransactionMagazine(transaction, "after");
     return { status: "unchanged", receipt };
   }, { create: false });
 }
@@ -600,7 +615,7 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
   if (!transaction) fail("activation_unsupported", config, "Only explicitly linked activations can be applied.");
   const fresh = isFresh(transaction);
   if (fresh) assertFreshRuntime(runtime);
-  else assertRuntime(runtime);
+  else assertRuntime(runtime, transaction.readiness.after.magazineSocket);
   requireApproval(transaction, approve, config);
   const unitName = await authorize(transaction, config, receipt);
   if (transaction.herdr && typeof runtime.verifyUserUnit !== "function") {
@@ -613,8 +628,11 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
   }
   const beforeUpgrade = () => {
     verifyArtifact(transaction.artifact);
-    if (fresh) requireAbsentSocket(transaction);
-    else verifyPreviousApplication(transaction.previousApp);
+    if (fresh) requireAbsentSockets(transaction);
+    else {
+      verifyPreviousApplication(transaction.previousApp);
+      inspectTransactionMagazine(transaction, "before");
+    }
     states(transaction, "before");
     herdrStates(transaction, "before");
   };
@@ -631,10 +649,11 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       const beforeHerdr = () => {
         terminalState(transaction, journal, "after", "before");
         verifyArtifact(transaction.artifact);
+        inspectTransactionMagazine(transaction, "after");
       };
       if (fresh) {
         beforeHerdr();
-        requireAbsentSocket(transaction);
+        requireAbsentSockets(transaction);
         await runtime.startFreshUserUnit({ ...transaction.readiness.after });
         beforeHerdr();
       } else {
@@ -668,13 +687,16 @@ export async function rollbackUpgrade({ config, receipt, approve }, runtime) {
   const { transaction, phase } = journal.record;
   const fresh = isFresh(transaction);
   if (fresh) assertFreshRuntime(runtime);
-  else assertRuntime(runtime);
+  else assertRuntime(runtime, transaction.readiness?.after?.magazineSocket);
   requireApproval(transaction, approve, receipt);
   const unitName = await authorize(transaction, config, receipt);
   const required = phase === "applied" ? "after" : "known";
   const validate = () => {
     terminalState(transaction, journal, required);
-    if (!fresh) verifyPreviousApplication(transaction.previousApp);
+    if (!fresh) {
+      verifyPreviousApplication(transaction.previousApp);
+      inspectTransactionMagazine(transaction, "after");
+    }
   };
   validate();
   if (!fresh) await inspectEffectiveUnit(runtime, transaction.readiness.before, validate);
@@ -704,6 +726,7 @@ export async function verifyUpgrade({ config, receipt, approve }, runtime) {
     const validate = () => {
       terminalState(transaction, journal, "after");
       verifyArtifact(transaction.artifact);
+      inspectTransactionMagazine(transaction, "after");
     };
     validate();
     await runtime.verifyUserUnit({ ...transaction.readiness.after });

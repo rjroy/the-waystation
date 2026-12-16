@@ -10,7 +10,7 @@ function wickEnabled(name) {
   return true;
 }
 
-function wickDashboardConfiguration(getRunner) {
+function wickDashboardConfiguration(getRunner, publicationVersion) {
   const dashboardDirectory = process.env.WAYSTATION_WICK_DASHBOARD_DIRECTORY;
   if (dashboardDirectory === undefined || !isAbsolute(dashboardDirectory)) {
     throw new Error("WAYSTATION_WICK_DASHBOARD_DIRECTORY must be an absolute path");
@@ -22,13 +22,14 @@ function wickDashboardConfiguration(getRunner) {
     throw new Error("WAYSTATION_WICK_DASHBOARD_FRESHNESS_MS must be a positive integer");
   }
   return {
+    publicationVersion,
     ...(freshnessMs === undefined ? {} : { freshnessMs }),
-    async runner({ evidence, evidenceToken, runId, deadline, model, signal, onGuardBinding }) {
+    async runner({ evidence, evidenceToken, runId, deadline, model, signal, onGuardBinding, publicationVersion }) {
       if (typeof onGuardBinding !== "function") throw new Error("Wick Dashboard requires guard binding persistence");
       let usage;
       const run = await getRunner();
       const document = await run({
-        dashboardDirectory, evidence, evidenceToken, runId, deadline, model, signal, onGuardBinding,
+        dashboardDirectory, evidence, evidenceToken, runId, deadline, model, signal, onGuardBinding, publicationVersion,
         onUsage: (value) => { usage = value; },
       });
       return usage === undefined ? document : { document, usage };
@@ -64,14 +65,25 @@ function wickDashboardConfiguration(getRunner) {
 function wickConfiguration() {
   const periodic = wickEnabled("WAYSTATION_WICK");
   const dashboard = wickEnabled("WAYSTATION_WICK_DASHBOARD");
+  const version = process.env.WAYSTATION_WICK_DASHBOARD_PUBLICATION_VERSION;
+  if (version !== undefined && version !== "1" && version !== "2") {
+    throw new Error("WAYSTATION_WICK_DASHBOARD_PUBLICATION_VERSION must be 1 or 2 when set");
+  }
   if (!periodic && !dashboard) return {};
   let runner;
   const getRunner = () => runner ??=
     import("../src/wick-opencode.mjs").then(({ createWickOpenCodeRunner }) => createWickOpenCodeRunner());
   return {
     ...(periodic ? { wick: { run: async (input) => (await getRunner())(input) } } : {}),
-    ...(dashboard ? { dashboard: wickDashboardConfiguration(getRunner) } : {}),
+    ...(dashboard ? { dashboard: wickDashboardConfiguration(getRunner, version === "2" ? 2 : 1) } : {}),
   };
+}
+
+function magazineConfiguration() {
+  const operatorSocket = process.env.WAYSTATION_MAGAZINE_SOCKET;
+  if (operatorSocket === undefined) return {};
+  const dashboardDirectory = process.env.WAYSTATION_WICK_DASHBOARD_DIRECTORY;
+  return { magazine: { operatorSocket, ...(dashboardDirectory === undefined ? {} : { dashboardDirectory }) } };
 }
 
 const controller = new AbortController();
@@ -117,6 +129,7 @@ try {
     ...(process.env.WAYSTATION_SELECTION === "1" ? { selection: {} } : {}),
     wickModel: process.env.WAYSTATION_WICK_MODEL,
     ...wickConfiguration(),
+    ...magazineConfiguration(),
   });
   server.on("error", (error) => {
     console.error(`waystation-service: ${error.message}`);

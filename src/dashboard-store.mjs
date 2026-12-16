@@ -7,7 +7,9 @@ import {
 import { basename, dirname, join } from "node:path";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
 import { captureDashboardEvidence, dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
-import { investigateCheckout, investigateLocked } from "./dashboard-investigation.mjs";
+import {
+  dashboardHistoryContext, investigateCheckout, investigateLocked, isDashboardHistoryTool,
+} from "./dashboard-investigation.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { requestedProjectAliases, resolveProjectId } from "./project-records.mjs";
 import { effectiveWickModel } from "./settings-store.mjs";
@@ -254,8 +256,9 @@ function bundle(view, id) {
   return edition;
 }
 
-function validateEdition({ document, evidence, scope }) {
+function validateEdition({ document, evidence, scope, schemaVersion, rendererVersion, promptVersion }) {
   if (Buffer.byteLength(JSON.stringify(evidence)) > dashboardEvidenceBudget) invalid();
+  if (document?.version === 2 && (schemaVersion !== 2 || rendererVersion !== 2 || promptVersion !== 3)) invalid();
   validateDashboardDocument(document, evidence, { requireRefs: true, capturedProjects: scope.projects });
 }
 
@@ -516,10 +519,7 @@ function pruneArchive(store, request) {
   }, 1);
 }
 
-function replay(view, operation, input, entry, time) {
-  const recent = operation === "history" && input.date === undefined;
-  const cutoff = time - archiveLifetime;
-  const editions = [];
+function* committedEditions(view, entry) {
   const seen = new Set();
   for (let id = entry?.id; id; ) {
     if (seen.has(id)) invalid();
@@ -528,6 +528,17 @@ function replay(view, operation, input, entry, time) {
     if (id === entry.id && (edition.runId !== entry.runId || edition.publishedAt !== entry.publishedAt)) invalid();
     const next = previous(entry, edition);
     if (seen.has(next)) invalid();
+    yield edition;
+    id = next;
+  }
+}
+
+function replay(view, operation, input, entry, time) {
+  const recent = operation === "history" && input.date === undefined;
+  const cutoff = time - archiveLifetime;
+  const editions = [];
+  for (const edition of committedEditions(view, entry)) {
+    const { id } = edition;
     if (recent) {
       // The retained head can be older than the window, and commit order
       // need not match timestamp order if the clock moves backward.
@@ -546,9 +557,37 @@ function replay(view, operation, input, entry, time) {
         editions.push({ id, publishedAt: edition.publishedAt });
       }
     }
-    id = next;
   }
   return operation === "history" ? result(view, { editions }) : { status: 404, body: { error: "edition_unavailable" } };
+}
+
+function historyExcerpt(view, request, entry, time, deadline) {
+  const list = request.tool === "wick_dashboard_history";
+  const prior = request.tool === "wick_dashboard_prior_edition";
+  const id = prior ? entry?.id : request.params.editionId;
+  const projects = new Set(view.scope.projects);
+  const editions = [];
+  const expires = (edition) => edition.id === entry.id ? Infinity : edition.publishedAt + archiveLifetime + 1;
+  if (!list && !id) return {};
+  for (const edition of committedEditions(view, entry)) {
+    if (now(request) >= deadline) return {};
+    if (!list && edition.id !== id) continue;
+    const exactScope = edition.scope.project === view.scope.project &&
+      edition.scope.projects.length === projects.size && new Set(edition.scope.projects).size === projects.size &&
+      edition.scope.projects.every((project) => projects.has(project));
+    const eligible = exactScope && time < expires(edition);
+    if (!list) {
+      if (!eligible) return {};
+      validateEdition(edition);
+      return { answer: dashboardHistoryContext(edition), expiresAt: expires(edition) };
+    }
+    if (eligible && (edition.id === entry.id || edition.publishedAt <= time)) {
+      editions.push({ id: edition.id, publishedAt: edition.publishedAt });
+      editions.sort((a, b) => b.publishedAt - a.publishedAt);
+      if (editions.length > recentHistoryLimit) editions.pop();
+    }
+  }
+  return list ? { answer: dashboardHistoryContext(editions), expiresAt: Math.min(Infinity, ...editions.map(expires)) } : {};
 }
 
 function loadState(dir) {
@@ -569,6 +608,15 @@ function loadState(dir) {
         (record.outcome.status === "published" && !uuid(record.outcome.editionId)))) invalid();
   }
   return state;
+}
+
+// Called only while owning the shared producer slot. A previous Dashboard
+// producer may have died before it could close its bound guard.
+export function dashboardNeedsRecovery(store) {
+  const local = directory(store);
+  if (!privateDirectory(local, false)) return false;
+  const { active, cleanup } = loadState(local);
+  return !!cleanup || !!(active && active.binding !== null);
 }
 
 function complete(state, status, time, { editionId, fence = false } = {}) {
@@ -664,6 +712,10 @@ function admit(store, view, request, state, current, time) {
   if (trigger === "open" && latest && time < latest.publishedAt + request.freshnessMs) return reply("fresh");
   if (!request.enabled) return reply("deferred");
   if (!owns) return reply("busy");
+  // The slot is released on process death. A possibly live magazine guard
+  // still fences new opens, including when this daemon is read-only for it.
+  const magazine = join(dirname(store), `.${basename(store)}.magazine`);
+  if (privateDirectory(magazine, false) && read(magazine, "guard.json")) return reply("deferred");
   const retryAt = Math.max(state.lastStart === null ? 0 : state.lastStart + minute,
     trigger === "open" ? state.cooldownUntil : 0);
   if (time < retryAt) return reply("deferred", null, retryAt);
@@ -706,18 +758,20 @@ function publicationHead(lineage, edition, key, current) {
 function finish(store, view, request, state, current) {
   const { active } = state;
   const time = now(request);
-  const { capturedAt, evidence, document, model, usage } = request;
+  const { capturedAt, evidence, document, model, usage, publicationVersion = 1 } = request;
   let status = view?.key !== active.key ? "stale" : "failed";
   let editionId;
-  if (status !== "stale" && document && !request.cleanup && capturedAt <= time && time < active.deadline) {
-    validateEdition({ document, evidence, scope: view.scope });
+  if (status !== "stale" && document?.version === publicationVersion &&
+      !request.cleanup && capturedAt <= time && time < active.deadline) {
     const edition = {
       id: randomUUID(), runId: active.id, previousEditionId: current?.id ?? null,
       scope: view.scope, selector: active.selector, capturedAt, publishedAt: time,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, trigger: active.trigger,
-      schemaVersion: 1, rendererVersion: 1, promptVersion: 2, model, durationMs: time - capturedAt,
+      schemaVersion: publicationVersion, rendererVersion: publicationVersion, promptVersion: publicationVersion === 2 ? 3 : 2,
+      model, durationMs: time - capturedAt,
       usage, evidence, document,
     };
+    validateEdition(edition);
     const next = publicationHead(view.lineage, edition, active.key, current);
     if (view.local !== view.dir) {
       replace(view.local, publicationFile, {
@@ -757,6 +811,36 @@ function replayHead(view, current, time) {
   return current;
 }
 
+function investigateHistory(store, request, { view, current, time, deadline }) {
+  // As in public replay, walk the immutable chain outside the store lock.
+  // On return, recheck both the committed boundary and the live run.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let result;
+    let failure;
+    try { result = historyExcerpt(view, request, current, time, deadline); }
+    catch (error) { failure = error; }
+    const recheck = withStoreLockTimeout(store, () => {
+      const freshView = resolveView(store, request.input.project);
+      const { active } = loadState(directory(store));
+      const time = now(request);
+      if (freshView?.key !== view.key || active?.id !== request.runId || active.key !== view.key ||
+          time >= active.deadline) return null;
+      const headNow = head(view.dir, view.lineage, view.local);
+      const changed = headNow?.id !== current?.id ||
+        JSON.stringify(headNow?.retention?.links) !== JSON.stringify(current?.retention?.links);
+      if (changed && headNow) syncDirectory(view.dir);
+      return { current: headNow, time, changed };
+    }, 1);
+    if (!recheck) return { status: "stale" };
+    if (!recheck.changed && !(recheck.time >= result?.expiresAt)) {
+      if (failure) throw failure;
+      return result.answer ?? {};
+    }
+    ({ current, time } = recheck);
+  }
+  return { status: "stale" };
+}
+
 // All live state transitions are serialized by the canonical store lock.
 // No worker waits for a producer or for inference while holding that lock.
 export function dashboardOperation(store, operation, request) {
@@ -784,6 +868,9 @@ export function dashboardOperation(store, operation, request) {
       if (operation === "finish") return finish(store, view, request, state, current);
       if (view?.key !== state.active.key || time >= state.active.deadline) return { status: "stale" };
       if (operation === "investigate") {
+        if (isDashboardHistoryTool(request.tool, request.publicationVersion)) {
+          return { history: true, view, current: replayHead(view, current, time), time, deadline: state.active.deadline };
+        }
         return investigateLocked(store, view, request, () => {
           if (current?.key !== view.key) return null;
           const prior = bundle(view, current.id);
@@ -798,11 +885,17 @@ export function dashboardOperation(store, operation, request) {
         return { status: committed ? "bound" : "stale" };
       }
       // Reserve half the archive evidence budget for live investigation.
-      return { capturedAt: time, evidence: captureDashboardEvidence(store, view.projects, view.scope, dashboardEvidenceBudget / 2) };
+      return {
+        capturedAt: time,
+        evidence: captureDashboardEvidence(store, view.projects, view.scope, dashboardEvidenceBudget / 2, {
+          publicationVersion: request.publicationVersion,
+        }),
+      };
     }
     if (operation === "refresh") return admit(store, view, request, state, current, time);
     return liveRead(store, operation, view, request, state, current, time);
   }, operation === "wait" ? 1 : 3);
+  if (response.history) return investigateHistory(store, request, response);
   if (response.checkout) {
     // Filesystem walks and Git must not hold the canonical store lock. Fence
     // results again after I/O, including changes to the registered checkout.
