@@ -13,7 +13,12 @@ function record(event) {
 }
 
 function contents(path) {
-  return existsSync(path) ? readFileSync(path, "utf8") : null;
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 if (command === "machine" && args[0] === "ls" && args.slice(1).every(arg => arg === "--json")) {
