@@ -1,6 +1,9 @@
+import { randomUUID } from "crypto";
 import { div } from "gpui-kit";
 import { Button, h_flex, ScrollHandle, TextView, v_flex } from "gpui-base";
-import { closeOverlay, layout, machines, openOverlay, panes, run, spaces, window } from "herdr";
+import {
+  checking, closeOverlay, exec, home, layout, machines, notify, openOverlay, panes, run, setShared, shared, spaces, window,
+} from "herdr";
 import { cachedProjectIcons } from "./cached-icons.js";
 import { displayProjectName, layoutService, projectName, projectSlug, sameService, supportedPlatform } from "./creation-cli.js";
 import { icon } from "./menus.js";
@@ -12,6 +15,9 @@ const BLOCK = "wick";
 const TITLE = "What's next?";
 const DASHBOARD_MOD = "wick-dashboard";
 const DASHBOARD_TITLE = "Wick Dashboard";
+const MAGAZINE_TITLE = "Wick Magazine";
+const READER_TAB_TITLE = "Wick";
+const MAGAZINE_PROBE_WAIT = 1_500;
 const DEFAULT_HEIGHT = 132;
 const PREVIEW_HEIGHT = 42;
 const PREVIEW_LIMIT = 140;
@@ -36,13 +42,49 @@ function readySpace() {
   return space && machines().some(slot => slot.name === space.machine && slot.layout === "ready") ? space : null;
 }
 
-function openDashboard() {
-  const space = readySpace();
-  if (!space) return;
+function wickTab(space) {
   const dashboardTabs = new Set(panes().filter(pane => pane.mod === DASHBOARD_MOD).map(pane => pane.tab));
-  const tab = space.tabs.find(tab => dashboardTabs.has(tab.id));
-  if (tab) run("tab.select", { id: tab.id });
-  else run("tab.new", { name: DASHBOARD_TITLE, space: space.id, mod: DASHBOARD_MOD });
+  return space.tabs.find(tab => dashboardTabs.has(tab.id));
+}
+
+function reportMagazineFailure(body) {
+  const title = "Could not open Wick Magazine";
+  console.warn(`[Wick Magazine] ${body}`);
+  notify({ title, body, level: "error" });
+}
+
+async function openLocalMagazine() {
+  const edition = `${home()}/.local/share/wick/latest.html`;
+  let publication;
+  try {
+    publication = await exec("/usr/bin/test", ["-f", edition], { on: null });
+  } catch {
+    throw new Error("Could not check for the local Wick edition.");
+  }
+  if (publication.code === 1) return false;
+  if (publication.code !== 0) {
+    throw new Error(`Checking for the local Wick edition failed (exit code ${publication.code}).`);
+  }
+
+  let opener;
+  try {
+    opener = await exec("/usr/bin/xdg-open", [edition], { on: null });
+  } catch {
+    throw new Error("The desktop opener could not start or did not respond.");
+  }
+  if (opener.code !== 0) {
+    throw new Error(`The desktop opener could not open the local Wick edition (exit code ${opener.code}).`);
+  }
+  return true;
+}
+
+function activateMagazine(space, tab) {
+  // The reader can mount during tab.new or wake during tab.select.
+  setShared(`waystation.wick-destination.v1:${space.id}`, "magazine");
+  if (tab) {
+    if (tab.name === DASHBOARD_TITLE) run("tab.rename", { id: tab.id, name: READER_TAB_TITLE });
+    run("tab.select", { id: tab.id });
+  } else run("tab.new", { name: READER_TAB_TITLE, space: space.id, mod: DASHBOARD_MOD });
 }
 
 function button(t, id, label, onClick) {
@@ -244,9 +286,75 @@ export class WickSidebar {
 
   cancel() {
     this.closed = true;
+    this.cancelMagazineProbe();
     this.scope = null;
     this.timer.cancel();
     this.height.persist();
+  }
+
+  cancelMagazineProbe() {
+    const probe = this.magazineProbe;
+    if (!probe) return;
+    this.magazineProbe = null;
+    probe.timer?.cancel();
+    if (shared(probe.key)?.nonce === probe.nonce) setShared(probe.key, null);
+  }
+
+  openMagazine(cx) {
+    if (checking() || !active() || this.closed || this.magazineOpening || this.magazineProbe) return;
+    if (window()?.platform !== "linux") {
+      this.openNativeMagazine(cx);
+      return;
+    }
+    this.magazineOpening = true;
+    cx.spawn(async cx => {
+      let opened;
+      try {
+        opened = await openLocalMagazine();
+      } catch (error) {
+        reportMagazineFailure(error.message);
+        return;
+      } finally {
+        this.magazineOpening = false;
+      }
+      if (!opened && !this.closed && active() && !this.openNativeMagazine(cx)) {
+        reportMagazineFailure("No local edition is published. Switch to a ready Space to use the native reader.");
+      }
+    });
+  }
+
+  openNativeMagazine(cx) {
+    const space = readySpace();
+    if (!space) return false;
+    const probe = {
+      space: space.id, tab: wickTab(space)?.id, nonce: randomUUID(), deadline: Date.now() + MAGAZINE_PROBE_WAIT,
+      key: `waystation.wick-magazine-probe.v1:${space.id}`,
+    };
+    this.magazineUnavailable = null;
+    this.magazineProbe = probe;
+    setShared(probe.key, { phase: "probe", nonce: probe.nonce, expiresAt: probe.deadline });
+    this.checkMagazineProbe(probe, cx);
+    cx.notify();
+    return true;
+  }
+
+  checkMagazineProbe(probe, cx) {
+    if (this.closed || this.magazineProbe !== probe) return;
+    const space = readySpace();
+    const tab = space && wickTab(space);
+    const reply = shared(probe.key);
+    if (!active() || space?.id !== probe.space || tab?.id !== probe.tab ||
+        reply?.nonce !== probe.nonce || reply.expiresAt !== probe.deadline || Date.now() >= probe.deadline) {
+      this.cancelMagazineProbe();
+      this.magazineUnavailable = probe.space;
+      cx.notify();
+    } else if (reply.phase === "ready") {
+      this.cancelMagazineProbe();
+      activateMagazine(space, tab);
+      cx.notify();
+    } else {
+      probe.timer = cx.timer.after(25, cx => this.checkMagazineProbe(probe, cx));
+    }
   }
 
   open(scope, row) {
@@ -282,14 +390,19 @@ export class WickSidebar {
       .tooltip(enabled ? label : !scope ? "Recommendations aren’t enabled on this device." : "The layout leaves no room for recommendations.")
       .when(!narrow, el => el.child(sectionIcon("compass-star", t.ansi3)).child(sectionTitle(t, TITLE)))
       .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
-    const dashboardEnabled = readySpace() !== null;
-    const dashboard = button(t, "wick-open-dashboard", DASHBOARD_TITLE, openDashboard)
-      .p(0).w(narrow ? 22 : 26).justify_center()
-      .disabled(!dashboardEnabled).tab_stop(dashboardEnabled)
-      .tooltip(dashboardEnabled ? DASHBOARD_TITLE : "Wick Dashboard needs a ready space.")
-      .child(sectionIcon("wick-dashboard", t.foreground, 18));
+    const space = readySpace();
+    const magazineEnabled = window()?.platform === "linux" || space !== null;
+    const magazine = button(t, "wick-open-magazine", MAGAZINE_TITLE, cx => this.openMagazine(cx))
+      .p(0).w(narrow ? 15 : 26).justify_center()
+      .disabled(!magazineEnabled).tab_stop(magazineEnabled)
+      .tooltip(!magazineEnabled ? "Wick Magazine needs a ready space." :
+        this.magazineProbe ? "Checking the Wick reader…" :
+          space && this.magazineUnavailable === space.id ? "The native Wick reader needs a compatible reader and layout observer." :
+            MAGAZINE_TITLE)
+      .child("M");
     const panel = v_flex().size_full().min_h(0).bg(t.chrome)
-      .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center().child(header).child(dashboard));
+      .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center()
+        .child(header).child(magazine));
     if (collapsed) return panel;
 
     const list = v_flex().id("wick-previews").flex_1().min_h(0)

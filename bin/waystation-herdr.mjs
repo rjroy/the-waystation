@@ -1,7 +1,10 @@
 #!/usr/bin/env node
+import { homedir } from "node:os";
 import { creationRequest } from "../src/creation-client.mjs";
+import { closeDashboardGraphics, dashboardGraphics, sweepDashboardGraphics } from "../src/dashboard-assets.mjs";
 import { validDashboardInput } from "../src/dashboard-client.mjs";
-import { requireServiceConfig, serviceDashboard, serviceObservation, serviceSettings, serviceWick } from "../src/service-client.mjs";
+import { validMagazineInput } from "../src/magazine-document.mjs";
+import { requireServiceConfig, serviceDashboard, serviceMagazine, serviceObservation, serviceSettings, serviceWick } from "../src/service-client.mjs";
 
 const fields = new Map([
   ["creation.list", []],
@@ -34,8 +37,19 @@ function parseRequest(args) {
     throw new Error("Invalid request fields.");
   }
   const { operation, params } = request;
+  if (typeof operation === "string" && operation.startsWith("magazine.")) {
+    const action = operation.slice("magazine.".length);
+    if (!validMagazineInput(["graphics", "releaseGraphics"].includes(action) ? "page" : action, params)) {
+      throw new Error("Invalid magazine operation or parameters.");
+    }
+    return request;
+  }
   if (typeof operation === "string" && operation.startsWith("dashboard.")) {
-    if (!validDashboardInput(operation.slice("dashboard.".length), params)) {
+    const action = operation.slice("dashboard.".length);
+    const valid = action === "sweepGraphics"
+      ? isObject(params) && Object.keys(params).every((key) => key === "startup" && params[key] === true)
+      : validDashboardInput(["graphics", "releaseGraphics"].includes(action) ? "edition" : action, params);
+    if (!valid) {
       throw new Error("Invalid dashboard operation or parameters.");
     }
     return request;
@@ -66,6 +80,19 @@ function serviceEnvironment({ url, project, operation, params }) {
   return env;
 }
 
+function herdrProfile() {
+  const { HERDR_APP_HOME: override, XDG_CONFIG_HOME: configHome, HOME: home } = process.env;
+  // Don't normalize away traversal or silently fall back from a bad override.
+  if (override !== undefined) return override;
+  if (process.platform === "win32") {
+    const base = homedir();
+    return `${base}${/[\\/]$/.test(base) ? "" : "\\"}.config\\herdr-app`;
+  }
+  const base = configHome || home;
+  const relative = configHome ? "herdr-app" : ".config/herdr-app";
+  return base?.startsWith("/") ? `${base}${base.endsWith("/") ? "" : "/"}${relative}` : undefined;
+}
+
 async function dispatch(operation, params, env) {
   if (operation === "projects.list") {
     const inventory = await serviceObservation("projects", params, env);
@@ -78,6 +105,22 @@ async function dispatch(operation, params, env) {
   const [resource, action] = operation.split(".");
   if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
+  if (["dashboard", "magazine"].includes(resource) && ["graphics", "releaseGraphics", "sweepGraphics"].includes(action)) {
+    const root = herdrProfile();
+    if (action === "graphics") return dashboardGraphics(params, env, root);
+    if (action === "releaseGraphics") return closeDashboardGraphics(params, env, root);
+    return sweepDashboardGraphics(params, root);
+  }
+  if (resource === "magazine") {
+    const result = await serviceMagazine(action, params, env);
+    if (action === "page") {
+      const { illustrationBytes, ...page } = result;
+      return page;
+    }
+    const configuredProject = env.WAYSTATION_PROJECT;
+    return configuredProject && configuredProject !== result.scope.project
+      ? { ...result, configuredProject } : result;
+  }
   if (resource === "dashboard") return serviceDashboard(action, params, env);
   if (resource === "settings") return serviceSettings(action, params, env);
   return serviceWick(action, params, env);
@@ -128,6 +171,12 @@ async function reply(args) {
         return failure("request_too_large", "The request exceeds the Waystation service size limit.");
       case "observation_unavailable":
         return failure(error.code, "The observation is no longer available.");
+      case "edition_unavailable":
+        return request.operation === "dashboard.graphics" || request.operation.startsWith("magazine.")
+          ? failure(error.code, "The Wick edition is no longer available.")
+          : failure("service_error", `The Waystation service could not complete ${request.operation}.`);
+      case "graphics_unavailable":
+        return failure(error.code, "Wick graphics could not use the local Herdr asset cache.");
       case "verification_failed":
         return failure(error.code, "Could not verify the checkout and its Herdr machine.");
       case "revision_conflict":

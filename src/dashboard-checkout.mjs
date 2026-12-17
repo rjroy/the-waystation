@@ -6,7 +6,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { diff } from "node:util";
-import { resolveWickCheckout } from "./creation-checkouts.mjs";
+import { resolveWickCheckout, resolveWickCheckoutSnapshot } from "./creation-checkouts.mjs";
 
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
@@ -58,15 +58,20 @@ function text({ bytes, partial }) {
   return new TextDecoder("utf8", { fatal: true }).decode(bytes, { stream: partial });
 }
 
-function read(root, { path, startLine = 1 }, redact) {
+function read(root, { path, startLine = 1 }, redact, observe) {
   if (!eligibleFiles(root).has(path)) return;
   const file = readFile(root, path, fileLimit);
+  if (observe) {
+    // A partial file cannot supply a reusable whole-file dependency.
+    if (file.partial) return;
+    observe(createHash("sha256").update(file.bytes).digest("hex"));
+  }
   const lines = redact(text(file)).split("\n");
   if (startLine > lines.length) return undefined;
   return lines.slice(startLine - 1, startLine + 99).map((line, i) => `${i + startLine}: ${line}`).join("\n");
 }
 
-function discover(root, { path = "", query }, redact) {
+function discover(root, { path = "", query }, redact, observe) {
   const prefix = path ? `${path}/` : "";
   const results = new Set();
   let entries = 0;
@@ -80,6 +85,7 @@ function discover(root, { path = "", query }, redact) {
     if (++entries > 1024 || remaining <= 0 || results.size >= 128) { partial = true; break; }
     try {
       const file = readFile(root, name, query ? Math.min(remaining, 64 * 1024) : 0);
+      if (observe) observe([name, query ? createHash("sha256").update(file.bytes).digest("hex") : null, file.partial]);
       if (!query) { results.add(entry); continue; }
       remaining -= file.bytes.length;
       if (file.partial) partial = true;
@@ -204,7 +210,7 @@ function lineChanges(before, after, redact) {
   return delta;
 }
 
-function changes(root, selected, patch, redact) {
+function changes(root, selected, patch, redact, observe) {
   const output = [];
   let remaining = 16 * 1024 * 1024;
   let examined = 0;
@@ -217,6 +223,7 @@ function changes(root, selected, patch, redact) {
     // with HEAD, so absent files aren't deletions and staged edits still show.
     if (skipWorktree && !stagedChange(entry)) continue;
     if (++examined > 1024 || remaining <= 0 || output.length >= (patch ? 8 : 128)) { partial = true; break; }
+    if (observe) observe(entry);
     if (entry.conflict) { output.push(`unmerged conflict ${path}`); continue; }
     if (!index && head) { output.push(`D ${path}`); continue; }
     if (untracked && patch) continue;
@@ -232,6 +239,7 @@ function changes(root, selected, patch, redact) {
       }
       if (untracked) { output.push(`?? ${path}`); continue; }
       bytes = file.bytes;
+      if (observe) observe([path, createHash("sha256").update(bytes).digest("hex"), file.mode, file.partial]);
       remaining -= bytes.length;
       if (file.partial) { partial = true; continue; }
       hash = createHash((head ?? index).length === 40 ? "sha1" : "sha256")
@@ -263,27 +271,47 @@ function contains(parent, child) {
   return path !== ".." && !path.startsWith(`..${sep}`);
 }
 
-export function checkoutExcerpt(store, archiveRoots, checkout, tool, params, redact) {
+export function checkoutExcerpt(store, archiveRoots, checkout, tool, params, redact, observe, registrations) {
   try {
     const root = dirname(checkout.common);
     if (realpathSync(root) !== root || !lstatSync(checkout.common).isDirectory()) return;
     // An overlapping checkout could bypass scoped store reads, including
     // via Git history. Reject the whole checkout before any tool runs.
     for (const path of new Set([store, ...archiveRoots])) {
-      const privateRoot = realpathSync(path);
+      let privateRoot;
+      try { privateRoot = realpathSync(path); }
+      catch (error) {
+        if (!observe || error.code !== "ENOENT" || path === store) throw error;
+        privateRoot = join(realpathSync(dirname(path)), basename(path));
+      }
       if (contains(root, privateRoot) || contains(privateRoot, root)) return;
     }
     const fd = openSync(root, directoryFlags);
     try {
-      if (resolveWickCheckout(store, checkout.slug) !== root || realpathSync(descriptor(fd)) !== root) return;
+      const verified = registrations ? resolveWickCheckoutSnapshot(registrations, checkout.slug)
+        : resolveWickCheckout(store, checkout.slug);
+      if (verified !== root || realpathSync(descriptor(fd)) !== root) return;
+      const inputs = observe && createHash("sha256");
+      const remember = inputs && ((value) => inputs.update(JSON.stringify(value) + "\n"));
+      function query(readQuery) {
+        const output = readQuery();
+        if (inputs) observe(inputs.digest("hex"));
+        return output;
+      }
       switch (tool) {
-        case "wick_dashboard_read": return read(fd, params, redact);
+        case "wick_dashboard_read": return read(fd, params, redact, observe);
         case "wick_dashboard_tree":
-        case "wick_dashboard_search": return discover(fd, params, redact);
-        case "wick_dashboard_git_status": return changes(fd, undefined, false, redact);
-        case "wick_dashboard_git_diff": return changes(fd, params.path, true, redact);
-        case "wick_dashboard_git_log":
+        case "wick_dashboard_search": return query(() => discover(fd, params, redact, remember));
+        case "wick_dashboard_git_status": return query(() => changes(fd, undefined, false, redact, remember));
+        case "wick_dashboard_git_diff": return query(() => changes(fd, params.path, true, redact, remember));
+        case "wick_dashboard_git_log": {
+          const head = observe && git(fd, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+          if (observe && !head) return;
+          if (observe) observe(head.toString().trim());
+          if (observe) return git(fd, ["log", "-12", "--no-show-signature", "--no-notes", "--format=%h %cs %s",
+            head.toString().trim(), "--"], 64 * 1024).toString();
           return git(fd, ["log", "-12", "--no-show-signature", "--no-notes", "--format=%h %cs %s", "--"], 64 * 1024).toString();
+        }
       }
     } finally { closeSync(fd); }
   } catch { return undefined; } // Never expose a checkout path or Git diagnostic.

@@ -29,6 +29,9 @@ export function validDashboardInput(operation, input) {
       return fields(input, ["runId"]) && uuid(input.runId);
     case "history":
       return fields(input, [], ["date"]) && (!Object.hasOwn(input, "date") || calendarDate(input.date));
+    // The local adapter resolves graphics by making an authorized edition
+    // lookup. Graphics itself is not a remote dashboard endpoint.
+    case "graphics":
     case "edition":
       return fields(input, ["editionId"]) && uuid(input.editionId);
     default:
@@ -72,7 +75,7 @@ function evidenceIssue(record, members, issueIds) {
       (Array.isArray(record.blocked_by) && record.blocked_by.every((id) => issueIds.has(id))));
 }
 
-function evidenceInScope(evidence, capturedScope) {
+export function dashboardEvidenceInScope(evidence, capturedScope) {
   if (!fields(evidence, ["projects", "issues", "series"], ["totals", "coverage", "sources"]) ||
       !Array.isArray(evidence.projects) || !Array.isArray(evidence.issues) ||
       !Array.isArray(evidence.series) ||
@@ -94,10 +97,15 @@ function evidenceInScope(evidence, capturedScope) {
     unique(evidence.series.map((series) => series.id));
 }
 
+const publicationVersions = Object.entries({ schemaVersion: 2, rendererVersion: 2, promptVersion: 3 });
+
 function bundle(value, matchesScope) {
   if (!object(value) || !uuid(value.id) || !scope(value.scope) || !matchesScope(value.scope) ||
       !timestamp(value.capturedAt) || !timestamp(value.publishedAt) || value.publishedAt < value.capturedAt ||
-      !evidenceInScope(value.evidence, value.scope)) return false;
+      !dashboardEvidenceInScope(value.evidence, value.scope)) return false;
+  if (value.document?.version === 2 && publicationVersions.some(
+    ([key, version]) => Object.hasOwn(value, key) && value[key] !== version,
+  )) return false;
   try {
     validateDashboardDocument(value.document, value.evidence, { capturedProjects: value.scope.projects });
     return true;

@@ -136,6 +136,18 @@ export function readKnowledgeLocked(store, input, projects = projectRecords(stor
   return { ...current.item, scope: scope === "global" ? scope : resolveProjectId(projects, scope) };
 }
 
+// Pilot policy supplies explicit project paths; never enumerate proposals,
+// global knowledge, or adjacent files. Known-path reads use this same gate.
+export function readReviewedProjectKnowledgeLocked(store, projects, scope, path, eligible) {
+  if (scope === "global" || !projects.some(({ slug }) => slug === scope) || !eligible.has(path)) return;
+  try {
+    const item = readKnowledgeLocked(store, { scope, path }, projects);
+    if (item.reviewDigest) return item;
+  } catch (error) {
+    if (!(error instanceof KnowledgeNotFoundError)) throw error;
+  }
+}
+
 function prepareItem(target, current, content, now, reviewed) {
   const digest = contentDigest(target, content);
   const fields = {

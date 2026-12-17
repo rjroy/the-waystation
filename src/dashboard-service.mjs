@@ -3,9 +3,10 @@ import { closeSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
 import { dashboardEvidenceBudget } from "./dashboard-evidence.mjs";
-import { validInvestigation } from "./dashboard-investigation.mjs";
+import { isDashboardHistoryTool, validInvestigation } from "./dashboard-investigation.mjs";
 import { hasDashboardArchive, openDashboardLock } from "./dashboard-store.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
+import { magazineInvestigationFor } from "./magazine-investigation.mjs";
 import { validWickModel } from "./wick-model.mjs";
 
 const log = (event, fields) => console.error(`waystation-dashboard ${JSON.stringify({ event, ...fields })}`);
@@ -20,7 +21,7 @@ const shutdownBudgetMs = cleanupBudgetMs + 500;
 const retentionPollMs = 60_000;
 const retentionRescanMs = 60 * retentionPollMs;
 
-function validRequest(operation, input) {
+function validRequest(operation, input, publicationVersion) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   if (Object.hasOwn(input, "project") && (typeof input.project !== "string" ||
       !/^[a-z0-9]{1,252}$/.test(input.project) || input.project === "global")) return false;
@@ -29,7 +30,7 @@ function validRequest(operation, input) {
     case "investigate":
       return !Object.hasOwn(input, "project") && only("runId", "evidenceToken", "tool", "input") &&
         uuid(input.runId) && typeof input.evidenceToken === "string" && /^[\w-]{43}$/.test(input.evidenceToken) &&
-        validInvestigation(input.tool, input.input);
+        validInvestigation(input.tool, input.input, publicationVersion);
     case "latest": return only("requestId") && (input.requestId === undefined || token(input.requestId));
     case "refresh": return only("requestId", "trigger") && token(input.requestId) && ["open", "manual"].includes(input.trigger);
     case "wait": return only("runId") && uuid(input.runId);
@@ -61,11 +62,12 @@ function usageCounters(usage) {
 function validateOptions(options) {
   if (options === undefined) return;
   if (!options || typeof options !== "object" || Array.isArray(options) ||
-      Object.keys(options).some((key) => !["runner", "clock", "cancel", "model", "freshnessMs"].includes(key)) ||
+      Object.keys(options).some((key) => !["runner", "clock", "cancel", "model", "freshnessMs", "publicationVersion"].includes(key)) ||
       typeof options.runner !== "function" ||
       (options.clock !== undefined && typeof options.clock !== "function") ||
       (options.cancel !== undefined && typeof options.cancel !== "function") ||
       (options.model !== undefined && !validWickModel(options.model)) ||
+      (options.publicationVersion !== undefined && ![1, 2].includes(options.publicationVersion)) ||
       (options.freshnessMs !== undefined && (!Number.isSafeInteger(options.freshnessMs) || options.freshnessMs < 0))) {
     throw new Error("Invalid dashboard configuration");
   }
@@ -73,7 +75,7 @@ function validateOptions(options) {
 
 export function dashboardService(store, options, pool, background, maintenance, fallbackModel) {
   validateOptions(options);
-  const { runner, clock = Date.now, cancel, freshnessMs = 3_600_000 } = options ?? {};
+  const { runner, clock = Date.now, cancel, freshnessMs = 3_600_000, publicationVersion = 1 } = options ?? {};
   const enabled = !!runner;
   const shutdown = new AbortController();
   let active;
@@ -167,17 +169,30 @@ export function dashboardService(store, options, pool, background, maintenance, 
     if (!live() || !timingSafeEqual(Buffer.from(session.token), Buffer.from(evidenceToken))) return denied;
     if (session.calls >= 32 || session.tasks.size >= 3) return exhausted;
     session.calls++;
-    const task = perform("investigate", session.selector, { ...session.fields, tool, params: input });
+    const task = perform("investigate", session.selector, { ...session.fields, tool, params: input, publicationVersion });
     session.tasks.add(task);
     response.once("close", task.cancel);
     let outcome = "denied";
     try {
-      const { source } = await task.promise;
-      if (!source || !live() || response.destroyed || JSON.stringify(source).includes(evidenceToken)) return denied;
-      const ref = `source-${randomUUID()}`;
+      const { source, context } = await task.promise;
+      if (!live() || response.destroyed) return denied;
       const { evidence } = session;
+      if (isDashboardHistoryTool(tool, publicationVersion)) {
+        if (typeof context !== "string" || source || context.includes(evidenceToken)) return denied;
+        const body = { context };
+        const cost = bytes(body);
+        if (bytes(evidence) + session.contextBytes + cost > dashboardEvidenceBudget) {
+          outcome = "exhausted";
+          return exhausted;
+        }
+        session.contextBytes += cost;
+        outcome = "issued";
+        return { status: 200, body };
+      }
+      if (!source || JSON.stringify(source).includes(evidenceToken)) return denied;
+      const ref = `source-${randomUUID()}`;
       const sources = { ...evidence.sources, [ref]: source };
-      if (bytes({ ...evidence, sources }) > dashboardEvidenceBudget) {
+      if (bytes({ ...evidence, sources }) + session.contextBytes > dashboardEvidenceBudget) {
         outcome = "exhausted";
         return exhausted;
       }
@@ -223,21 +238,24 @@ export function dashboardService(store, options, pool, background, maintenance, 
     }
     try {
       try {
-        const { evidence, capturedAt } = await perform("capture", input, fields).promise;
+        const { evidence, capturedAt } = await perform("capture", input, { ...fields, publicationVersion }).promise;
         if (evidence && !signal.aborted && clock() < deadline) {
           stage = "inference";
-          log(stage, { runId, evidenceBytes: bytes(evidence) });
+          log(stage, { runId, publicationVersion, evidenceBytes: bytes(evidence) });
           // Never let a runner mutate the authoritative evidence or retain a
           // mutable reference to the document handed off for publication.
           const interrupted = new Promise((_, reject) =>
             signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
           const evidenceToken = randomBytes(32).toString("base64url");
           const tasks = new Set();
-          job.investigation = { token: evidenceToken, selector: input, fields, evidence, calls: 0, tasks };
+          job.investigation = { token: evidenceToken, selector: input, fields, evidence, calls: 0, contextBytes: 0, tasks };
           let output;
           try {
             attempt = Promise.resolve().then(() =>
-              runner({ evidence: structuredClone(evidence), evidenceToken, runId, deadline, model, signal, onGuardBinding }));
+              runner({
+                evidence: structuredClone(evidence), evidenceToken, runId, deadline, model, signal, onGuardBinding,
+                publicationVersion,
+              }));
             output = await Promise.race([attempt, interrupted]);
           } finally {
             delete job.investigation;
@@ -251,6 +269,7 @@ export function dashboardService(store, options, pool, background, maintenance, 
             throw new Error("Invalid dashboard runner response");
           }
           const document = structuredClone(wrapped ? output.document : output);
+          if (document?.version !== publicationVersion) throw new Error("Invalid dashboard document version");
           validateDashboardDocument(document, evidence, { requireRefs: true });
           if (JSON.stringify(document).includes(evidenceToken)) throw new Error("Invalid dashboard output");
           const usage = wrapped ? usageCounters(output.usage) : null;
@@ -271,7 +290,7 @@ export function dashboardService(store, options, pool, background, maintenance, 
       if (shutdown.signal.aborted && !cleanupConfirmed) return;
       stage = "publication";
       const result = await perform("finish", input, {
-        ...fields, cleanup, ...(!signal.aborted && clock() < deadline ? publication : {}),
+        ...fields, cleanup, publicationVersion, ...(!signal.aborted && clock() < deadline ? publication : {}),
       }).promise;
       publicationDueAt = Math.min(publicationDueAt, result.retentionDueAt ?? Infinity);
       log(result.status, { runId, editionId: result.editionId, elapsedMs: Math.round(performance.now() - start) });
@@ -359,7 +378,16 @@ export function dashboardService(store, options, pool, background, maintenance, 
       }
     },
     async handle(operation, input, response) {
-      if (!validRequest(operation, input)) return { status: 400, body: { error: "invalid_request" } };
+      if (operation === "investigate" && !shutdown.signal.aborted) {
+        const magazine = magazineInvestigationFor(store, input);
+        if (magazine) {
+          try {
+            const body = await magazine();
+            return body.error ? denied : { status: 200, body };
+          } catch { return denied; }
+        }
+      }
+      if (!validRequest(operation, input, publicationVersion)) return { status: 400, body: { error: "invalid_request" } };
       if (shutdown.signal.aborted) return unavailable;
       try {
         if (active && clock() >= active.deadline) active.controller.abort();

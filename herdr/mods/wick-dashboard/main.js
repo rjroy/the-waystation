@@ -1,10 +1,15 @@
 import { createHash, randomUUID } from "crypto";
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { Button, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, layout, panes, props, readTextFile, settings, setShared, shared, spaces, theme, window } from "herdr";
 
 const MOD = "wick-dashboard";
 const TITLE = "Wick Dashboard";
+const MAGAZINE_TITLE = "Wick Magazine";
+const MAGAZINE_LOADING = "Reading Wick Magazine…";
+const MAGAZINE_UNAVAILABLE = "This magazine is not available in this scope.";
+const SCROLL_CONFIRM_INTERVAL = 16;
+const SCROLL_CONFIRM_ATTEMPTS = 8;
 const WAIT_INTERVAL = 250;
 const DOCUMENT_BUDGET = 64 * 1024;
 const EMPTY_SCOPE = "No registered projects in this scope.";
@@ -48,8 +53,10 @@ const stamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.6
 const utc = value => new Date(value).toISOString();
 const clockLabel = value => utc(value).split(".")[0].replace("T", " ") + " UTC";
 const scopeFailure = error => ["unregistered", "scope_unverified", "verification_failed"].includes(error?.code);
+const magazineDenied = error => scopeFailure(error) || error?.code === "edition_unavailable";
 const serviceKey = service => createHash("sha256")
   .update(JSON.stringify([service.command, service.args, service.url, service.project ?? null])).digest("hex");
+const publicationVersions = Object.entries({ schemaVersion: 2, rendererVersion: 2, promptVersion: 3 });
 const projectSlug = value => typeof value === "string" && /^[a-z0-9]+(?![\s\S])/.test(value) && value !== "global";
 const issueId = value => typeof value === "string" && /^[a-z0-9]+-[a-z0-9]+(?:\.[0-9]+)*(?![\s\S])/.test(value);
 
@@ -186,18 +193,92 @@ function fitsUtf8(text, limit) {
 
 const withinBudget = value => fitsUtf8(JSON.stringify(value), DOCUMENT_BUDGET);
 
+const magazineId = value => typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])/.test(value);
+const magazineDigest = value => typeof value === "string" && /^[0-9a-f]{64}(?![\s\S])/.test(value);
+const validScrollOffset = value => Number.isFinite(value) && value >= 0;
+const magazineAddressKeys = ["editionId", "storyId", "pageId", "digest"];
+const matchesAddress = (value, address) => magazineAddressKeys.every(key => value?.[key] === address[key]);
+const scopeKey = scope => createHash("sha256")
+  .update(JSON.stringify([scope.project, [...scope.projects].sort()])).digest("hex");
+const magazineScope = (scope, pinned) => exact(scope, "project", "projects") && validScope(scope, pinned);
+const magazineLabel = (value, max) => plain(value) && fitsUtf8(value, max);
+const rasterDimension = value => Number.isInteger(value) && value >= 1 && value <= 2048;
+const magazineIllustration = value => exact(value, "digest", "width", "height", "alt", "caption", "credit") &&
+  magazineDigest(value.digest) && rasterDimension(value.width) && rasterDimension(value.height) &&
+  magazineLabel(value.alt, 512) && magazineLabel(value.caption, 512) && magazineLabel(value.credit, 256);
+
+// Mirror src/magazine-document.mjs at the isolated native mod boundary.
+function magazineContents(reply, selector, editionId) {
+  const pinned = selector !== undefined;
+  check(publicationFields(reply, ["scope", "manifest"], { configuredProject: projectSlug }) &&
+    magazineScope(reply.scope, pinned));
+  const { scope, manifest } = reply;
+  const alias = pinned && scope.project !== selector;
+  if (alias ? reply.configuredProject !== selector : Object.hasOwn(reply, "configuredProject")) {
+    throw Object.assign(new Error("Magazine scope does not match the configured selector"), { code: "edition_unavailable" });
+  }
+  if (manifest === null) {
+    check(editionId === undefined);
+    return null;
+  }
+  check(exact(manifest, "version", "editionId", "scope", "publishedAt", "title", "cover", "stories") &&
+    manifest.version === 1 && uuid(manifest.editionId) && (editionId === undefined || manifest.editionId === editionId) &&
+    stamp(manifest.publishedAt) && magazineLabel(manifest.title, 256) && magazineScope(manifest.scope, pinned) &&
+    sameScope(manifest.scope, scope) && Array.isArray(manifest.stories) &&
+    manifest.stories.length > 0 && manifest.stories.length < 32 && withinBudget(manifest));
+  const addresses = [];
+  const stories = new Set();
+  function add(storyId, descriptor) {
+    check(exact(descriptor, "pageId", "digest", "rendererVersion") &&
+      magazineId(descriptor.pageId) && magazineDigest(descriptor.digest) && descriptor.rendererVersion === 2 &&
+      addresses.length < 32 && !addresses.some(address => address.storyId === storyId && address.pageId === descriptor.pageId));
+    addresses.push({ editionId: manifest.editionId, storyId, pageId: descriptor.pageId, digest: descriptor.digest });
+  }
+  add(null, manifest.cover);
+  for (const story of manifest.stories) {
+    check(exact(story, "storyId", "title", "teaser", "pages") && magazineId(story.storyId) &&
+      !stories.has(story.storyId) && magazineLabel(story.title, 256) && magazineLabel(story.teaser, 512) &&
+      Array.isArray(story.pages) && story.pages.length > 0 && story.pages.length < 32);
+    stories.add(story.storyId);
+    for (const page of story.pages) add(story.storyId, page);
+  }
+  return { manifest, addresses };
+}
+
+function magazinePage(reply, address, manifest) {
+  check(publicationFields(reply, [...magazineAddressKeys, "scope", "document", "evidence"],
+    { illustration: magazineIllustration }));
+  if (!magazineScope(reply.scope, manifest.scope.project !== null) || !sameScope(reply.scope, manifest.scope)) {
+    throw Object.assign(new Error("Magazine scope changed"), { code: "edition_unavailable" });
+  }
+  check(matchesAddress(reply, address));
+  const { document, evidence, illustration } = reply;
+  check(document?.version === 2 && publicationFields(evidence, ["projects", "issues", "series"], {
+    totals: object, coverage: object, sources: object,
+  }));
+  const edition = validateEdition({
+    id: address.editionId, scope: reply.scope, capturedAt: manifest.publishedAt,
+    publishedAt: manifest.publishedAt, document, evidence,
+  }, reply.scope);
+  const sealed = illustration === undefined ? [document, evidence] : [document, evidence, illustration];
+  check(createHash("sha256").update(JSON.stringify(sealed)).digest("hex") === address.digest);
+  return { ...edition, magazineAddress: address, illustration };
+}
+
 // Herdr cannot import the shared Node validator from outside this mod.
 const sourceTools = new Set([
   "wick_dashboard_tree", "wick_dashboard_read", "wick_dashboard_search", "wick_dashboard_git_status",
   "wick_dashboard_git_diff", "wick_dashboard_git_log", "wick_dashboard_issue", "wick_dashboard_observations",
   "wick_dashboard_knowledge", "wick_dashboard_prior_edition",
 ]);
+const V2_SOURCE_TOOLS = new Set([...sourceTools].filter(tool => tool !== "wick_dashboard_prior_edition")
+  .concat("wick_dashboard_search_closed"));
 const sourceRef = value => /^(?:source-|retrieved-source-)[A-Za-z0-9_-]{0,95}[A-Za-z0-9](?![\s\S])/.test(value);
 const sourceField = (value, limit) => typeof value === "string" && fitsUtf8(value, limit) && !unsafeCharacters.test(value);
 const sourcePath = value => sourceField(value, 512) && !/[\\:%<>`]|^~/u.test(value) &&
   value.split("/").every(part => part.trim() && part !== "." && part !== "..");
 
-function editionSources(evidence, members, projects, issues) {
+function editionSources(evidence, members, projects, issues, version) {
   const sources = new Map();
   if (!Object.hasOwn(evidence, "sources")) return sources;
   check(object(evidence.sources));
@@ -206,7 +287,8 @@ function editionSources(evidence, members, projects, issues) {
     const hasProject = Object.hasOwn(record, "project");
     const hasPath = Object.hasOwn(record, "path");
     check(exact(record, "tool", "excerpt", ...(hasProject ? ["project"] : []), ...(hasPath ? ["path"] : [])) &&
-      sourceTools.has(record.tool) && sourceField(record.excerpt, 4096) &&
+      (version === 2 ? V2_SOURCE_TOOLS.has(record.tool) : sourceTools.has(record.tool)) &&
+      sourceField(record.excerpt, 4096) &&
       (hasProject ? members.has(record.project) : record.tool === "wick_dashboard_prior_edition") &&
       (!hasPath || sourcePath(record.path)));
     sources.set(ref, record);
@@ -214,13 +296,121 @@ function editionSources(evidence, members, projects, issues) {
   return sources;
 }
 
+function publicationFields(item, required, optional = {}) {
+  return object(item) && required.every(key => Object.hasOwn(item, key)) &&
+    Object.entries(item).every(([key, value]) =>
+      required.includes(key) || (Object.hasOwn(optional, key) && optional[key](value)));
+}
+
+const typeStyle = {
+  emphasis: value => value === "normal" || value === "strong",
+  scale: value => ["small", "normal", "large"].includes(value),
+  palette: value => ["foreground", "muted", "accent"].includes(value),
+};
+const roleLabels = new Map([
+  ["fact", "Fact"], ["interpretation", "Interpretation"], ["imagination", "Imagination"],
+]);
+const flowGaps = new Map([["small", 8], ["medium", 16], ["large", 24]]);
+const inRange = (value, min, max) => Number.isFinite(value) && value >= min && value <= max;
+const paint = value => typeof value === "string" && /^#[0-9a-fA-F]{6}(?![\s\S])/.test(value);
+
+function validateFigure(item, counters) {
+  const { width, height, marks } = item;
+  check(inRange(width, 1, 4096) && inRange(height, 1, 4096) && width <= height * 8 && height <= width * 8 &&
+    Array.isArray(marks) && marks.length > 0 && ++counters.figures <= 16);
+  const x = value => inRange(value, 0, width);
+  const y = value => inRange(value, 0, height);
+  const optionalPaint = { fill: paint, stroke: paint };
+  for (const mark of marks) {
+    check(++counters.marks <= 512);
+    switch (mark?.type) {
+      case "line":
+        check(publicationFields(mark, ["type", "x1", "y1", "x2", "y2", "stroke"]) &&
+          x(mark.x1) && y(mark.y1) && x(mark.x2) && y(mark.y2) && paint(mark.stroke));
+        break;
+      case "polyline":
+        check(publicationFields(mark, ["type", "points", "stroke"]) && paint(mark.stroke) &&
+          Array.isArray(mark.points) && mark.points.length >= 2 && mark.points.length <= 64);
+        counters.points += mark.points.length;
+        check(counters.points <= 2048 && mark.points.every(point =>
+          Array.isArray(point) && point.length === 2 && x(point[0]) && y(point[1])));
+        break;
+      case "rect":
+        check(publicationFields(mark, ["type", "x", "y", "width", "height"], optionalPaint) &&
+          (mark.fill !== undefined || mark.stroke !== undefined) &&
+          x(mark.x) && y(mark.y) && mark.width > 0 && mark.height > 0 &&
+          Number.isFinite(mark.width) && Number.isFinite(mark.height) &&
+          x(mark.x + mark.width) && y(mark.y + mark.height));
+        break;
+      case "ellipse":
+        check(publicationFields(mark, ["type", "cx", "cy", "rx", "ry"], optionalPaint) &&
+          (mark.fill !== undefined || mark.stroke !== undefined) &&
+          x(mark.cx) && y(mark.cy) && Number.isFinite(mark.rx) && Number.isFinite(mark.ry) &&
+          mark.rx > 0 && mark.ry > 0 &&
+          x(mark.cx - mark.rx) && x(mark.cx + mark.rx) && y(mark.cy - mark.ry) && y(mark.cy + mark.ry));
+        break;
+      default: check(false);
+    }
+  }
+}
+
+// Mirror the published V2 grammar without allowing code or file lookups from
+// the document. The map assigns the same depth-first indices as the adapter.
+function validatePublication(document, series, refs) {
+  check(exact(document, "version", "children") && Array.isArray(document.children) &&
+    document.children.length > 0 && withinBudget(document));
+  const counters = { nodes: 0, figures: 0, marks: 0, points: 0 };
+  const figureIndices = new Map();
+  function node(item, depth) {
+    check(++counters.nodes <= 128);
+    switch (item?.type) {
+      case "group":
+        check(depth < 4 && publicationFields(item, ["type", "layout", "gap", "children"],
+          { weights: value => Array.isArray(value) }) &&
+          ["row", "column"].includes(item.layout) && flowGaps.has(item.gap) &&
+          Array.isArray(item.children) && item.children.length > 0 &&
+          (item.weights === undefined || (item.layout === "row" && item.weights.length === item.children.length &&
+            item.weights.every(weight => Number.isInteger(weight) && inRange(weight, 1, 12)))));
+        for (const child of item.children) node(child, depth + 1);
+        break;
+      case "heading":
+        check(publicationFields(item, ["type", "text"], typeStyle) && plain(item.text));
+        break;
+      case "text":
+        check(publicationFields(item, ["type", "role", "text", "refs"], typeStyle) &&
+          plain(item.text) && roleLabels.has(item.role) && refs(item.refs) &&
+          (item.role === "imagination" || item.refs.length > 0));
+        break;
+      case "metric": {
+        const binding = series.get(item.series);
+        check(exact(item, "type", "series", "point", "refs") && binding &&
+          Number.isInteger(item.point) && inRange(item.point, 0, binding.values.length - 1) &&
+          refs(item.refs) && item.refs.length > 0);
+        break;
+      }
+      case "figure":
+        check(exact(item, "type", "caption", "alt", "refs", "width", "height", "marks") &&
+          plain(item.caption) && plain(item.alt) && refs(item.refs) && item.refs.length > 0);
+        validateFigure(item, counters);
+        figureIndices.set(item, counters.figures - 1);
+        break;
+      default: check(false);
+    }
+  }
+  for (const item of document.children) node(item, 0);
+  return figureIndices;
+}
+
 // The adapter verifies scope and aliases against the service. Recheck the
 // bounded, renderer-facing language before exposing any text or chart.
 function validateEdition(edition, scope, replay = false) {
+  const version = edition?.document?.version;
   check(uuid(edition?.id) && stamp(edition.capturedAt) && stamp(edition.publishedAt) &&
     edition.publishedAt >= edition.capturedAt && validScope(edition.scope, scope.project !== null) &&
     (replay || sameScope(edition.scope, scope)) &&
-    (!Object.hasOwn(edition, "rendererVersion") || edition.rendererVersion === 1));
+    (version === 1 || version === 2) &&
+    (version === 1 ? !Object.hasOwn(edition, "rendererVersion") || edition.rendererVersion === 1 :
+      publicationVersions.every(([key, expected]) => !Object.hasOwn(edition, key) || edition[key] === expected)));
   const { document, evidence } = edition;
   check(Array.isArray(evidence?.projects) && Array.isArray(evidence.issues) &&
     Array.isArray(evidence.series) && withinBudget(evidence));
@@ -244,9 +434,11 @@ function validateEdition(edition, scope, replay = false) {
         exact(point, "label", "value") && nonempty(point.label) && Number.isFinite(point.value)));
     series.set(record.id, record);
   }
-  const sources = editionSources(evidence, members, projects, issues);
+  const sources = editionSources(evidence, members, projects, issues, version);
   const refs = values => Array.isArray(values) && values.every(ref => projects.has(ref) || issues.has(ref) || sources.has(ref));
-  check(exact(document, "version", "brief", "blocks") && document.version === 1 &&
+  const resolved = { ...edition, projects, issues, series, sources, displayScope: scope };
+  if (version === 2) return { ...resolved, figureIndices: validatePublication(document, series, refs) };
+  check(exact(document, "version", "brief", "blocks") &&
     Array.isArray(document.blocks) && withinBudget(document) &&
     exact(document.brief, "text", "refs") && plain(document.brief.text) && refs(document.brief.refs));
   let count = 0;
@@ -281,7 +473,7 @@ function validateEdition(edition, scope, replay = false) {
     }
   }
   for (const item of document.blocks) block(item, false);
-  return { ...edition, projects, issues, series, sources };
+  return resolved;
 }
 
 function latestResult(reply, requestId) {
@@ -315,6 +507,82 @@ function validateRefresh(reply) {
   return reply;
 }
 
+async function requestPublication(service, feed, operation, params, timeout = 10_000) {
+  const { command, args, url, project } = service;
+  const request = { url, ...(project === undefined ? {} : { project }), operation: `${feed}.${operation}`, params };
+  const output = await exec(command, [...args, JSON.stringify(request)], { on: null, timeout });
+  check(typeof output?.stdout === "string" && output.stdout.length <= 1028 * 1024);
+  const envelope = JSON.parse(output.stdout);
+  if (envelope?.ok === false && typeof envelope.error?.code === "string") {
+    throw Object.assign(new Error("Publication request rejected"), { code: envelope.error.code });
+  }
+  check(output.code === 0 && envelope?.ok === true);
+  return envelope.result;
+}
+
+const requestDashboard = (service, operation, params) => requestPublication(service, "dashboard", operation, params);
+
+const sweptServices = new Set();
+
+function sweepIdleGraphics(service) {
+  const key = serviceKey(service);
+  if (sweptServices.has(key)) return;
+  sweptServices.add(key);
+  // Another Herdr instance may still be using this cache. Only expire idle files.
+  void requestDashboard(service, "sweepGraphics", {}).catch(() => {
+    console.warn("[Wick Dashboard] idle graphics sweep failed");
+  });
+}
+
+function graphicsPaths(reply, edition) {
+  const address = edition.magazineAddress;
+  check(publicationFields(reply, ["scope", "assets", ...(address ? magazineAddressKeys : ["editionId"])],
+    { releasable: value => value === true, ...(address ? { illustration: object } : {}) }));
+  const pinned = edition.displayScope.project !== null;
+  const authorized = (address ? magazineScope : validScope)(reply.scope, pinned) && sameScope(reply.scope, edition.displayScope);
+  if (address && !authorized) {
+    throw Object.assign(new Error("Magazine graphics scope changed"), { code: "edition_unavailable" });
+  }
+  check(authorized && (address ? matchesAddress(reply, address) : reply.editionId === edition.id) &&
+    Array.isArray(reply.assets) && reply.assets.length === edition.figureIndices.size);
+  const paths = [];
+  for (const asset of reply.assets) {
+    check(exact(asset, "index", "path") && Number.isInteger(asset.index) &&
+      inRange(asset.index, 0, reply.assets.length - 1) && !Object.hasOwn(paths, asset.index) &&
+      typeof asset.path === "string" && /^wick-assets\/[0-9a-f]{64}\.svg(?![\s\S])/.test(asset.path));
+    paths[asset.index] = asset.path;
+  }
+  let illustrationPath;
+  if (edition.illustration) {
+    const raster = reply.illustration;
+    check(exact(raster, "digest", "path") && raster.digest === edition.illustration.digest &&
+      typeof raster.path === "string" && /^wick-assets\/[0-9a-f]{64}\.png(?![\s\S])/.test(raster.path));
+    illustrationPath = raster.path;
+  } else check(!Object.hasOwn(reply, "illustration"));
+  return { paths, illustrationPath };
+}
+
+const hasGraphics = edition => !!(edition?.figureIndices?.size || edition?.illustration);
+
+// Coalesce cleanup across local views of the same edition, not authorization.
+// Every new display still makes its own exact-edition graphics request.
+const graphicsUses = new Map();
+
+function settleGraphicsUse(use) {
+  if (use.displays || use.pending || use.release) return;
+  if (!use.releasable) {
+    graphicsUses.delete(use.key);
+    return;
+  }
+  use.releasable = false;
+  use.release = requestPublication(use.service, use.feed, "releaseGraphics", use.address).catch(() => {
+    console.warn(`[Wick ${use.feed}] graphics release failed`, use.address.editionId);
+  }).finally(() => {
+    use.release = null;
+    settleGraphicsUse(use);
+  });
+}
+
 const copy = (value, size = 15, color) => div().min_w(0).whitespace_normal().text_size(size)
   .when(Boolean(color), el => el.text_color(color)).child(value);
 const heading = (value, level = 2) =>
@@ -329,13 +597,15 @@ function button(t, id, label, click, { disabled = false, primary = false } = {})
 }
 
 function sources(t, edition, refs) {
-  const labels = [...new Set(refs)].map(id => {
-    const record = edition.sources.get(id);
-    if (!record) return projectLabel(edition, id);
-    const label = record.path ?? record.tool.slice("wick_dashboard_".length).replaceAll("_", " ");
-    return record.project === undefined ? label : `${projectLabel(edition, record.project)}: ${label}`;
-  });
+  const labels = [...new Set(refs)].map(id => sourceLabel(edition, id));
   return copy(`Sources: ${labels.join(" · ")}`, 12, t.muted);
+}
+
+function sourceLabel(edition, id) {
+  const record = edition.sources.get(id);
+  if (!record) return projectLabel(edition, id);
+  const label = record.path ?? record.tool.slice("wick_dashboard_".length).replaceAll("_", " ");
+  return record.project === undefined ? label : `${projectLabel(edition, record.project)}: ${label}`;
 }
 
 const literal = value => value.replace(/[\p{Cc}\p{Cs}\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu, " ");
@@ -406,14 +676,89 @@ function renderBlock(t, edition, item, id, width, inspection) {
   }
 }
 
+function sourceInspection(t, edition, refs, id, label, inspection) {
+  const key = `source-${id}`;
+  const open = inspection.key === key;
+  const action = open ? "Hide sources" : "Inspect sources";
+  return v_flex().min_w(0).items_start().gap(4)
+    .child(button(t, `wick-${key}`, action, cx => inspection.select(key, cx))
+      .accessibility_label(`${action} for ${label}`))
+    .when(open, el => el.children([...new Set(refs)].map(ref => {
+      const source = edition.sources.get(ref);
+      const issue = edition.issues.get(ref);
+      const label = issue?.name ? `${ref}: ${literal(issue.name)}` : sourceLabel(edition, ref);
+      return v_flex().min_w(0).w_full().gap(2)
+        .child(copy(label, 13).font_semibold())
+        .when(Boolean(source?.excerpt), item => item.child(copy(source.excerpt, 13)));
+    })));
+}
+
+function publicationCopy(t, item, isHeading) {
+  const size = item.scale === "small" ? 13 : item.scale === "large" ? 21 : isHeading ? 17 : 15;
+  return copy(item.text, size, item.palette === "accent" ? t.accent : item.palette === "muted" ? t.muted : t.foreground)
+    .line_height(`${Math.ceil(size * 1.4)}px`)
+    .when(isHeading, el => el.role("heading").aria_level(2))
+    .when(item.emphasis === "strong" || isHeading, el => el.font_semibold());
+}
+
+function publicationImage(t, content, item, width, path, unavailable) {
+  const imageWidth = Math.min(width, 420, 260 * item.width / item.height);
+  if (path && imageWidth > 0) {
+    const imageHeight = imageWidth * item.height / item.width;
+    content.child(div().role("image").accessibility_label(item.alt)
+      .child(image(path).w(imageWidth).h(imageHeight)));
+  } else if (unavailable) content.child(copy("Image unavailable.", 13, t.muted));
+  return content.child(copy(item.caption).font_semibold()).child(copy(item.alt));
+}
+
+function renderPublication(t, edition, item, id, width, inspection, graphics) {
+  if (item.type === "group") {
+    const gap = flowGaps.get(item.gap) ?? 16;
+    const weights = item.weights ?? item.children.map(() => 1);
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    const columnWidths = weights.map(weight => (width - gap * (weights.length - 1)) * weight / total);
+    const row = item.layout === "row" && columnWidths.every(columnWidth => columnWidth >= 220);
+    return (row ? h_flex().items_start() : v_flex()).min_w(0).gap(gap)
+      .children(item.children.map((child, index) => {
+        const childWidth = row ? columnWidths[index] : width;
+        return renderPublication(t, edition, child, `${id}-${index}`, childWidth, inspection, graphics)
+          .when(row, el => el.w(childWidth).flex_none());
+      }));
+  }
+  if (item.type === "heading") return publicationCopy(t, item, true);
+
+  const content = v_flex().min_w(0).gap(5);
+  let label;
+  if (item.type === "text") {
+    label = roleLabels.get(item.role);
+    content.child(copy(label, 13).font_semibold()).child(publicationCopy(t, item, false));
+  } else if (item.type === "metric") {
+    const series = edition.series.get(item.series);
+    const point = series.values[item.point];
+    label = `${literal(point.label)} · ${literal(series.id)}`;
+    const value = `${point.value} ${literal(series.unit)}`;
+    content.child(copy("Fact", 13).font_semibold())
+      .child(v_flex().min_w(0).gap(5).role("paragraph").accessibility_label(`${label}: ${value}`)
+        .child(copy(label)).child(copy(value).font_semibold()));
+  } else {
+    label = item.caption;
+    const index = edition.figureIndices.get(item);
+    content.child(copy("Illustrative figure", 13).font_semibold());
+    publicationImage(t, content, item, width, graphics?.paths?.[index], graphics?.unavailable);
+  }
+  if (item.refs.length) content.child(sourceInspection(t, edition, item.refs, id, label, inspection));
+  return content;
+}
+
 // Layout and pane copies share this module, but never a service client or
 // edition. Each observer compares its own window's previous selection.
 const dashboardCopies = new Map();
 
 function sampleSelection() {
-  const tab = spaces().find(space => space.active)?.tabs.find(tab => tab.active);
+  const space = spaces().find(space => space.active);
+  const tab = space?.tabs.find(tab => tab.active);
   const zoomed = tab?.zoomed ? panes().find(pane => pane.tab === tab.id && pane.zoomed)?.pane ?? "" : null;
-  return { tab: tab?.id ?? null, zoomed };
+  return { space: space?.id, tab: tab?.id ?? null, zoomed };
 }
 
 function shows(selection, view) {
@@ -425,7 +770,7 @@ export default class WickDashboard extends View {
   init(_props, cx) {
     this.observer = props()?.observer === true;
     if (this.observer) return;
-    this.mode = "live";
+    this.mode = "magazine";
     this.service = null;
     this.generation = 0;
     this.scroll = ScrollHandle.new();
@@ -440,13 +785,40 @@ export default class WickDashboard extends View {
     });
   }
 
-  observe(selection) {
+  observe(selection, cx) {
+    this.answerMagazineProbe(selection.space, cx);
     const previous = this.observed;
     this.observed = selection;
     if (!previous || (previous.tab === selection.tab && previous.zoomed === selection.zoomed)) return;
     for (const view of dashboardCopies.get(previous.tab) ?? []) {
-      if (shows(previous, view) && !shows(selection, view)) view.generation++;
+      if (shows(previous, view) && !shows(selection, view)) {
+        view.generation++;
+        const obsolete = view.graphics;
+        const position = view.magazinePosition;
+        if (obsolete || position) cx.timer.after(1, () => {
+          if (!view.closed && !shows(sampleSelection(), view)) view.captureMagazineScroll(position, true);
+          if (view.graphics === obsolete) view.clearGraphics();
+        });
+      }
     }
+  }
+
+  answerMagazineProbe(spaceId, cx) {
+    if (!spaceId || this.probeTimer) return;
+    const key = `waystation.wick-magazine-probe.v1:${spaceId}`;
+    const request = shared(key);
+    if (!exact(request, "phase", "nonce", "expiresAt") || request.phase !== "probe" ||
+        !uuid(request.nonce) || !stamp(request.expiresAt) || request.expiresAt <= Date.now()) return;
+    // The mounted observer runs the same reader code, even on a cold launch
+    // with no Wick tab. An acknowledgement proves support without tab or RPC effects.
+    this.probeTimer = cx.timer.after(1, () => {
+      this.probeTimer = null;
+      if (this.closed || sampleSelection().space !== spaceId || request.expiresAt <= Date.now()) return;
+      const current = shared(key);
+      if (current?.phase === "probe" && current.nonce === request.nonce && current.expiresAt === request.expiresAt) {
+        setShared(key, { ...request, phase: "ready" });
+      }
+    });
   }
 
   bindTab(selection) {
@@ -457,6 +829,7 @@ export default class WickDashboard extends View {
     if (!pane) return;
     this.tab = selection.tab;
     this.identity = pane.pane;
+    this.destinationKey = `waystation.wick-destination.v1:${selection.space}`;
     this.replayKey = JSON.stringify([MOD, this.tab, pane.pane, "replay"]);
     if (!dashboardCopies.has(this.tab)) dashboardCopies.set(this.tab, new Set());
     dashboardCopies.get(this.tab).add(this);
@@ -475,7 +848,7 @@ export default class WickDashboard extends View {
       this.leaveSelection();
       return false;
     }
-    if (!sameService(job.service, layoutService())) {
+    if (!this.matchesDestination() || !sameService(job.service, layoutService())) {
       this.leaveSelection();
       this.clearEdition();
       return false;
@@ -488,18 +861,19 @@ export default class WickDashboard extends View {
   }
 
   start(cx, task) {
-    const job = { service: this.service, generation: this.generation };
+    const job = { service: this.service, generation: this.generation, feed: this.mode === "magazine" ? "magazine" : "dashboard" };
     this.job = job;
     cx.spawn(async cx => {
       try { await task(job, cx); }
       catch (error) {
         if (!this.current(job)) return;
-        if (this.mode === "replay") this.replay.error = "Couldn’t read this archive selection.";
+        if (this.mode === "magazine") this.failMagazine(error);
+        else if (this.mode === "replay") this.replay.error = "Couldn’t read this archive selection.";
         else {
           if (scopeFailure(error)) this.clearEdition();
           this.status = FAILED;
         }
-        console.warn(`[Wick Dashboard] ${job.operation ?? "request"} failed`, job.requestId ?? "");
+        console.warn(`[Wick ${job.feed}] ${job.operation ?? "request"} failed`, job.requestId ?? "");
       } finally {
         job.deadline?.cancel();
         if (this.current(job)) {
@@ -514,18 +888,103 @@ export default class WickDashboard extends View {
   async ask(job, operation, params, timeout = 10_000) {
     check(this.current(job));
     job.operation = operation;
-    const { command, args, url, project } = job.service;
-    const request = { url, ...(project === undefined ? {} : { project }), operation: `dashboard.${operation}`, params };
-    const output = await exec(command, [...args, JSON.stringify(request)], { on: null, timeout });
-    check(this.current(job) && typeof output?.stdout === "string" && output.stdout.length <= 1028 * 1024);
-    const envelope = JSON.parse(output.stdout);
-    if (envelope?.ok === false && typeof envelope.error?.code === "string") {
-      throw Object.assign(new Error("Dashboard request rejected"), { code: envelope.error.code });
-    }
-    check(output.code === 0 && envelope?.ok === true);
-    const reply = envelope.result;
-    check(validScope(reply?.scope, job.service.project !== undefined));
+    const reply = await requestPublication(job.service, job.feed, operation, params, timeout);
+    check(this.current(job));
+    const pinned = job.service.project !== undefined;
+    if (job.feed === "magazine") {
+      if (!magazineScope(reply?.scope, pinned)) {
+        throw Object.assign(new Error("Invalid magazine scope"), { code: "edition_unavailable" });
+      }
+    } else check(validScope(reply?.scope, pinned));
     return reply;
+  }
+
+  matchesGraphics(display, edition) {
+    return Boolean(display && display.edition === edition && display.generation === this.generation &&
+      display.mode === this.mode && sameService(display.service, this.service));
+  }
+
+  graphicsCurrent(display) {
+    return !this.closed && this.graphics === display && this.matchesGraphics(display, this.edition) &&
+      shows(sampleSelection(), this) && window()?.visible !== false && this.matchesDestination() &&
+      sameService(display.service, layoutService());
+  }
+
+  clearGraphics() {
+    const use = this.graphics?.use;
+    this.graphics = null;
+    if (!use) return;
+    use.displays--;
+    settleGraphicsUse(use);
+  }
+
+  loadGraphics(cx) {
+    const edition = this.edition;
+    if (!hasGraphics(edition) || this.matchesGraphics(this.graphics, edition)) return;
+    this.clearGraphics();
+    const service = this.service;
+    // Match the adapter's cache ownership, independent of a changed wrapper or
+    // textual URL spelling. Requests still use the display's configured adapter.
+    const origin = httpsOrigin(service.url, true);
+    const address = edition.magazineAddress ?? { editionId: edition.id };
+    const feed = edition.magazineAddress ? "magazine" : "dashboard";
+    const key = JSON.stringify(feed === "magazine" ?
+      [feed, origin, service.project ?? null, scopeKey(edition.scope), address] :
+      [origin, service.project ?? null, edition.id]);
+    const use = graphicsUses.get(key) ?? {
+      key, feed, address, displays: 0, pending: 0,
+    };
+    graphicsUses.set(key, use);
+    use.displays++;
+    use.pending++;
+    const display = { edition, service, generation: this.generation, mode: this.mode, use };
+    this.graphics = display;
+    cx.spawn(async cx => {
+      try {
+        // A returning reader must not race a release already sent to the adapter.
+        if (use.release) await use.release;
+        if (!this.graphicsCurrent(display)) return;
+        const reply = await requestPublication(service, feed, "graphics", address);
+        // A successful adapter call may have installed files even if the
+        // reply cannot be used to mount them. Release by the request identity.
+        if (reply?.releasable === true) {
+          use.service = service;
+          use.releasable = true;
+        }
+        const paths = graphicsPaths(reply, edition);
+        if (this.graphicsCurrent(display)) Object.assign(display, paths);
+      } catch (error) {
+        if (!this.graphicsCurrent(display)) return;
+        if (feed === "magazine" && magazineDenied(error)) {
+          this.cancelJob();
+          this.failMagazine(error);
+          console.warn("[Wick Magazine] graphics authorization denied", edition.id);
+          cx.notify();
+        } else if (error?.code === "edition_unavailable" || error?.code === "unregistered") {
+          this.cancelJob();
+          this.clearEdition();
+          const message = "This edition is no longer available in this scope.";
+          if (this.mode === "replay") {
+            this.replay = { error: message };
+            this.saveReplay();
+          } else {
+            this.status = message;
+            this.available = undefined;
+            this.retryVerification = true;
+          }
+          console.warn("[Wick Dashboard] graphics authorization denied", edition.id, error.code);
+          cx.notify();
+        } else {
+          display.unavailable = true;
+          console.warn(`[Wick ${feed}] graphics batch unavailable`, edition.id);
+        }
+      } finally {
+        use.pending--;
+        if (this.graphicsCurrent(display)) cx.notify();
+        else if (this.graphics === display) this.clearGraphics();
+        else settleGraphicsUse(use);
+      }
+    });
   }
 
   clearEdition() {
@@ -534,8 +993,19 @@ export default class WickDashboard extends View {
   }
 
   clearPage() {
+    this.clearMagazinePosition();
+    this.clearGraphics();
     if (this.edition) this.scrollTop();
     this.edition = this.newEdition = null;
+  }
+
+  clearMagazinePosition() {
+    this.scrollSaveTimer?.cancel();
+    this.scrollSaveTimer = null;
+    const position = this.magazinePosition;
+    this.magazinePosition = null;
+    position?.confirmTimer?.cancel();
+    position?.scroll.release?.();
   }
 
   scrollTop() {
@@ -553,12 +1023,23 @@ export default class WickDashboard extends View {
   }
 
   leaveSelection() {
+    this.clearGraphics();
     this.seenSelection = false;
     this.resume = null;
     this.cancelJob();
+    if (this.mode === "magazine") {
+      this.captureMagazineScroll(this.magazinePosition);
+      this.magazine = null;
+      this.clearPage();
+    }
   }
 
   pauseWindow() {
+    if (this.mode === "magazine") {
+      this.leaveSelection();
+      return;
+    }
+    this.clearGraphics();
     if (!this.job) return;
     this.resume = { requestId: this.job.requestId, run: this.job.run, verifying: this.verifying };
     this.cancelJob();
@@ -573,11 +1054,28 @@ export default class WickDashboard extends View {
     });
   }
 
-  visit(cx) {
+  visit(cx, { openArchive = false } = {}) {
     if (this.closed || !this.tab) return;
     if (!this.selected()) {
       if (this.seenSelection) this.leaveSelection();
       return;
+    }
+    const destination = this.readerDestination();
+    if (!this.matchesDestination(destination)) {
+      this.generation++;
+      this.leaveSelection();
+      this.clearEdition();
+      this.available = undefined;
+      this.retryVerification = false;
+      this.status = null;
+      this.mode = destination === "magazine" ? "magazine" : "live";
+      if (this.mode === "live") {
+        // Magazine is a separate feed, not an exit from Dashboard Replay.
+        // Reauthorize the archived edition before reading the latest briefing.
+        this.restored = false;
+        this.replay = null;
+      }
+      cx.notify();
     }
     if (this.seenGeneration !== this.generation) this.leaveSelection();
     const service = layoutService();
@@ -600,15 +1098,28 @@ export default class WickDashboard extends View {
       this.pauseWindow();
       return;
     }
+    if (!this.seenSelection) sweepIdleGraphics(service);
+    if (this.mode === "magazine") {
+      if (!this.seenSelection) {
+        this.seenSelection = true;
+        this.seenGeneration = this.generation;
+        this.readMagazine(cx, this.savedMagazinePosition());
+      } else {
+        this.restoreMagazineScroll(cx);
+        this.loadGraphics(cx);
+      }
+      return;
+    }
     if (!this.seenSelection) {
       this.seenSelection = true;
       this.seenGeneration = this.generation;
       if (!this.restored) {
         this.restored = true;
         if (this.restoreReplay(cx)) return;
+        if (openArchive) return this.beginReplay(cx);
       }
       if (this.mode === "live") {
-        this.read(cx, "open", true);
+        this.read(cx, { verify: true });
         return;
       }
     }
@@ -616,24 +1127,25 @@ export default class WickDashboard extends View {
       const resume = this.resume;
       this.resume = null;
       if (this.mode === "live") {
-        if (resume.verifying) this.read(cx, null, true);
+        if (resume.verifying) this.read(cx, { verify: true });
         else this.start(cx, (job, cx) => this.reconcile(job, cx, resume));
         return;
       }
       cx.notify();
     }
+    if (!this.verifying) this.loadGraphics(cx);
     if (this.mode === "replay") {
       if (!this.edition && !this.replay.entries && !this.replay.error) this.findArchive(cx);
       return;
     }
     if (this.paintTicket?.generation === this.generation && this.paintSeen === this.paintTicket) {
-      const { trigger, run } = this.paintTicket;
+      const { run } = this.paintTicket;
       this.paintTicket = this.paintSeen = null;
       if (run?.deadline > Date.now()) this.start(cx, (job, cx) => this.wait(job, cx, run));
       else if (run) {
         this.status = "Briefing update timed out.";
         cx.notify();
-      } else this.updateEdition(cx, trigger);
+      } else this.updateEdition(cx);
     }
   }
 
@@ -644,6 +1156,7 @@ export default class WickDashboard extends View {
     if (reply.edition === null) {
       this.clearPage();
     } else if (replace) {
+      this.clearGraphics();
       if (this.edition?.id !== reply.edition.id) this.scrollTop();
       this.edition = reply.edition;
       this.newEdition = null;
@@ -653,7 +1166,7 @@ export default class WickDashboard extends View {
     }
   }
 
-  read(cx, trigger, verify) {
+  read(cx, { verify = false, refresh = false } = {}) {
     this.status = LOADING;
     this.verifying = verify;
     this.start(cx, async job => {
@@ -666,7 +1179,7 @@ export default class WickDashboard extends View {
         else if (reply.available === false && !reply.run) this.status = "Briefing updates are disabled.";
         else {
           this.status = null;
-          if (trigger || reply.run) this.paintTicket = { trigger, run: reply.run, generation: job.generation };
+          if (refresh || reply.run) this.paintTicket = { run: reply.run, generation: job.generation };
         }
       } catch (error) {
         if (verify && this.current(job)) {
@@ -680,13 +1193,13 @@ export default class WickDashboard extends View {
     cx.notify();
   }
 
-  updateEdition(cx, trigger) {
+  updateEdition(cx) {
     this.status = "Checking for an update…";
     this.start(cx, async (job, cx) => {
       job.requestId = randomUUID();
       let reply;
       try {
-        reply = validateRefresh(await this.ask(job, "refresh", { trigger, requestId: job.requestId }));
+        reply = validateRefresh(await this.ask(job, "refresh", { trigger: "manual", requestId: job.requestId }));
       } catch (error) {
         if (!this.current(job)) return;
         if (scopeFailure(error)) throw error;
@@ -822,20 +1335,403 @@ export default class WickDashboard extends View {
 
   mayAct(generation = this.seenGeneration) {
     return !this.closed && this.selected() && generation === this.generation &&
-      this.seenGeneration === this.generation && window()?.visible !== false && this.service &&
+      this.seenSelection && this.seenGeneration === this.generation && window()?.visible !== false && this.service &&
+      this.matchesDestination() &&
       sameService(this.service, layoutService());
+  }
+
+  readerDestination() {
+    // A legacy saved "dashboard" was indistinguishable from the old default.
+    // Dashboard is available only with an explicit declaration for this session.
+    return this.destinationKey && shared(this.destinationKey) === "dashboard" ? "dashboard" : "magazine";
+  }
+
+  matchesDestination(destination = this.readerDestination()) {
+    return (this.mode === "magazine") === (destination === "magazine");
+  }
+
+  magazinePositionKey() {
+    return JSON.stringify([this.destinationKey, "position", serviceKey(this.service)]);
+  }
+
+  magazineHandoffKey(positionKey) {
+    return JSON.stringify([MOD, "position-handoff.v1", this.tab, this.identity, positionKey]);
+  }
+
+  savedMagazinePosition() {
+    try {
+      const key = this.magazinePositionKey();
+      const raw = localStorage.getItem(key);
+      if (typeof raw !== "string" || raw.length > 512) return null;
+      const pointer = JSON.parse(raw);
+      if (!publicationFields(pointer, [...magazineAddressKeys, "scope"], { offset: validScrollOffset }) ||
+          !uuid(pointer.editionId) ||
+          (pointer.storyId !== null && !magazineId(pointer.storyId)) || !magazineId(pointer.pageId) ||
+          !magazineDigest(pointer.digest) || !magazineDigest(pointer.scope)) return null;
+      const handoffKey = this.magazineHandoffKey(key);
+      const handoff = shared(handoffKey);
+      if (exact(handoff, ...magazineAddressKeys, "scope", "offset") && matchesAddress(handoff, pointer) &&
+          handoff.scope === pointer.scope && validScrollOffset(handoff.offset)) {
+        // The observer's storage is a different native namespace. Import only
+        // an offset for this reader's existing scoped bookmark.
+        this.saveMagazinePosition({ key, handoffKey, pointer }, handoff.offset);
+        return { ...pointer, offset: handoff.offset };
+      }
+      return pointer;
+    } catch {}
+    return null;
+  }
+
+  failMagazine(error) {
+    this.clearPage();
+    if (magazineDenied(error)) {
+      this.magazine = null;
+      this.status = MAGAZINE_UNAVAILABLE;
+    } else this.status = "Couldn’t read Wick Magazine.";
+  }
+
+  readMagazine(cx, pointer) {
+    if (!this.mayAct() || this.mode !== "magazine" || this.job) return;
+    this.status = MAGAZINE_LOADING;
+    this.start(cx, async job => {
+      const reply = await this.ask(job, "manifest", pointer ? { editionId: pointer.editionId } : {});
+      if (!this.current(job)) return;
+      if (pointer && (pointer.scope !== scopeKey(reply.scope) || reply.manifest === null)) {
+        throw Object.assign(new Error("Magazine bookmark is no longer authorized"), { code: "edition_unavailable" });
+      }
+      const magazine = magazineContents(reply, job.service.project, pointer?.editionId);
+      if (!magazine) {
+        this.status = "No magazine yet.";
+        return;
+      }
+      const address = pointer ? magazine.addresses.find(address => matchesAddress(address, pointer)) : magazine.addresses[0];
+      check(address);
+      this.magazine = magazine;
+      await this.readMagazinePage(job, magazine, address, pointer?.offset);
+    });
+    cx.notify();
+  }
+
+  async readMagazinePage(job, magazine, address, offset = 0) {
+    magazine.target = address;
+    const reply = await this.ask(job, "page", address);
+    if (!this.current(job)) return;
+    this.adoptMagazinePage(magazinePage(reply, address, magazine.manifest), address, offset);
+  }
+
+  adoptMagazinePage(edition, address, offset = 0) {
+    this.edition = edition;
+    this.status = null;
+    const key = this.magazinePositionKey();
+    const position = {
+      key,
+      handoffKey: this.magazineHandoffKey(key),
+      pointer: { ...address, scope: scopeKey(this.edition.scope), offset },
+      // Do not attach this handle to a loading view or another page. Their
+      // shorter layouts can clamp its offset before the leave callback runs.
+      scroll: ScrollHandle.new(),
+      phase: "unpainted",
+    };
+    this.magazinePosition = position;
+    if (offset === 0) this.saveMagazinePosition(position, offset);
+  }
+
+  saveMagazinePosition(position, offset) {
+    try {
+      localStorage.setItem(position.key, JSON.stringify({ ...position.pointer, offset }));
+      position.pointer.offset = offset;
+      if (shared(position.handoffKey) != null) setShared(position.handoffKey, null);
+    } catch { console.warn("[Wick Magazine] could not save the reading position"); }
+  }
+
+  captureMagazineScroll(position, handoff = false) {
+    if (!position || this.magazinePosition !== position) return;
+    if (position.wheelStart) {
+      this.finishMagazineWheel(position, null, handoff);
+      return;
+    }
+    if (!handoff && position.phase === "revealing") this.confirmMagazineScroll(position);
+    if (position.phase !== "ready") return;
+    const { y } = position.scroll.offset();
+    if (validScrollOffset(y) && y !== position.observedOffset) {
+      this.saveMeasuredMagazineScroll(position, y, handoff);
+      position.observedOffset = y;
+    }
+  }
+
+  saveMeasuredMagazineScroll(position, offset, handoff = false) {
+    // A resize that fits the entire page can clamp the handle to zero
+    // without the user having scrolled back to the top.
+    const { scroll } = position;
+    if (offset !== 0 || scroll.content_size().height > scroll.viewport_size().height) {
+      if (handoff) setShared(position.handoffKey, { ...position.pointer, offset });
+      else this.saveMagazinePosition(position, offset);
+    }
+  }
+
+  queueMagazineWheelSave(cx) {
+    const position = this.magazinePosition;
+    if (!position) return;
+    const { y } = position.scroll.offset();
+    if (position.wheelStart) {
+      position.wheelStart.moved ||= y !== position.wheelStart.offset;
+      position.wheelStart.offset = y;
+      return;
+    }
+    if (position.phase === "revealing") this.confirmMagazineScroll(position);
+    const wheel = {
+      offset: y,
+      moved: position.phase === "ready" && y !== position.observedOffset,
+      detach: position.phase === "revealing",
+    };
+    position.wheelStart = wheel;
+    position.confirmTimer?.cancel();
+    position.confirmTimer = null;
+    position.phase = "wheel";
+    const pending = () => this.magazinePosition === position && position.wheelStart === wheel;
+
+    // Sample native movement after the event, before a queued reveal can
+    // apply on the next frame. Keep a deferred sample if GPUI has not moved yet.
+    cx.spawn(async cx => {
+      await Promise.resolve();
+      if (pending() && (wheel.moved || position.scroll.offset().y !== wheel.offset)) {
+        this.finishMagazineWheel(position, cx);
+      }
+    });
+    this.scrollSaveTimer = cx.timer.after(1, cx => {
+      this.scrollSaveTimer = null;
+      if (pending()) this.finishMagazineWheel(position, cx);
+    });
+  }
+
+  finishMagazineWheel(position, cx, handoff = false) {
+    const { offset, moved, detach } = position.wheelStart;
+    position.wheelStart = null;
+    if (!handoff) {
+      this.scrollSaveTimer?.cancel();
+      this.scrollSaveTimer = null;
+    }
+    const { y } = position.scroll.offset();
+    if (!validScrollOffset(y)) return;
+    if (moved || y !== offset) this.saveMeasuredMagazineScroll(position, y, handoff);
+    position.phase = "ready";
+    position.observedOffset = y;
+    if (detach) {
+      if (cx && this.mayAct()) {
+        const viewport = position.scroll.viewport_size().height;
+        this.replaceMagazineScroll(position);
+        if (y > 0 && viewport > 0) this.startMagazineReveal(cx, position, y, 0, viewport);
+        else cx.notify();
+      } else {
+        // The hidden handle may still receive the old reveal. Do not sample
+        // it again before it is discarded on departure.
+        position.phase = "leaving";
+      }
+    }
+  }
+
+  replaceMagazineScroll(position) {
+    // A measured native reveal may still be queued on the old handle. Never
+    // let that handle move the page after an explicit gesture takes over.
+    const retired = position.scroll;
+    position.scroll = ScrollHandle.new();
+    position.marker = 0;
+    retired.release?.();
+  }
+
+  restoreMagazineScroll(cx) {
+    const position = this.magazinePosition;
+    if (position?.phase !== "painted") return;
+    const { height: viewport } = position.scroll.viewport_size();
+    if (viewport <= 0) return;
+    if (position.pointer.offset === 0) {
+      position.phase = "ready";
+      position.observedOffset = 0;
+      this.captureMagazineScroll(position);
+      return;
+    }
+    const max = Math.max(0, position.scroll.content_size().height - viewport);
+    const target = Math.min(max, position.pointer.offset);
+    const offset = position.scroll.offset().y;
+    if (target === offset) {
+      position.phase = "ready";
+      position.observedOffset = offset;
+      return;
+    }
+
+    this.startMagazineReveal(cx, position, target, offset, viewport);
+  }
+
+  startMagazineReveal(cx, position, target, offset, viewport, recordScroll = false) {
+    position.phase = "revealing";
+    position.restoreTarget = target;
+    position.recordScroll = recordScroll;
+    this.revealScrollOffset(target, offset, viewport, position);
+    cx.notify();
+    this.verifyMagazineScroll(cx, position, SCROLL_CONFIRM_ATTEMPTS);
+  }
+
+  confirmMagazineScroll(position) {
+    const { y } = position.scroll.offset();
+    const target = position.restoreTarget;
+    if (!validScrollOffset(y) || (target === 0 ? y !== 0 : y === 0 || Math.abs(y - target) > 1)) return false;
+    if (position.recordScroll) this.saveMagazinePosition(position, y);
+    position.observedOffset = y;
+    position.phase = "ready";
+    return true;
+  }
+
+  verifyMagazineScroll(cx, position, attempts) {
+    // Native prepaint measures the marker but applies the offset on a later
+    // frame. Observe the handle without forcing a redraw or consuming the
+    // saved offset if movement never completes before leaving this page.
+    position.confirmTimer = cx.timer.after(SCROLL_CONFIRM_INTERVAL, cx => {
+      position.confirmTimer = null;
+      if (this.magazinePosition !== position || position.phase !== "revealing" || !this.mayAct()) return;
+      if (!this.confirmMagazineScroll(position) && attempts > 1) this.verifyMagazineScroll(cx, position, attempts - 1);
+    });
+  }
+
+  openMagazinePage(cx, magazine, address) {
+    if (!this.mayAct() || this.mode !== "magazine" || this.magazine !== magazine) return;
+    this.captureMagazineScroll(this.magazinePosition);
+    this.cancelJob();
+    this.clearPage();
+    this.scrollTop();
+    this.status = MAGAZINE_LOADING;
+    this.start(cx, job => this.readMagazinePage(job, magazine, address));
+    cx.notify();
+  }
+
+  magazineChoice(cx, magazine, failure, read) {
+    if (!this.mayAct() || this.mode !== "magazine" || this.magazine !== magazine || !this.edition || this.job) return;
+    magazine.notice = null;
+    this.start(cx, async job => {
+      try {
+        await read(job);
+      } catch (error) {
+        if (!this.current(job)) return;
+        if (magazineDenied(error)) this.failMagazine(error);
+        else magazine.notice = failure;
+        console.warn(`[Wick Magazine] ${job.operation ?? "issue lookup"} failed`, magazine.manifest.editionId);
+      }
+    });
+    cx.notify();
+  }
+
+  checkLatestMagazine(cx, magazine) {
+    this.magazineChoice(cx, magazine, "Couldn’t check for a newer issue.", async job => {
+      magazine.offer = null;
+      const reply = await this.ask(job, "manifest", {});
+      if (!this.current(job)) return;
+      const currentScope = magazine.manifest.scope;
+      const expanded = currentScope.project === null && reply.scope.project === null &&
+        reply.scope.projects.length > currentScope.projects.length &&
+        currentScope.projects.every(project => reply.scope.projects.includes(project));
+      if (!sameScope(reply.scope, currentScope) && !expanded) {
+        this.failMagazine({ code: "edition_unavailable" });
+        return;
+      }
+      const newer = magazineContents(reply, job.service.project);
+      const editionId = magazine.manifest.editionId;
+      // An empty or different head says nothing about whether the displayed
+      // issue still belongs to the current authority, even after pure growth.
+      let displayed = newer;
+      if (newer?.manifest.editionId !== editionId) {
+        const exact = await this.ask(job, "manifest", { editionId });
+        if (!this.current(job)) return;
+        displayed = exact.manifest === null ? null : magazineContents(exact, job.service.project, editionId);
+      }
+      if (!displayed || !sameScope(displayed.manifest.scope, magazine.manifest.scope) ||
+          !displayed.addresses.some(address => matchesAddress(address, this.edition.magazineAddress))) {
+        this.failMagazine({ code: "edition_unavailable" });
+        return;
+      }
+      if (newer && newer.manifest.editionId !== editionId &&
+          newer.manifest.publishedAt >= magazine.manifest.publishedAt) magazine.offer = newer;
+      else magazine.notice = "No newer issue.";
+    });
+  }
+
+  openLatestMagazine(cx, magazine, offer) {
+    if (!offer || magazine.offer !== offer) return;
+    this.magazineChoice(cx, magazine, "Couldn’t open the newer issue.", async job => {
+      const address = offer.addresses[0];
+      const reply = await this.ask(job, "page", address);
+      if (!this.current(job)) return;
+      // Validate the selected cover against its own sealed scope and address.
+      const edition = magazinePage(reply, address, offer.manifest);
+      this.captureMagazineScroll(this.magazinePosition);
+      this.clearPage();
+      this.scrollTop();
+      offer.target = address;
+      this.magazine = offer;
+      this.adoptMagazinePage(edition, address);
+    });
+  }
+
+  magazineHeader(t, magazine, status, configured, narrow, generation) {
+    const title = narrow ? v_flex().gap(2) : h_flex().items_center().justify_between().gap(8);
+    const actions = h_flex().gap(2).flex_wrap().items_center();
+    const go = (id, label, address) => button(t, `wick-magazine-${id}`, label, cx => {
+      if (this.mayAct(generation)) this.openMagazinePage(cx, magazine, address);
+    });
+    const index = magazine?.addresses.indexOf(magazine.target) ?? -1;
+    if (index > 0) {
+      actions.child(go("contents", "Contents", magazine.addresses[0]));
+      if (index > 1) actions.child(go("previous", "Previous page", magazine.addresses[index - 1]));
+      if (index + 1 < magazine.addresses.length) actions.child(go("next", "Next page", magazine.addresses[index + 1]));
+    } else if (configured && !magazine && status !== MAGAZINE_LOADING) {
+      actions.child(button(t, "wick-magazine-retry", "Check for a magazine", cx => {
+        if (this.mayAct(generation)) this.readMagazine(cx, null);
+      }, { disabled: Boolean(this.job) }));
+    }
+    if (magazine && this.edition) {
+      const options = { disabled: Boolean(this.job) };
+      const offer = magazine.offer;
+      actions.child(button(t, "wick-magazine-check-latest", "Check for a newer issue", cx => {
+        if (this.mayAct(generation)) this.checkLatestMagazine(cx, magazine);
+      }, options));
+      if (offer) actions.child(button(t, "wick-magazine-open-latest", "Open newer issue", cx => {
+        if (this.mayAct(generation)) this.openLatestMagazine(cx, magazine, offer);
+      }, options));
+      if (magazine.notice) actions.child(copy(magazine.notice, 12, t.muted));
+    }
+    if (configured) actions.child(button(t, "wick-dashboard-archive", "Dashboard archive", cx => {
+      if (this.mayAct(generation) && this.mode === "magazine") {
+        setShared(this.destinationKey, "dashboard");
+        this.visit(cx, { openArchive: true });
+      }
+    }));
+    return v_flex().flex_none().gap(3).px(narrow ? 10 : 20).py(8).border_b(1).border_color(t.border)
+      .child(title.child(heading(MAGAZINE_TITLE, 1)).child(actions));
+  }
+
+  renderContents(t, magazine, generation) {
+    return v_flex().gap(8).items_start().child(heading("Contents")).children(magazine.manifest.stories.map(story => {
+      const firstPage = magazine.addresses.find(address => address.storyId === story.storyId);
+      return v_flex().min_w(0).items_start().gap(2)
+        .child(Button.new(`wick-magazine-story-${story.storyId}`).min_w(0).p(4).text_size(15).font_semibold()
+          .text_color(t.accent).border(1).border_color("#00000000").hover(s => s.bg(t.hover))
+          .focus(s => s.border_color(t.accent)).tab_stop(true).accessibility_label(story.title)
+          .child(copy(story.title)).on_click((_event, cx) => {
+            if (this.mayAct(generation)) this.openMagazinePage(cx, magazine, firstPage);
+          }))
+        .child(copy(story.teaser, 13, t.muted));
+    }));
   }
 
   manual(cx) {
     if (!this.mayAct() || !this.seenSelection || this.mode !== "live" || this.job || this.paintTicket ||
         this.available === false) return;
-    if (this.retryVerification) this.read(cx, null, true);
-    else if (!this.scope?.projects.length) this.read(cx, "manual", false);
-    else this.updateEdition(cx, "manual");
+    if (this.retryVerification) this.read(cx, { verify: true });
+    else if (!this.scope?.projects.length) this.read(cx, { refresh: true });
+    else this.updateEdition(cx);
   }
 
   openNew(cx) {
     if (!this.mayAct() || this.mode !== "live" || !this.newEdition) return;
+    this.clearGraphics();
     this.edition = this.newEdition;
     this.newEdition = null;
     this.scrollTop();
@@ -910,28 +1806,59 @@ export default class WickDashboard extends View {
     this.forgetReplay();
     this.mode = "live";
     this.replay = null;
-    this.read(cx, "open", true);
+    this.read(cx, { verify: true });
   }
 
-  scrollByKey(event, cx) {
+  scrollByKey(event, cx, position, generation) {
     if (!this.scrollFocus.is_focused()) return;
+    if (position && (this.magazinePosition !== position || !this.mayAct(generation))) return;
     const key = event.keystroke;
     const up = key === "up" || key === "pageup";
     if (!up && key !== "down" && key !== "pagedown" && key !== "home" && key !== "end") return;
-    const { height: viewport } = this.scroll.viewport_size();
+    const scroll = position?.scroll ?? this.scroll;
+    const { height: viewport } = scroll.viewport_size();
     if (!viewport) return;
-    const max = Math.max(0, this.scroll.content_size().height - viewport);
+    const max = Math.max(0, scroll.content_size().height - viewport);
     const step = key.startsWith("page") ? viewport : 25;
-    const offset = this.scroll.offset().y;
+    const offset = scroll.offset().y;
     const target = key === "home" ? 0 : key === "end" ? max :
       Math.max(0, Math.min(max, offset + (up ? -step : step)));
-    if (target !== offset) {
-      // Plain handles reveal a child rather than setting an offset.
-      this.scrollTarget = target < offset ? target : target + viewport - 1;
-      this.scroll.scroll_to_item(0);
+    if (position && (target !== offset || key === "home")) {
+      this.moveMagazineByKey(cx, position, target, offset, viewport);
+    } else if (!position && target !== offset) {
+      this.revealScrollOffset(target, offset, viewport);
       cx.notify();
     }
     cx.stop_propagation();
+  }
+
+  moveMagazineByKey(cx, position, target, offset, viewport) {
+    const revealing = position.phase === "revealing" && !this.confirmMagazineScroll(position);
+    const detach = revealing || position.wheelStart?.detach;
+    position.wheelStart = null;
+    position.confirmTimer?.cancel();
+    position.confirmTimer = null;
+    if (detach) this.replaceMagazineScroll(position);
+    const currentOffset = detach ? 0 : offset;
+    if (target === currentOffset) {
+      position.phase = "ready";
+      position.observedOffset = currentOffset;
+      this.saveMagazinePosition(position, currentOffset);
+      cx.notify();
+    } else this.startMagazineReveal(cx, position, target, currentOffset, viewport, true);
+  }
+
+  revealScrollOffset(target, offset, viewport, position) {
+    // Reveal the leading or trailing edge with a one-unit direct child.
+    // A plain ScrollHandle has no writable offset.
+    const marker = target < offset ? target : target + viewport - 1;
+    if (position) {
+      position.marker = marker;
+      position.scroll.scroll_to_item(0);
+    } else {
+      this.scrollTarget = marker;
+      this.scroll.scroll_to_item(0);
+    }
   }
 
   header(t, edition, scope, configured, status, narrow, generation) {
@@ -952,6 +1879,10 @@ export default class WickDashboard extends View {
           this.available === false || Boolean(this.job || this.paintTicket),
       })).child(button(t, "wick-replay", "Replay edition", act(this.beginReplay)));
     }
+    if (configured) actions.child(button(t, "wick-return-magazine", "Return to Magazine", act(cx => {
+      setShared(this.destinationKey, "magazine");
+      this.visit(cx);
+    })));
     const title = narrow ? v_flex().gap(2) : h_flex().items_center().justify_between().gap(8);
     title.child(heading(this.mode === "replay" ? "Wick Dashboard · Replay" : TITLE, 1)).child(actions);
     const detail = narrow ? v_flex().gap(2) : h_flex().gap(8).flex_wrap().items_center();
@@ -999,30 +1930,35 @@ export default class WickDashboard extends View {
     const live = !checking() && !this.closed;
     const selection = live ? sampleSelection() : null;
     if (this.observer) {
-      if (selection) this.observe(selection);
+      if (selection) this.observe(selection, cx);
       return div().size_full();
     }
     if (selection) this.bindTab(selection);
     const selected = selection && this.selected(selection);
+    const destination = this.readerDestination();
+    const readingMagazine = destination === "magazine";
+    const destinationReady = this.matchesDestination(destination);
     const generation = this.generation;
     const currentSelection = selected && this.seenSelection && this.seenGeneration === generation;
     const t = theme();
     const latestService = layoutService();
-    const configured = !this.closed && this.service !== null && sameService(this.service, latestService);
-    const verified = this.mode === "replay" || (currentSelection && !this.verifying);
+    const visible = selected && window()?.visible !== false;
+    const configured = !this.closed && destinationReady && this.service !== null && sameService(this.service, latestService);
+    const verified = this.mode === "replay" || (currentSelection && !this.verifying && (!readingMagazine || visible));
     const edition = configured && verified ? this.edition : null;
-    const status = !profileLoaded ? LOADING :
-      !latestService ? "Waystation dashboard service is not configured." :
-      !configured ? LOADING :
-      !verified ? LOADING : this.status ?? "No briefing yet.";
+    const magazine = readingMagazine && configured && verified ? this.magazine : null;
+    const graphics = visible && this.matchesGraphics(this.graphics, edition) ? this.graphics : null;
+    const loading = readingMagazine ? MAGAZINE_LOADING : LOADING;
+    const status = !profileLoaded ? loading :
+      !latestService ? `Waystation ${readingMagazine ? "magazine" : "dashboard"} service is not configured.` :
+      !configured || !verified ? loading : this.status ?? "No briefing yet.";
     const zoom = settings()?.zoom;
     const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
     const width = this.widthPx === undefined ? 840 : this.widthPx / scale;
     const narrow = width < 570;
-    const pageWidth = Math.min(850, width - (narrow ? 20 : 52));
+    const pageWidth = Math.max(0, Math.min(850, width - (narrow ? 20 : 52)));
     const content = v_flex().w_full().max_w(850).min_w(0).gap(16).flex_none();
     if (edition) {
-      const { brief, blocks } = edition.document;
       const inspection = {
         key: this.inspected,
         select: (key, cx) => {
@@ -1031,10 +1967,20 @@ export default class WickDashboard extends View {
           cx.notify();
         },
       };
-      content.child(v_flex().gap(5).pb(14).border_b(1).border_color(t.border)
-        .child(copy(brief.text, narrow ? 19 : 22).line_height(narrow ? "25px" : "29px").font_semibold())
-        .when(brief.refs.length > 0, el => el.child(sources(t, edition, brief.refs))))
-        .children(blocks.map((item, i) => renderBlock(t, edition, item, String(i), pageWidth, inspection)));
+      if (edition.document.version === 2) {
+        content.children(edition.document.children.map((item, i) =>
+          renderPublication(t, edition, item, String(i), pageWidth, inspection, graphics)));
+        if (edition.illustration) {
+          content.child(publicationImage(t, v_flex().min_w(0).gap(5), edition.illustration, pageWidth,
+            graphics?.illustrationPath, graphics?.unavailable).child(copy(edition.illustration.credit, 13, t.muted)));
+        }
+      } else {
+        const { brief, blocks } = edition.document;
+        content.child(v_flex().gap(5).pb(14).border_b(1).border_color(t.border)
+          .child(copy(brief.text, narrow ? 19 : 22).line_height(narrow ? "25px" : "29px").font_semibold())
+          .when(brief.refs.length > 0, el => el.child(sources(t, edition, brief.refs))))
+          .children(blocks.map((item, i) => renderBlock(t, edition, item, String(i), pageWidth, inspection)));
+      }
       const coverage = edition.evidence.coverage;
       if (coverage?.partial === true && Number.isSafeInteger(coverage.includedProjects) &&
           Number.isSafeInteger(coverage.totalProjects) && Number.isSafeInteger(coverage.includedIssues) &&
@@ -1048,13 +1994,26 @@ export default class WickDashboard extends View {
       }
     } else if (configured && this.mode === "replay") content.child(this.renderArchive(t, generation));
     else content.child(copy(status, 14, t.muted));
+    if (magazine?.target?.storyId === null) content.child(this.renderContents(t, magazine, generation));
+    const position = edition?.magazineAddress ? this.magazinePosition : null;
+    const scroll = position?.scroll ?? this.scroll;
     if (selected) {
-      const visible = window()?.visible !== false;
+      if (position?.phase === "unpainted") {
+        // The native text can paint before an illustration adds to the scroll
+        // extent. Measure a nonzero bookmark only after the matching graphics
+        // or their fallback have been rendered, not against the interim layout.
+        const waitingForGraphics = position.pointer.offset > 0 && hasGraphics(edition) &&
+          !graphics?.paths && !graphics?.unavailable;
+        if (!waitingForGraphics) position.phase = "painted";
+      }
+      const needsScrollVisit = position?.phase === "painted";
       const readyToPaint = visible && configured && verified && this.paintTicket?.generation === generation;
       if (readyToPaint) this.paintSeen = this.paintTicket;
-      if ((!visible && this.job) || (visible && (
+      const needsGraphics = hasGraphics(edition) && graphics === null;
+      if ((!visible && (this.job || this.graphics || (readingMagazine && this.seenSelection))) || (visible && (
+        !destinationReady ||
         !sameService(this.service, latestService) ||
-        (configured && (!currentSelection || this.resume || readyToPaint))
+        (configured && (!currentSelection || this.resume || readyToPaint || needsGraphics || needsScrollVisit))
       ))) this.queueVisit(cx);
     }
     return v_flex().id("wick-dashboard-root").size_full().min_w(0).min_h(0).font_family("Source Sans 3")
@@ -1065,25 +2024,42 @@ export default class WickDashboard extends View {
           cx.notify();
         }
       })
-      .child(this.header(t, edition, edition?.scope ?? (configured && verified ? this.scope : null),
-        configured, edition ? this.status : null, narrow, generation))
-      .child(v_flex().id("wick-reading").relative().flex_1().min_h(0).min_w(0)
+      .child(readingMagazine ? this.magazineHeader(t, magazine, status, configured, narrow, generation) :
+        this.header(t, edition, edition?.scope ?? (configured && verified ? this.scope : null),
+          configured, edition ? this.status : null, narrow, generation))
+      .child(v_flex().id(position ? "wick-magazine-reading" : "wick-reading").relative().flex_1().min_h(0).min_w(0)
         .items_center().px(narrow ? 10 : 20).py(14)
-        .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-        .role("scroll_view").accessibility_label("Wick briefing").track_focus(this.scrollFocus).tab_stop(true)
-        .on_key_down((event, cx) => this.scrollByKey(event, cx))
-        .child(div().id("wick-scroll-target").absolute().left(0).top(this.scrollTarget ?? 0).size(1))
+        .overflow_y_scrollbar().mode("hover").track_scroll(scroll)
+        .role("scroll_view").accessibility_label(readingMagazine ? MAGAZINE_TITLE : "Wick briefing")
+        .track_focus(this.scrollFocus).tab_stop(true)
+        .on_key_down((event, cx) => {
+          if (!position || position.scroll === scroll) this.scrollByKey(event, cx, position, generation);
+        })
+        .when(Boolean(position), el => el.on_scroll_wheel((event, cx) => {
+          if ((event.delta?.y || event.delta_lines?.y) && this.magazinePosition === position &&
+              position.scroll === scroll && this.mayAct(generation)) {
+            this.queueMagazineWheelSave(cx);
+          }
+        }))
+        .child(div().id("wick-scroll-target").absolute().left(0)
+          .top((position ? position.marker : this.scrollTarget) ?? 0).size(1))
         .child(content));
   }
 
   close() {
+    this.captureMagazineScroll(this.magazinePosition);
     this.closed = true;
-    if (this.observer) return;
+    if (this.observer) {
+      this.probeTimer?.cancel();
+      return;
+    }
     const copies = dashboardCopies.get(this.tab);
     copies?.delete(this);
     if (copies?.size === 0) dashboardCopies.delete(this.tab);
     this.visitTimer?.cancel();
+    this.clearMagazinePosition();
     this.cancelJob();
+    this.clearGraphics();
     this.scrollFocus.release?.();
     this.scroll.release?.();
   }

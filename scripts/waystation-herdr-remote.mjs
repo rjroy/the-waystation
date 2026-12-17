@@ -16,8 +16,9 @@ const chunkSize = 48 * 1024;
 const adapter = "app/bin/waystation-herdr.mjs";
 const adapterModules = new Set([
   adapter,
-  ...["creation-client", "dashboard-client", "dashboard-document", "github-repository", "issue-list",
-    "knowledge-transaction", "project-records", "service-client", "wick-model"].map(name => `app/src/${name}.mjs`),
+  ...["creation-client", "dashboard-assets", "dashboard-assets-windows", "dashboard-client", "dashboard-document", "dashboard-figures",
+    "github-repository", "issue-list", "knowledge-transaction", "magazine-document", "magazine-png", "project-records", "service-client", "wick-model"]
+    .map(name => `app/src/${name}.mjs`),
 ]);
 const worker = readFileSync(new URL("./waystation-herdr-remote-worker.cjs", import.meta.url), "utf8");
 

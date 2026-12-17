@@ -5,6 +5,7 @@ import { debuglog } from "node:util";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
 import { projectDashboardEdition, validDashboardInput, validDashboardResult } from "./dashboard-client.mjs";
 import { matchesIssueList } from "./issue-list.mjs";
+import { validMagazineInput, validateMagazineResult } from "./magazine-document.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 import { validProjectName } from "./project-records.mjs";
 import { validWickModel } from "./wick-model.mjs";
@@ -173,6 +174,7 @@ function attachProjectAliases(body, header) {
 function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null, workReferences) {
   const creation = path.startsWith("/v1/creation/");
   const dashboard = path.startsWith("/v1/wick/dashboard/");
+  const magazine = path.startsWith("/v1/wick/magazine/");
   const settings = path.startsWith("/v1/settings/");
   const resource = issue ? "issue" : observation ? "observation" : creation ? "creation" :
     dashboard ? "Wick dashboard" : settings ? "settings" : path.startsWith("/v1/wick/") ? "Wick" : "work";
@@ -264,7 +266,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                  return;
                }
              }
-               if (write || host || observation || creation || dashboard || settings) {
+               if (write || host || observation || creation || dashboard || magazine || settings) {
               let response;
               try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
               const known = host ? new Map([
@@ -286,9 +288,12 @@ function postService({ url }, path, body, signal, observation = false, write = f
                   [408, ["request_timeout"]], [413, ["body_too_large", "creation_history_capacity"]],
                   [415, ["json_required"]],
                   ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
-                  ]) : dashboard ? new Map([
+                   ]) : magazine ? new Map([
+                     [400, ["invalid_request"]], [404, ["edition_unavailable", "project_unregistered"]],
+                   ]) : dashboard ? new Map([
                    [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
-                   [404, ["project_unregistered", "project_unavailable", "not_found"]],
+                    [404, ["project_unregistered", "project_unavailable", "not_found",
+                      ...(path === "/v1/wick/dashboard/edition" ? ["edition_unavailable"] : [])]],
                    [413, ["body_too_large"]], [415, ["json_required"]],
                  ]) : settings ? new Map([
                    [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
@@ -308,7 +313,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                const conflict = observation && res.statusCode === 409 && (rejected || !write);
                const error = new Error(conflict ? "Revision conflict: observation has changed"
                  : `Service ${resource} request failed (HTTP ${res.statusCode}${rejected && (write || creation) ? `: ${response.error}` : ""})`);
-                 if (rejected && (observation || creation || dashboard || settings)) error.code = response.error;
+                 if (rejected && (observation || creation || dashboard || magazine || settings)) error.code = response.error;
                fail(error, rejected);
                return;
              }
@@ -1033,9 +1038,25 @@ export async function serviceSettings(operation, input, env = process.env) {
   return result;
 }
 
+export async function serviceMagazine(operation, input, env = process.env) {
+  const config = serviceConfig(env);
+  if (!validMagazineInput(operation, input)) throw new Error("Invalid magazine request");
+  const { project } = config;
+  const body = project === undefined ? input : { ...input, project };
+  const result = await postService(config, `/v1/wick/magazine/${operation}`, body);
+  try {
+    validateMagazineResult(operation, input, result, project && canonicalProject(result, project));
+  } catch {
+    throw Object.assign(new Error("Unverifiable magazine response"), { code: "edition_unavailable" });
+  }
+  return result;
+}
+
 export async function serviceDashboard(operation, input, env = process.env) {
   const config = serviceConfig(env);
-  if (!validDashboardInput(operation, input)) throw new Error("Invalid Wick dashboard request");
+  // Graphics lifecycle operations belong only to the local Herdr adapter.
+  if (!["latest", "refresh", "wait", "history", "edition"].includes(operation) ||
+      !validDashboardInput(operation, input)) throw new Error("Invalid Wick dashboard request");
   const { project } = config;
   const refresh = operation === "refresh";
   const body = project === undefined ? input : { ...input, project };

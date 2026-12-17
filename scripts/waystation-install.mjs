@@ -33,6 +33,8 @@ const herdrFiles = [
   layout,
 ];
 const managedEnvironment = ["WAYSTATION_STORE", "WAYSTATION_SOCKET", "WAYSTATION_INGRESS"];
+const magazineEnvironment = "WAYSTATION_MAGAZINE_SOCKET";
+const unitToken = /^[A-Za-z0-9_./+,:@=-]+$/;
 const unitDirectives = new Set([
   "EnvironmentFile", "ExecStart", "Type", "Restart", "RestartSec", "Description",
   "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve", "UMask", "NoNewPrivileges", "LimitCORE",
@@ -60,6 +62,10 @@ export function cleanAbsolute(path) {
 
 function pathIsLiteral(path) {
   return path.length > 0 && !pathControls.test(path);
+}
+
+export function serviceUpgradeLock(unitSource) {
+  return join(dirname(unitSource), `.${basename(unitSource)}.upgrade.lock`);
 }
 
 function inputs(args) {
@@ -212,7 +218,7 @@ export function hostSettings(config) {
   const state = fileState(config, code);
   const host = parseJson(state.text, config, code);
   const fields = ["appDir", "openCodeConfig", "herdrHome", "service", "activation", "waystationService"];
-  const serviceFields = ["unit", "environmentFile", "unitSource", "runtimeDir", "store", "socket", "ingress",
+  const serviceFields = ["unit", "environmentFile", "unitSource", "runtimeDir", "store", "socket", "magazineSocket", "ingress",
     ...(host?.appDir === null ? ["node"] : [])];
   if (!isObject(host) || Object.keys(host).some((key) => !fields.includes(key)) ||
       !isObject(host.service) || Object.keys(host.service).some((key) => !serviceFields.includes(key))) {
@@ -228,6 +234,14 @@ export function hostSettings(config) {
     ...(linked ? [service.unitSource, service.runtimeDir] : [service.environmentFile])];
   if (!paths.every(cleanAbsolute)) {
     fail(code, config, "Deployment targets must be clean, absolute paths.");
+  }
+  if (Object.hasOwn(service, "magazineSocket")) {
+    const { socket, magazineSocket } = service;
+    if (!linked || !cleanAbsolute(magazineSocket) || !unitToken.test(magazineSocket) ||
+        Buffer.byteLength(magazineSocket) > 107 || dirname(magazineSocket) !== dirname(socket) ||
+        [socket, `${socket}.lock`, serviceUpgradeLock(service.unitSource)].includes(magazineSocket)) {
+      fail(code, config, "service.magazineSocket requires a linked unit and a distinct absolute socket beside service.socket.");
+    }
   }
   if (service.ingress !== "local" && service.ingress !== "tailscale") {
     fail(code, config, "service.ingress must be local or tailscale.");
@@ -318,12 +332,26 @@ function inspectCompleteArtifact(app, herdr, pkg) {
   for (const file of herdrFiles) inspectPath(join(herdr, file), "file", { code });
 }
 
+export function inspectMagazineSocket(path, { requireAbsent = false } = {}) {
+  const code = "target_drift";
+  const parent = inspectPath(dirname(path), "directory", { code, optional: true });
+  if (parent && (parent.uid !== process.getuid() || (parent.mode & 0o077) !== 0)) {
+    fail(code, dirname(path), "Magazine socket parent must be private and owned by the deployment user.");
+  }
+  const state = inspectPath(path, "socket", { code, optional: true });
+  if (state && (requireAbsent || state.uid !== process.getuid() || (state.mode & 0o7777) !== 0o600)) {
+    fail(code, path, requireAbsent ? "The unconfigured magazine socket path must be absent."
+      : "Expected a user-owned mode 0600 magazine socket.");
+  }
+}
+
 function inspectTargets(targets, directory, config, activation) {
   const { appDir, openCodeConfig, herdrLayout, herdrMods, serviceUnit,
-    serviceUnitSource, serviceEnvironmentFile, store, socket } = targets;
+    serviceUnitSource, serviceEnvironmentFile, store, socket, magazineSocket } = targets;
   const code = "target_drift";
   const paths = [directory, config, appDir, openCodeConfig, herdrLayout, ...herdrMods,
     serviceUnit, serviceUnitSource ?? serviceEnvironmentFile, store, socket];
+  if (magazineSocket !== undefined) paths.push(magazineSocket);
   if (activation) paths.push(activation.cli);
   if (activation?.backupCli) paths.push(activation.backupCli);
   for (let index = 0; index < paths.length; index++) {
@@ -414,13 +442,12 @@ function readEnvironmentFile(file) {
   return settings;
 }
 
-function readInlineEnvironment(path, args, runtimeDir, serviceEntry) {
-  const literal = /^[A-Za-z0-9_./+,:@=-]+$/;
+function readInlineEnvironment(path, args, runtimeDir, serviceEntry, manageMagazine) {
   const [env, flag, ...command] = args;
   const node = command.at(-2);
   const entry = command.at(-1);
   if (env !== "/usr/bin/env" || flag !== "-i" || !isNodeCommand(node, entry, serviceEntry) ||
-      !literal.test(node) || !literal.test(entry)) {
+      !unitToken.test(node) || !unitToken.test(entry)) {
     unsupportedUnit(path);
   }
   const settings = new Map();
@@ -430,35 +457,39 @@ function readInlineEnvironment(path, args, runtimeDir, serviceEntry) {
     if (!match || seen.has(match[1])) unsupportedUnit(path);
     const [, key, value] = match;
     seen.add(key);
-    const runtimeSocket = key === "WAYSTATION_SOCKET" && value.startsWith("%t/");
+    const magazine = manageMagazine && key === magazineEnvironment;
+    const runtimeSocket = (key === "WAYSTATION_SOCKET" || magazine) && value.startsWith("%t/");
     const token = runtimeSocket ? value.slice(2) : value;
-    if (token !== "" && !literal.test(token)) unsupportedUnit(path);
+    if (token !== "" && !unitToken.test(token)) unsupportedUnit(path);
     const recorded = runtimeSocket ? `${runtimeDir}${token}` : token;
     if (key === "WAYSTATION_SOCKET" && !cleanAbsolute(recorded)) unsupportedUnit(path);
-    if (managedEnvironment.includes(key)) settings.set(key, recorded);
+    if (managedEnvironment.includes(key) || magazine) settings.set(key, recorded);
   }
   return settings;
 }
 
-function linkedUnitImage(unit, state, entry, runtimeDir) {
+function linkedUnitImage(unit, state, entry, { runtimeDir, magazineSocket }) {
   const directives = serviceDirectives(unit, state.text);
   const exec = directives.get("ExecStart");
-  const args = exec?.value.split(/[ \t]+/) ?? [];
+  const tokens = exec ? [...exec.value.matchAll(/[^ \t]+/g)] : [];
+  const args = tokens.map(([token]) => token);
   if (directives.has("EnvironmentFile")) unsupportedUnit(unit);
-  const settings = readInlineEnvironment(unit, args, runtimeDir, entry);
+  const settings = readInlineEnvironment(unit, args, runtimeDir, entry, magazineSocket !== undefined);
+  const lastAssignment = tokens.at(-3);
   return {
     path: unit, unit, state, settings, entry, node: args.at(-2),
-    entryOffset: exec.offset + exec.value.length - entry.length,
+    entryOffset: exec.offset + tokens.at(-1).index,
+    inlineEnd: exec.offset + lastAssignment.index + lastAssignment[0].length,
   };
 }
 
-function recordedEnvironment(targets, runtimeDir) {
+function recordedEnvironment(targets, service) {
   const { serviceUnit, serviceUnitSource, serviceEnvironmentFile, appDir } = targets;
   const unit = approvedUnitPath(serviceUnit, serviceUnitSource);
   const state = fileState(unit, "unit_source_unsupported");
   const entry = join(appDir, appBins["waystation-service"]);
   if (serviceUnitSource !== undefined) {
-    return linkedUnitImage(unit, state, entry, runtimeDir);
+    return linkedUnitImage(unit, state, entry, service);
   }
   const directives = serviceDirectives(unit, state.text);
   const args = directives.get("ExecStart")?.value.split(/[ \t]+/) ?? [];
@@ -474,6 +505,9 @@ function recordedEnvironment(targets, runtimeDir) {
 function inspectIngress(service, { path, settings }) {
   if (settings.get("WAYSTATION_STORE") !== service.store || settings.get("WAYSTATION_SOCKET") !== service.socket) {
     fail("target_drift", path, "Recorded store or socket does not match the deployment settings.");
+  }
+  if (settings.has(magazineEnvironment) && settings.get(magazineEnvironment) !== service.magazineSocket) {
+    fail("target_drift", path, "Recorded magazine socket does not match the deployment settings.");
   }
   const existing = settings.get("WAYSTATION_INGRESS");
   if (existing !== service.ingress) fail("ingress_drift", path, "Recorded ingress does not match the requested ingress.");
@@ -629,6 +663,16 @@ function inspectExecutableCli(path, code) {
   fail(code, path, "The Waystation CLI entry must be executable.");
 }
 
+function inspectMagazineCli(directory, manifest) {
+  const code = "artifact_incompatible";
+  const entry = "./bin/waystation-magazine.mjs";
+  const app = join(directory, "app");
+  if (manifest.bin?.["waystation-magazine"] !== entry) {
+    fail(code, join(app, "package.json"), `Expected bin entry waystation-magazine to point to ${entry}.`);
+  }
+  inspectExecutableCli(join(app, entry), code);
+}
+
 function inspectManagedCli(path, currentApp, nextApp) {
   const code = "target_drift";
   const state = linkState(path, code);
@@ -663,6 +707,7 @@ export function permittedPreviousBackup(directory, host, config, artifact) {
   const { activation, service, openCodeConfig, herdrHome, appDir } = host;
   const protectedPaths = [config, artifact, activation.cli, activation.backupCli, openCodeConfig, herdrHome,
     service.unit, service.unitSource ?? service.environmentFile, service.runtimeDir, service.store, service.socket,
+    service.magazineSocket,
     ...(directory === appDir ? [] : [appDir])];
   return cleanAbsolute(directory) && !protectedPaths.some((path) => path &&
     (directory === path || directory.startsWith(`${path}/`) || path.startsWith(`${directory}/`)));
@@ -752,15 +797,17 @@ function replaceSpan(text, offset, length, value) {
   return text.slice(0, offset) + value + text.slice(offset + length);
 }
 
-function upgradeChanges(record, openCode, cli, nextApp, backupCli) {
+function upgradeChanges(record, openCode, cli, nextApp, backupCli, magazineSocket) {
   const nextService = join(nextApp, appBins["waystation-service"]);
-  if (!/^[A-Za-z0-9_./+,:@=-]+$/.test(nextService)) {
+  if (!unitToken.test(nextService)) {
     fail("unit_source_unsupported", record.unit, "The next service entry must be a literal unit argument.");
   }
+  let text = replaceSpan(record.state.text, record.entryOffset, record.entry.length, nextService);
+  if (magazineSocket !== undefined && !record.settings.has(magazineEnvironment)) {
+    text = replaceSpan(text, record.inlineEnd, 0, ` ${magazineEnvironment}=${magazineSocket}`);
+  }
   return [
-    { path: record.unit, kind: "file", before: record.state, after: {
-      ...record.state, text: replaceSpan(record.state.text, record.entryOffset, record.entry.length, nextService),
-    } },
+    { path: record.unit, kind: "file", before: record.state, after: { ...record.state, text } },
     ...(openCode ? [openCode] : []),
     { path: cli.path, kind: "link", before: cli.state, after: { ...cli.state, target: cli.nextTarget } },
     ...(backupCli ? [{ path: backupCli.path, kind: "link", before: backupCli.state, after: null }] : []),
@@ -773,14 +820,14 @@ export async function receiptMatchesUpgrade(host, artifactDirectory, changes, re
   const { appDir, service, openCodeConfig, activation, waystationService } = host;
   const nextApp = join(artifactDirectory, "app");
   const record = linkedUnitImage(service.unitSource, changes[0].before,
-    join(appDir, appBins["waystation-service"]), service.runtimeDir);
+    join(appDir, appBins["waystation-service"]), service);
   inspectIngress(service, record);
   const openCode = waystationService
     ? await openCodePluginChange(openCodeConfig, changes[1].before, appDir, nextApp, waystationService) : null;
   const cli = { path: activation.cli, state: changes.at(previousBackup ? -2 : -1).before,
     nextTarget: join(nextApp, appBins.waystation) };
   const backupCli = previousBackup ? { path: activation.backupCli, state: changes.at(-1).before } : undefined;
-  return fingerprint(changes) === fingerprint(upgradeChanges(record, openCode, cli, nextApp, backupCli)) &&
+  return fingerprint(changes) === fingerprint(upgradeChanges(record, openCode, cli, nextApp, backupCli, service.magazineSocket)) &&
     fingerprint(readiness ?? null) === fingerprint(upgradeReadiness(service, record, appDir, nextApp));
 }
 
@@ -794,15 +841,19 @@ function herdrParents(home, changes) {
   return [...parents].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function serviceReadiness(service, record, nextApp) {
+function serviceReadiness(service, record, nextApp, magazineSocket) {
   return {
     unit: service.unit, unitSource: service.unitSource, node: record.node,
     entrypoint: join(nextApp, appBins["waystation-service"]), socket: service.socket,
+    ...(magazineSocket === undefined ? {} : { magazineSocket }),
   };
 }
 
 function upgradeReadiness(service, record, currentApp, nextApp) {
-  return { before: serviceReadiness(service, record, currentApp), after: serviceReadiness(service, record, nextApp) };
+  return {
+    before: serviceReadiness(service, record, currentApp, record.settings.get(magazineEnvironment)),
+    after: serviceReadiness(service, record, nextApp, service.magazineSocket),
+  };
 }
 
 export function receiptMatchesHerdr(host, herdr) {
@@ -872,6 +923,7 @@ async function freshPlan({ artifact, manifest, manifestDigest, config, host, sta
   const { planFreshCore } = await import("./waystation-fresh.mjs");
   const candidate = completeCandidate(artifact, manifest, manifestDigest);
   const { changes, readiness } = planFreshCore({ host, config, directory: artifact.directory });
+  if (host.service.magazineSocket !== undefined) inspectMagazineCli(artifact.directory, manifest);
   const herdr = host.activation.herdr ? await prepareHerdr(artifact, host, candidate, readiness.node) : undefined;
   const components = ["service", "cli", ...(host.waystationService ? ["opencode"] : [])];
   const activation = { mode: "fresh", current: null, next: candidate.next, components };
@@ -904,11 +956,16 @@ export async function inspectPlan(directory, config) {
       ? { serviceEnvironmentFile: service.environmentFile } : { serviceUnitSource: service.unitSource }),
     store: service.store,
     socket: service.socket,
+    ...(service.magazineSocket === undefined ? {} : { magazineSocket: service.magazineSocket }),
   };
   if (appDir === null) return freshPlan({ artifact, manifest, manifestDigest, config, host, state, targets });
   const current = inspectTargets(targets, directory, config, activation);
-  const record = recordedEnvironment(targets, service.runtimeDir);
+  const record = recordedEnvironment(targets, service);
   const preview = { artifact, targets, ingress: inspectIngress(service, record) };
+  if (service.magazineSocket !== undefined) {
+    inspectMagazineSocket(service.magazineSocket, { requireAbsent: !record.settings.has(magazineEnvironment) });
+    inspectMagazineCli(directory, manifest);
+  }
   if (activation === undefined) return { preview };
   const intent = await inspectActivation(artifact, manifest, manifestDigest, host, config, current.version);
   const herdr = activation.herdr ? await prepareHerdr(artifact, host, intent, record.node) : undefined;
@@ -922,7 +979,8 @@ export async function inspectPlan(directory, config) {
   preview.activation = intent.preview;
   if (!registration) return { preview };
 
-  const changes = upgradeChanges(record, intent.openCode, intent.cli, intent.preview.next.appDir, intent.backupCli);
+  const changes = upgradeChanges(record, intent.openCode, intent.cli, intent.preview.next.appDir, intent.backupCli,
+    service.magazineSocket);
   const transaction = {
     config, configHash, registration, unit: service.unit,
     artifact: { ...artifact, digest: intent.candidateDigest }, previousApp: intent.previousApp, changes,

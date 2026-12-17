@@ -74,6 +74,21 @@ For a fresh daemon and CLI only, omit `waystationService` and leave Herdr activa
 
 Treat disagreement with this baseline as drift, not permission to overwrite an existing installation. For a later upgrade, use the staged release's `app/` as the current `appDir` and omit the fresh-only `service.node` field.
 
+### Optional local Magazine publishing
+
+On a linked service, set `service.magazineSocket` to an absolute path such as `/run/user/1000/waystation/magazine.sock`, beside but distinct from `service.socket`. The shared directory must be private and owned by the deployment user. Leave the Magazine socket path absent when first enabling it. Review the path in `plan` before approving. The installer adds `WAYSTATION_MAGAZINE_SOCKET` to the unit, preserves an existing matching assignment on later upgrades, and rejects a conflicting assignment. Apply and verify check that both private sockets belong to the running service. Rollback restores the prior unit, including whether it had a Magazine socket. Omit the option if the installer should not enable or manage that socket.
+
+After verifying the deployment, run the packaged operator CLI as the deployment user on the service host. Set `magazine_socket` to the configured path and `release` to the active release:
+
+```sh
+WAYSTATION_MAGAZINE_SOCKET="$magazine_socket" \
+  node "$release/app/bin/waystation-magazine.mjs" publish < approved-manuscript.json
+WAYSTATION_MAGAZINE_SOCKET="$magazine_socket" \
+  node "$release/app/bin/waystation-magazine.mjs" status < job-id.json
+```
+
+Pass the reviewed manuscript as JSON on stdin. For status, put `{"jobId":"…"}` in `job-id.json` using the `job.id` from the publish reply. Keep inputs and replies private. If the publish reply is lost, check service logs and the current issue before retrying. Never forward the operator socket through ingress or put it in client configuration. This option enables local publication of authored manuscripts, not model generation or a spending grant.
+
 ## Activate and verify
 
 **For a local-only dashboard archive, upgrade the daemon before opting in to Git tracking.** Keep the old daemon active for the installer preflight, and leave the archive local-only through apply and verify. The installer may restart the previous daemon if activation fails. Once you have verified the compatible daemon, seek separate approval for the [dashboard migration](waystation-dashboard-migration.md). If the nightly job still uses the old launcher, complete its cutover before applying the upgrade.

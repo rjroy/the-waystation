@@ -32,18 +32,20 @@ const collectGraph = String.raw`
   process.stdout.write(JSON.stringify([...files].sort()));
 `;
 
-test("npm selects the dashboard runtime dependency graph of the shipped adapter and daemon", (t) => {
+test("npm ships the Wick runtime, editorial instructions and manual publication CLI without the daily CLI", (t) => {
   const scratch = mkdtempSync("/tmp/opencode/ws-dashboard-package-");
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const options = {
     cwd: repo, encoding: "utf8", timeout: 15_000,
     env: { PATH: process.env.PATH, HOME: scratch, XDG_CONFIG_HOME: join(scratch, "config") },
   };
-  const { bin } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
-  const entrypoints = ["waystation-herdr", "waystation-service"].map((name) => {
+  const { bin, exports } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
+  const plugin = exports?.["."];
+  assert.equal(typeof plugin, "string", "Missing shipped OpenCode plugin entrypoint");
+  const entrypoints = [plugin, ...["waystation-herdr", "waystation-service"].map((name) => {
     assert.equal(typeof bin?.[name], "string", `Missing shipped entrypoint for ${name}`);
     return bin[name];
-  });
+  })];
   const graph = JSON.parse(execFileSync(process.execPath, [
     "--experimental-vm-modules", "--input-type=module", "--eval", collectGraph, "--", ...entrypoints,
   ], options));
@@ -54,11 +56,24 @@ test("npm selects the dashboard runtime dependency graph of the shipped adapter 
     "--globalconfig", join(scratch, "global-npmrc"),
   ], options));
   const selected = new Set(pack.files.map(({ path }) => path));
-  const missing = graph.filter((path) => !selected.has(path));
-  assert.deepEqual(missing, [], "npm pack omitted dependencies of the shipped adapter or daemon");
+  for (const path of ["docs/wick-editor-assignment.md", "docs/wick-editorial-brief.md"]) {
+    assert.ok(selected.has(path), `npm pack must include ${path}`);
+  }
+  const manualCli = "bin/waystation-magazine.mjs";
+  assert.equal(bin["waystation-magazine"], `./${manualCli}`, "npm must expose the manual publication command");
+  assert.ok(selected.has(manualCli), `npm pack must include ${manualCli}`);
+  assert.ok(!Object.hasOwn(bin, "waystation-magazine-daily"), "npm must not expose the retired daily command");
+  assert.ok(!selected.has("bin/waystation-magazine-daily.mjs"), "npm pack must exclude the retired daily entrypoint");
 
-  const dashboardModules = ["client", "document", "service", "evidence", "store"]
+  const missing = graph.filter((path) => !selected.has(path));
+  assert.deepEqual(missing, [], "npm pack omitted dependencies of a shipped Wick entrypoint");
+
+  const dashboardModules = ["client", "document", "service", "evidence", "store", "assets", "figures"]
     .map((name) => `src/dashboard-${name}.mjs`);
   const unreachable = dashboardModules.filter((path) => !graph.includes(path));
   assert.deepEqual(unreachable, [], "dashboard modules must be reachable from a shipped entrypoint");
+  const magazineModules = ["assignment", "document", "editorial", "investigation"]
+    .map((name) => `src/magazine-${name}.mjs`);
+  assert.deepEqual(magazineModules.filter((path) => !graph.includes(path)), [],
+    "the Wick graph must include magazine dependencies, including lazy dispatch");
 });
