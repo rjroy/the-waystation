@@ -49,7 +49,7 @@ layouts, restart the desktop, or close terminals to make an upgrade pass.
   Before any managed write, a changing apply requires that adapter to return
   a project list from the effective origin via read-only `projects.list`,
   nonempty if a project is configured.
-  The old adapter does not need to support `dashboard.latest`. If it
+  The old adapter does not need to support `magazine.manifest`. If it
   cannot pass `projects.list`, stop; rollback would not be verifiable.
 
 The automated tests use Linux fixtures with stand-ins for Herdr and `hc`;
@@ -120,14 +120,14 @@ Apply recalculates the plan and rejects the approval if the target,
 client payload, managed hashes, approved Linux file permissions, or local URL
 preference changed. It records the desktop baseline and checks the previous
 adapter, then runs `herdr-app check` on changed mods and a read-only
-`dashboard.latest` through the candidate adapter in private scratch
+`magazine.manifest` through the candidate adapter in private scratch
 outside the watched profile. Both probes use the approved effective URL and
 the layout pin. The worker checks the preference around probes and before
 managed writes.
 
 After backing up changed files, apply replaces them one at a time.
 Adapter imports precede its entry point, assets precede code, and the
-Wick icon and complete dashboard mod (including its manifest) precede the
+open-book icon and complete Magazine mod (including its manifest) precede the
 Creations sidebar that uses them. The layout is replaced once, last, and
 only if changed. Apply merges the installed layout rather than copying
 the stock one. It preserves the layout's default HTTPS origin, optional
@@ -160,8 +160,8 @@ Apply and verify also check unchanged `settings.json` and the continued
 presence of each original space, tab, and terminal listed by `herdr-app ls`
 and each original live terminal address still marked `live` in `hc ls --json`.
 A replacement terminal does not count. Unrecognized inventories fail
-the check. A read-only `dashboard.latest` at the approved effective URL
-confirms the installed adapter responds; it need not find a dashboard.
+the check. A read-only `magazine.manifest` at the approved effective URL
+confirms the installed adapter responds; an empty feed is valid.
 Verify rejects preference drift even if the managed files are unchanged.
 These checks do not prove rendered UI behavior or uninterrupted terminal
 processes. Native commands have a
@@ -221,7 +221,7 @@ node scripts/waystation-herdr-remote.mjs rollback \
 
 After rollback, run `verify` again with the same receipt. Recovery checks
 the restored files and desktop, then uses `projects.list` through the
-restored adapter at the same approved effective URL, not `dashboard.latest`.
+restored adapter at the same approved effective URL, not `magazine.manifest`.
 
 ### Handle abandoned locks and new attempts
 

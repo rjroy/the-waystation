@@ -9,16 +9,13 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { appBins, cleanAbsolute, inspectPath, runInstaller } from "./waystation-install.mjs";
+import { appBins, cleanAbsolute, inspectPath, layoutPath, managedMods, runInstaller } from "./waystation-install.mjs";
 
 const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const extractor = fileURLToPath(new URL("./waystation-release-extract.py", import.meta.url));
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const maxArchiveBytes = 512 * 1024 * 1024;
-const herdrSources = [
-  "herdr/layouts/waystation.json", "herdr/mods/waystation-activity", "herdr/mods/waystation-chrome",
-  "herdr/mods/waystation-creations", "herdr/mods/wick-dashboard",
-];
+const herdrSources = [layoutPath, ...managedMods].map(path => `herdr/${path}`);
 
 function fail(code, message) {
   throw Object.assign(new Error(message), { code });
@@ -146,8 +143,7 @@ async function validate(archive, checksum, scratch, smoke) {
 function copyHerdr(payload) {
   const tracked = run("git", ["ls-files", "-z", "--", ...herdrSources], checkout, "herdr_inventory_failed");
   for (const path of tracked.split("\0").filter(Boolean)) {
-    if (!herdrSources.some((source) => path === source || path.startsWith(`${source}/`)) ||
-        /[\x00-\x1f\x7f\ufffd]/.test(path) || path.split("/").some((part) => part.startsWith("."))) {
+    if (!herdrSources.includes(path)) {
       fail("herdr_inventory_failed", "Unexpected path in the tracked Herdr payload.");
     }
     const source = join(checkout, path);

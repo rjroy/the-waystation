@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -9,7 +10,6 @@ import { validateDashboardDocument } from "../src/dashboard-document.mjs";
 import plugin from "../src/server.mjs";
 import { startService } from "../src/service-socket.mjs";
 import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
-import { dashboardSnapshotHeading } from "../src/wick-rpc.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 import { trustFixtureAuthorities } from "./opencode/tls.mjs";
 
@@ -243,7 +243,7 @@ async function mountPlugin(t, {
   renameFixture = false,
   neutralHost = false,
   neutralGit,
-  dashboardConfigured = false,
+  magazineConfigured = false,
   pinned = false,
   workspaceID,
   missingModelLookup,
@@ -299,7 +299,7 @@ async function mountPlugin(t, {
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (req.url === "/v1/wick/dashboard/investigate" && investigate) {
+      if (req.url === "/v1/wick/magazine/investigate" && investigate) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(investigate(body)));
         return;
@@ -390,7 +390,7 @@ async function mountPlugin(t, {
     location,
     options: {
       serviceUrl: endpoint.url,
-      ...(dashboardConfigured ? { dashboardDirectory: neutral } : {}),
+      ...(magazineConfigured ? { magazineDirectory: neutral } : {}),
       ...(pinned ? { project } : {}),
     },
     ...(neutralHost && missingModelLookup !== "provider.get" ? { provider: {
@@ -471,10 +471,11 @@ async function mountPlugin(t, {
   };
   return {
     repo, neutral, get rpc() { return registration("waystation-wick")?.handlers; },
-    get dashboardContract() { return registration("waystation-wick-dashboard")?.contract; },
-    async dashboard(method, input, callContext = context) {
-      const handler = registration("waystation-wick-dashboard")?.handlers[method];
-      return handler ? handler(input, callContext) : callContext.error("rpc.unavailable", "No dashboard guard on this location");
+    get magazineContract() { return registration("waystation-wick-magazine")?.contract; },
+    get retiredDashboardContract() { return registration("waystation-wick-dashboard")?.contract; },
+    async magazine(method, input, callContext = context) {
+      const handler = registration("waystation-wick-magazine")?.handlers[method];
+      return handler ? handler(input, callContext) : callContext.error("rpc.unavailable", "No magazine guard on this location");
     },
     async restart() {
       await cleanup();
@@ -630,63 +631,74 @@ test("guarded Waystation reads enforce the operator's permission before running 
   })));
 });
 
-const dashboardHost = { neutralHost: true, dashboardConfigured: true };
-const dashboardRunID = "5ffce942-a553-49d2-9263-70dcba903bb4";
-const dashboardInput = (deadline = Date.now() + 60_000) => ({ runID: dashboardRunID, deadline, model: defaultModel });
-const dashboardCancel = { runID: dashboardRunID };
+const magazineHost = { neutralHost: true, magazineConfigured: true };
+const magazineRunID = "5ffce942-a553-49d2-9263-70dcba903bb4";
+const magazineToken = Buffer.alloc(32, 8).toString("base64url");
+const magazineProvider = {
+  endpoint: "https://inference.fixture.invalid/v1", model: "openai/gpt-6.2-sol#medium", revision: "fixture",
+};
+const magazinePrompt = "A fixture magazine prompt.";
+const magazineInput = (binding, { deadline = Date.now() + 60_000, text = magazinePrompt, ...overrides } = {}) => ({
+  runID: magazineRunID, deadline, model: defaultModel, binding, evidenceToken: magazineToken,
+  assignment: "article", provider: magazineProvider, promptDigest: createHash("sha256").update(text).digest("hex"),
+  ...overrides,
+});
+const magazineCancel = (binding) => ({ runID: magazineRunID, binding });
 
-async function dashboardBinding(host) {
-  const identity = await host.dashboard("identity", {});
+async function magazineBinding(host) {
+  const identity = await host.magazine("identity", {});
   assert.match(identity?.binding ?? "", /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
   return identity.binding;
 }
 
-test("Dashboard host refuses incorrect bindings without creating, fencing, or removing a run", async (t) => {
-  const host = await mountPlugin(t, dashboardHost);
-  const binding = await dashboardBinding(host);
-  assert.equal(await dashboardBinding(host), binding, "identity is stable for the guard's lifetime");
-  const wrong = binding === dashboardRunID ? "49ff649b-5b41-46f0-81f7-5a0d4f4cf3ed" : dashboardRunID;
+test("magazine host refuses incorrect bindings without creating, fencing, or removing a run", async (t) => {
+  const host = await mountPlugin(t, magazineHost);
+  const binding = await magazineBinding(host);
+  assert.equal(await magazineBinding(host), binding, "identity is stable for the guard's lifetime");
+  const wrong = binding === magazineRunID ? "49ff649b-5b41-46f0-81f7-5a0d4f4cf3ed" : magazineRunID;
 
-  assert.equal((await host.dashboard("open", { ...dashboardInput(), binding: wrong }))?.fixtureError, "guard_unavailable");
-  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: wrong }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("open", magazineInput(wrong)))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("cancel", magazineCancel(wrong)))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("cancel", { runID: magazineRunID }))?.fixtureError, "guard_unavailable");
   assert.deepEqual(host.created, []);
 
-  const issued = await host.dashboard("open", { ...dashboardInput(), binding });
+  const issued = await host.magazine("open", magazineInput(binding));
   assert.match(issued?.sessionID ?? "", /^ses_/, "bad cancellation must not leave a tombstone");
-  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: wrong }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("cancel", magazineCancel(wrong)))?.fixtureError, "guard_unavailable");
   assert.ok(host.sessions.has(issued.sessionID));
   assert.deepEqual(host.removed, []);
-  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding }), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
 });
 
-test("Dashboard host rejects the prior instance binding after restart at the same directory", async (t) => {
-  const host = await mountPlugin(t, dashboardHost);
-  const previous = await dashboardBinding(host);
+test("magazine host rejects the prior instance binding after restart at the same directory", async (t) => {
+  const host = await mountPlugin(t, magazineHost);
+  const previous = await magazineBinding(host);
   await host.restart();
-  const binding = await dashboardBinding(host);
+  const binding = await magazineBinding(host);
   assert.notEqual(binding, previous, "directory reuse must not reuse the instance binding");
 
-  assert.equal((await host.dashboard("open", { ...dashboardInput(), binding: previous }))?.fixtureError, "guard_unavailable");
-  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: previous }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("open", magazineInput(previous)))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("cancel", magazineCancel(previous)))?.fixtureError, "guard_unavailable");
   assert.deepEqual(host.created, []);
-  const issued = await host.dashboard("open", { ...dashboardInput(), binding });
+  const issued = await host.magazine("open", magazineInput(binding));
   assert.match(issued?.sessionID ?? "", /^ses_/);
-  assert.equal((await host.dashboard("cancel", { ...dashboardCancel, binding: previous }))?.fixtureError, "guard_unavailable");
+  assert.equal((await host.magazine("cancel", magazineCancel(previous)))?.fixtureError, "guard_unavailable");
   assert.ok(host.sessions.has(issued.sessionID));
-  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding }), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
 });
 
-test("Dashboard host admits a fresh neutral session without project injection or ambient tools", async (t) => {
+test("magazine host admits a fresh neutral session without project injection or ambient tools", async (t) => {
   const permissionChecks = [];
   const host = await mountPlugin(t, {
-    ...dashboardHost,
+    ...magazineHost,
     pinned: true,
     async assertPermission(event) { permissionChecks.push(event); },
   });
-  const issued = await host.dashboard("open", dashboardInput());
-  assert.match(issued?.sessionID ?? "", /^ses_/, "the configured neutral host must admit dashboard runs");
+  const binding = await magazineBinding(host);
+  const issued = await host.magazine("open", magazineInput(binding, { assignment: "commission" }));
+  assert.match(issued?.sessionID ?? "", /^ses_/, "the configured neutral host must admit magazine runs");
   const session = host.sessions.get(issued.sessionID);
   assert.equal(session.projectID, "fixture-opencode-neutral-project");
   assert.equal(session.location.directory, host.neutral);
@@ -694,30 +706,26 @@ test("Dashboard host admits a fresh neutral session without project injection or
   assert.equal(session.parentID ?? null, null);
   assert.deepEqual(session.model, defaultModel);
   assert.notEqual(session.agent, operator.id);
-  assert.equal(host.selectAgent(session)?.hidden, true, "dashboard admission must select a protected agent");
+  assert.equal(host.selectAgent(session)?.hidden, true, "magazine admission must select a protected agent");
 
-  // The real RPC transport enforces its schema before calling the handlers.
-  const schema = host.dashboardContract.methods.open.input;
-  assert.equal(schema.additionalProperties, false);
-  assert.deepEqual(Object.keys(schema.properties).sort(),
-    ["assignment", "binding", "deadline", "evidenceToken", "model", "promptDigest", "provider", "publicationVersion", "runID"],
-    "only internal run options and magazine binding fields, no caller-provided scope or paths");
-  assert.deepEqual([...schema.required].sort(), ["deadline", "model", "runID"],
-    "legacy runs require only the original fields");
-
-  const snapshotMessage = { role: "user", content: [{ type: "text", text: "FIXTURE_BOUNDED_SNAPSHOT" }] };
+  const ambientMessage = { role: "user", content: [{ type: "text", text: "FIXTURE_AMBIENT_MESSAGE" }] };
+  const promptMessage = { role: "user", content: [{ type: "text", text: magazinePrompt }] };
   const offered = { read: {}, waystation_work: {}, waystation_knowledge_get: {}, subagent: {}, write: {}, execute: {} };
   const request = (id) => ({
     sessionID: id, agent: host.sessions.get(id).agent ?? operator.id, model: defaultModel,
-    system: [], options: {}, messages: [structuredClone(snapshotMessage)], tools: { ...offered },
+    system: [], options: {}, messages: [structuredClone(ambientMessage)], tools: { ...offered },
   });
+  const preview = await host.dispatch("session", "context", request(issued.sessionID));
+  assert.deepEqual(preview.messages, [], "context preview must not retain an unapproved prompt");
+  assert.deepEqual(preview.tools, {});
+  await startMagazineToolTurn(host, issued.sessionID, magazinePrompt);
   for (const stage of ["context", "generate", "compaction"]) {
     const event = await host.dispatch("session", stage, request(issued.sessionID));
-    assert.deepEqual(event.tools, {}, `no tools may be offered without a capability at ${stage}`);
+    assert.deepEqual(event.tools, {}, `commission assignments must not inherit ambient tools at ${stage}`);
     assert.doesNotMatch(event.system.map(({ text }) => text).join("\n"), /\[Waystation context\]/);
-    assert.deepEqual(event.messages, [snapshotMessage], "the supplied snapshot remains the only message");
+    assert.deepEqual(event.messages, [promptMessage], "the bound prompt remains the only message");
   }
-  assert.deepEqual(host.workReads, [], "dashboard context must not even look up the ambient pinned project");
+  assert.deepEqual(host.workReads, [], "magazine context must not even look up the ambient pinned project");
 
   for (const action of Object.keys(offered)) {
     const permission = await host.dispatch("permission", "evaluate", {
@@ -730,79 +738,72 @@ test("Dashboard host admits a fresh neutral session without project injection or
   }
   assert.deepEqual(permissionChecks, [], "blocked tools must not ask the host for authorization");
 
-  await host.dispatch("session", "prompt", {
-    sessionID: issued.sessionID, messageID: "msg_fixture_dashboard", delivery: "steer",
-    prompt: { text: snapshotMessage.content[0].text },
-  });
-  await host.dispatch("session", "model.request", {
-    sessionID: issued.sessionID, agent: session.agent, kind: "primary", model: defaultModel, headers: {},
-  });
-
   const foreground = await host.dispatch("session", "context", request(foregroundID));
   assert.match(foreground.system.map(({ text }) => text).join("\n"), /Active project: wickfixture\./);
   assert.deepEqual(foreground.tools, offered);
   assert.deepEqual(host.workReads, [{ project }]);
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
   assert.ok(host.sessions.has(foregroundID));
 });
 
-test("incomplete magazine admission cannot open a Dashboard session or grant tools", async (t) => {
+test("the neutral host exposes only magazine RPC admission and rejects legacy Dashboard inputs", async (t) => {
   const host = await mountPlugin(t, {
-    ...dashboardHost,
+    ...magazineHost,
     investigate() { assert.fail("rejected runs must not reach investigation"); },
   });
-  const legacy = {
-    ...dashboardInput(), binding: await dashboardBinding(host),
-    evidenceToken: Buffer.alloc(32, 8).toString("base64url"),
-  };
-  const magazine = {
-    assignment: "review",
-    provider: {
-      endpoint: "https://inference.fixture.invalid/v1", model: "openai/gpt-6.2-sol#medium", revision: "fixture",
-    },
-    promptDigest: "a".repeat(64),
-  };
-  const { assignment, provider, promptDigest } = magazine;
-  for (const [label, partial] of [
-    ["no assignment", { provider, promptDigest }],
-    ["no provider", { assignment, promptDigest }],
-    ["no prompt digest", { assignment, provider }],
-    ["provider alone", { provider }],
-    ["prompt digest alone", { promptDigest }],
+  assert.equal(host.retiredDashboardContract, undefined);
+  const { open, cancel } = host.magazineContract.methods;
+  const fields = ["assignment", "binding", "deadline", "evidenceToken", "model", "promptDigest", "provider", "runID"];
+  assert.equal(open.input.additionalProperties, false);
+  assert.deepEqual(Object.keys(open.input.properties).sort(), fields);
+  assert.deepEqual([...open.input.required].sort(), fields);
+  assert.deepEqual([...cancel.input.required].sort(), ["binding", "runID"]);
+
+  const binding = await magazineBinding(host);
+  const complete = magazineInput(binding);
+  const { runID, deadline, model, evidenceToken } = complete;
+  for (const [label, input] of [
+    ["V1", { runID, deadline, model }],
+    ["V2", { runID, deadline, model, binding, evidenceToken, publicationVersion: 2 }],
+    ...["assignment", "binding", "evidenceToken", "provider", "promptDigest"].map((field) => {
+      const partial = { ...complete };
+      delete partial[field];
+      return [`missing ${field}`, partial];
+    }),
   ]) {
-    const result = await host.dashboard("open", { ...legacy, ...partial });
-    assert.equal(result?.fixtureError, "guard_unavailable", `${label} must not fall back to Dashboard`);
+    const result = await host.magazine("open", input);
+    assert.equal(result?.fixtureError, "guard_unavailable", `${label} must not open a run`);
     assert.equal(result?.sessionID, undefined);
     assert.deepEqual(host.created, [], "rejected admission must not create a session with tool grants");
   }
-  const issued = await host.dashboard("open", legacy);
-  assert.match(issued?.sessionID ?? "", /^ses_/, "rejected admission must not fence the otherwise valid legacy run");
-  assert.deepEqual(await host.dashboard("cancel", { ...dashboardCancel, binding: legacy.binding }), {});
+  const issued = await host.magazine("open", complete);
+  assert.match(issued?.sessionID ?? "", /^ses_/, "rejected admission must not fence the valid magazine run");
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
 });
 
 const investigationTools = [
-  "tree", "read", "search", "git_status", "git_diff", "git_log", "issue", "observations", "knowledge", "prior_edition",
-].map((name) => `wick_dashboard_${name}`).sort();
+  ...["tree", "read", "search", "git_status", "git_diff", "git_log", "issue", "observations", "knowledge",
+    "search_closed", "check_draft"].map((name) => `wick_dashboard_${name}`),
+  "wick_magazine_knowledge_index", "wick_magazine_draft_page",
+].sort();
 
-test("Dashboard plugin exposes only run-bound investigative tools and keeps their results in the same turn", async (t) => {
-  const evidenceToken = Buffer.alloc(32, 8).toString("base64url");
+test("magazine plugin exposes only run-bound article tools and keeps their results in the same turn", async (t) => {
   const routed = [];
   const host = await mountPlugin(t, {
-    ...dashboardHost, pinned: true,
+    ...magazineHost, pinned: true,
     investigate(body) {
       routed.push(body);
       return { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." };
     },
   });
-  const { sessionID: id } = await host.dashboard("open", {
-    ...dashboardInput(), binding: await dashboardBinding(host), evidenceToken,
-  });
+  const binding = await magazineBinding(host);
+  const { sessionID: id } = await host.magazine("open", magazineInput(binding));
   assert.match(id ?? "", /^ses_/);
   const { agent } = host.sessions.get(id);
-  const user = { role: "user", content: [{ type: "text", text: "Fixture investigation prompt" }] };
+  const user = { role: "user", content: [{ type: "text", text: magazinePrompt }] };
   await host.dispatch("session", "prompt", {
-    sessionID: id, messageID: "msg_dashboard_user", delivery: "steer", prompt: { text: user.content[0].text },
+    sessionID: id, messageID: "msg_magazine_user", delivery: "steer", prompt: { text: magazinePrompt },
   });
   const builtins = ["read", "glob", "grep", "shell", "write", "subagent", "execute", "waystation_work", "fixture_unknown"];
   const offered = Object.fromEntries([...host.tools, ...builtins.map((name) => [name, {}])]);
@@ -814,7 +815,7 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   assert.deepEqual(Object.keys(first.tools).sort(), investigationTools);
   assert.deepEqual(first.system, []);
   assert.deepEqual(first.messages, [user]);
-  const primary = { sessionID: id, agent, kind: "primary", model: defaultModel, headers: {} };
+  const primary = magazineModelRequest(id, agent);
   await host.dispatch("session", "model.request", { ...primary });
 
   const action = "wick_dashboard_read";
@@ -837,7 +838,7 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   await host.dispatch("tool", "execute.after", { ...event, status: "completed", result });
   const payload = JSON.parse(result.content);
   assert.deepEqual(payload, { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." });
-  assert.deepEqual(routed, [{ runId: dashboardRunID, evidenceToken, tool: action, input }]);
+  assert.deepEqual(routed, [{ runId: magazineRunID, evidenceToken: magazineToken, tool: action, input }]);
 
   const calls = [
     { role: "assistant", content: [{ type: "tool-call", name: action, id: event.id, input }] },
@@ -846,25 +847,25 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   const next = await host.dispatch("session", "context", context(id, [user, ...calls]));
   assert.deepEqual(Object.keys(next.tools).sort(), investigationTools);
   assert.ok(JSON.stringify(next.messages).includes(payload.ref), "the next model step can cite the actual tool result");
-  assert.ok(!JSON.stringify(next).includes(evidenceToken));
+  assert.ok(!JSON.stringify(next).includes(magazineToken));
   await host.dispatch("session", "model.request", { ...primary });
   await assert.rejects(host.dispatch("session", "model.request", { ...primary, kind: "generate" }));
   await assert.rejects(host.dispatch("session", "prompt", {
-    sessionID: id, messageID: "msg_dashboard_extra", delivery: "steer", prompt: { text: "Another prompt" },
+    sessionID: id, messageID: "msg_magazine_extra", delivery: "steer", prompt: { text: "Another prompt" },
   }));
 
   const foreground = await host.dispatch("session", "context", context(foregroundID, [user], operator.id));
   assert.deepEqual(Object.keys(foreground.tools).filter((tool) => investigationTools.includes(tool)), []);
   assert.ok(Object.hasOwn(foreground.tools, "read"));
-  async function inaccessible(pending, expectedCalls = 1) {
+  async function inaccessible(pending) {
     // Executors may throw or return a diagnostic, but never issue a ref or contact the authority.
     const output = await Promise.resolve(pending).catch(() => null);
     assert.doesNotMatch(JSON.stringify(output ?? null), /fixture-retrieved-reference/);
-    assert.ok(!JSON.stringify(output ?? null).includes(evidenceToken));
-    assert.equal(routed.length, expectedCalls);
+    assert.ok(!JSON.stringify(output ?? null).includes(magazineToken));
+    assert.equal(routed.length, 1);
   }
-  for (const tool of ["search_closed", "history", "edition", "check_draft"].map((name) => `wick_dashboard_${name}`)) {
-    await assert.rejects(host.dispatch("tool", "execute.before", { ...event, tool }), `${tool} is V2 only`);
+  for (const tool of ["history", "edition", "prior_edition"].map((name) => `wick_dashboard_${name}`)) {
+    assert.equal(host.tools.has(tool), false, `${tool} is retired`);
   }
   await inaccessible(invoke(foregroundID, operator.id));
   await inaccessible(invoke(foregroundID, agent));
@@ -872,25 +873,24 @@ test("Dashboard plugin exposes only run-bound investigative tools and keeps thei
   const stop = new AbortController();
   stop.abort();
   await inaccessible(invoke(id, agent, input, stop.signal));
-  const prior = await callDashboardTool(host, id, "wick_dashboard_prior_edition", {}, "call_legacy_prior");
-  assert.deepEqual(prior, { ref: "fixture-retrieved-reference", text: "Fixture retrieved content." },
-    "V1 still receives its prior edition as citable evidence");
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
-  await inaccessible(invoke(id, agent), 2);
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
+  await inaccessible(invoke(id, agent));
   assert.ok(host.sessions.has(foregroundID));
 });
 
-async function startDashboardToolTurn(host, id, text) {
+function magazineModelRequest(sessionID, agent) {
+  return { sessionID, agent, kind: "primary", model: defaultModel, headers: {}, baseURL: magazineProvider.endpoint };
+}
+
+async function startMagazineToolTurn(host, id, text) {
   const { agent } = host.sessions.get(id);
   await host.dispatch("session", "prompt", {
     sessionID: id, messageID: "msg_publication_prompt", delivery: "steer", prompt: { text },
   });
-  await host.dispatch("session", "model.request", {
-    sessionID: id, agent, kind: "primary", model: defaultModel, headers: {},
-  });
+  await host.dispatch("session", "model.request", magazineModelRequest(id, agent));
 }
 
-async function callDashboardTool(host, sessionID, tool, input, id, { mayDeny = false } = {}) {
+async function callMagazineTool(host, sessionID, tool, input, id, { mayDeny = false } = {}) {
   const { agent } = host.sessions.get(sessionID);
   const event = { sessionID, agent, tool, input, messageID: "msg_publication_step", id, codemode: false };
   const definition = host.tools.get(tool);
@@ -907,18 +907,15 @@ async function callDashboardTool(host, sessionID, tool, input, id, { mayDeny = f
   return JSON.parse(result.content);
 }
 
-const publicationToken = Buffer.alloc(32, 5).toString("base64url");
-async function openPublicationTurn(host, text = "Fixture V2 prompt.") {
-  const binding = await dashboardBinding(host);
-  const { sessionID: id } = await host.dashboard("open", {
-    ...dashboardInput(), binding, evidenceToken: publicationToken, publicationVersion: 2,
-  });
+async function openArticleTurn(host) {
+  const binding = await magazineBinding(host);
+  const { sessionID: id } = await host.magazine("open", magazineInput(binding));
   assert.match(id ?? "", /^ses_/);
-  await startDashboardToolTurn(host, id, text);
-  return id;
+  await startMagazineToolTurn(host, id, magazinePrompt);
+  return { id, binding };
 }
 
-function publicationContext(host, sessionID) {
+function articleContext(host, sessionID) {
   return {
     sessionID, agent: host.sessions.get(sessionID).agent, model: defaultModel, options: {},
     tools: { ...Object.fromEntries(host.tools), read: {}, execute: {} },
@@ -927,67 +924,29 @@ function publicationContext(host, sessionID) {
   };
 }
 
-test("Dashboard V2 routes closed search as evidence and replays only ephemeral history context", async (t) => {
+test("magazine article routes closed search as evidence without accepting caller paths", async (t) => {
   const search = "wick_dashboard_search_closed";
-  const history = "wick_dashboard_history";
-  const edition = "wick_dashboard_edition";
-  const prior = "wick_dashboard_prior_edition";
-  const draft = "wick_dashboard_check_draft";
-  const editionId = "d68e54c5-9561-4a76-b99a-fab982a803fb";
   const searchInput = { project: "alpha", query: "portable handoffs" };
   const found = { ref: "source-closed-fixture", excerpt: "Completed handoff work." };
-  const contexts = { [history]: editionId, [edition]: "Selected edition excerpt.", [prior]: "Prior edition excerpt." };
   const routed = [];
   const host = await mountPlugin(t, {
-    ...dashboardHost,
+    ...magazineHost,
     investigate(body) {
       routed.push(body);
-      if (body.tool === search) return found;
-      const extra = { ref: "source-history-must-not-leak", text: "FIXTURE_UNRELATED_RESULT", nested: { private: "FIXTURE_PRIVATE" } };
-      if (body.tool === edition && body.input.editionId !== editionId) return extra;
-      return { context: contexts[body.tool], ...extra };
+      return found;
     },
   });
-  const id = await openPublicationTurn(host);
-  const context = () => publicationContext(host, id);
-  const offered = await host.dispatch("session", "context", context());
-  assert.deepEqual(Object.keys(offered.tools).sort(), [...investigationTools, search, history, edition, draft].sort());
-  assert.deepEqual(offered.system, []);
-  assert.deepEqual(offered.messages, [{ role: "user", content: [{ type: "text", text: "Fixture V2 prompt." }] }]);
-
-  const scoped = [[search, searchInput], [history, {}], [edition, { editionId }], [prior, {}]];
-  for (const [tool, input] of scoped) {
-    const { additionalProperties, properties, required } = host.tools.get(tool).input;
-    assert.equal(additionalProperties, false, tool);
-    assert.deepEqual(Object.keys(properties).sort(), Object.keys(input).sort(), tool);
-    assert.deepEqual([...required].sort(), Object.keys(input).sort(), tool);
-  }
-  assert.deepEqual(await callDashboardTool(host, id, search, searchInput, "call_publication_search"), found);
-  for (const [tool, input] of scoped.slice(1)) {
-    assert.deepEqual(await callDashboardTool(host, id, tool, input, `call_${tool}`), { context: contexts[tool] });
-  }
-  const missingContext = { editionId: "27bb655b-ae69-43c6-92d1-343df4876f84" };
-  const unavailable = await callDashboardTool(host, id, edition, missingContext, "call_bad_history");
-  assert.equal(typeof unavailable.error, "string");
-  assert.deepEqual(Object.keys(unavailable), ["error"]);
-  const escaped = await callDashboardTool(host, id, search, { ...searchInput, root: host.repo },
+  const { id, binding } = await openArticleTurn(host);
+  const { additionalProperties, properties, required } = host.tools.get(search).input;
+  assert.equal(additionalProperties, false);
+  assert.deepEqual(Object.keys(properties).sort(), ["project", "query"]);
+  assert.deepEqual([...required].sort(), ["project", "query"]);
+  assert.deepEqual(await callMagazineTool(host, id, search, searchInput, "call_closed_search"), found);
+  const escaped = await callMagazineTool(host, id, search, { ...searchInput, root: host.repo },
     "call_unscoped_search", { mayDeny: true });
   if (escaped !== null) assert.equal(typeof escaped.error, "string");
-  assert.deepEqual(routed, [...scoped, [edition, missingContext]].map(([tool, input]) =>
-    ({ runId: dashboardRunID, evidenceToken: publicationToken, tool, input })));
-
-  const next = await host.dispatch("session", "context", context());
-  const results = next.messages.filter(({ role }) => role === "tool").flatMap(({ content }) => content);
-  assert.deepEqual(results.map(({ name, result }) => [name, JSON.parse(result.value)]), [
-    [search, found],
-    ...scoped.slice(1).map(([tool]) => [tool, { context: contexts[tool] }]),
-    [edition, unavailable],
-  ]);
-  assert.doesNotMatch(JSON.stringify(next.messages), /source-history-must-not-leak|FIXTURE_(?:UNRELATED_RESULT|PRIVATE|AMBIENT)/);
-  assert.ok(!JSON.stringify(next.messages).includes(publicationToken));
-  const compact = await host.dispatch("session", "compaction", context());
-  assert.deepEqual(compact.messages, offered.messages, "history context is not passed into auxiliary session hooks");
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(routed, [{ runId: magazineRunID, evidenceToken: magazineToken, tool: search, input: searchInput }]);
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
 });
 
 const draftTool = "wick_dashboard_check_draft";
@@ -998,23 +957,23 @@ const cleanDraft = () => ({
 
 for (const [label, rejectedText] of [
   ["preserves a bounded candidate as tool-call input", undefined],
-  ["does not retain a candidate containing the run capability", publicationToken],
+  ["does not retain a candidate containing the run capability", magazineToken],
   ["does not retain an oversized candidate", "FIXTURE_OVERSIZED_DRAFT ".repeat(4 * 1024)],
 ]) {
-  test(`Dashboard V2 draft replay ${label}`, async (t) => {
-    const host = await mountPlugin(t, dashboardHost);
-    const sessionID = await openPublicationTurn(host);
+  test(`magazine draft replay ${label}`, async (t) => {
+    const host = await mountPlugin(t, magazineHost);
+    const { id: sessionID, binding } = await openArticleTurn(host);
     const document = cleanDraft();
     if (rejectedText !== undefined) document.children[0].text = rejectedText;
     const input = { document };
     const call = { type: "tool-call", id: "call_replay_draft", name: draftTool, input: structuredClone(input) };
-    const diagnostics = await callDashboardTool(host, sessionID, draftTool, input, call.id);
+    const diagnostics = await callMagazineTool(host, sessionID, draftTool, input, call.id);
     assert.deepEqual(Object.keys(diagnostics), ["diagnostics"]);
     assert.ok(Array.isArray(diagnostics.diagnostics));
     if (rejectedText === undefined) assert.deepEqual(diagnostics, { diagnostics: [] });
     else assert.ok(diagnostics.diagnostics.length > 0);
 
-    const context = publicationContext(host, sessionID);
+    const context = articleContext(host, sessionID);
     const forgedResult = "FIXTURE_FORGED_DRAFT_RESULT";
     context.messages.push(
       { role: "assistant", content: [structuredClone(call)] },
@@ -1034,22 +993,25 @@ for (const [label, rejectedText] of [
     if (rejectedText === undefined) {
       assert.deepEqual(parts("assistant"), [call], "the next step needs the submitted draft as assistant tool-call input");
     } else {
-      const marker = rejectedText === publicationToken ? publicationToken : "FIXTURE_OVERSIZED_DRAFT";
+      const marker = rejectedText === magazineToken ? magazineToken : "FIXTURE_OVERSIZED_DRAFT";
       assert.equal(JSON.stringify(next.messages).includes(marker), false, "the rejected candidate must not be retained");
       assert.ok(parts("assistant").every((part) => part.id !== call.id || part.input?.document?.children === undefined),
         "a rejected call may retain diagnostics but not the draft tree");
     }
-    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+    assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   });
 }
 
 for (const extra of [0, 1]) {
   const label = extra === 0 ? "retains exactly 64 KiB" : "rejects one byte over 64 KiB";
-  test(`Dashboard V2 draft byte boundary ${label}`, async (t) => {
-    const evidence = { projects: [{ project: "alpha" }], issues: [], series: [] };
+  test(`magazine draft byte boundary ${label}`, async (t) => {
+    const tool = "wick_dashboard_read";
+    const ref = "source-figure-fixture";
+    const found = { ref, excerpt: "Café routes meet in a grid." };
+    const evidence = { projects: [], issues: [], series: [], sources: { [ref]: { tool, project: "alpha", excerpt: "" } } };
     const figure = {
       type: "figure", caption: "Café routes meet in a grid.", alt: "Lines connect points on a grid.",
-      refs: ["alpha"], width: 9, height: 9,
+      refs: [ref], width: 9, height: 9,
       marks: Array.from({ length: 32 }, (_, line) => ({
         type: "polyline", stroke: "#777777",
         // Single-digit coordinates make charging non-serialized array indices observable.
@@ -1066,11 +1028,13 @@ for (const extra of [0, 1]) {
     if (extra === 0) assert.equal(validate(), document, "the publication validator admits the exact byte limit");
     else assert.throws(validate, /invalid dashboard document/i);
 
-    const host = await mountPlugin(t, dashboardHost);
-    const sessionID = await openPublicationTurn(host, `Fixture V2 prompt.${dashboardSnapshotHeading}${JSON.stringify(evidence)}`);
+    const host = await mountPlugin(t, { ...magazineHost, investigate: () => found });
+    const { id: sessionID, binding } = await openArticleTurn(host);
+    assert.deepEqual(await callMagazineTool(host, sessionID, tool, { project: "alpha", path: "grid.txt" },
+      "call_figure_evidence"), found);
     const id = "call_draft_byte_boundary";
-    const result = await callDashboardTool(host, sessionID, draftTool, { document }, id);
-    const next = await host.dispatch("session", "context", publicationContext(host, sessionID));
+    const result = await callMagazineTool(host, sessionID, draftTool, { document }, id);
+    const next = await host.dispatch("session", "context", articleContext(host, sessionID));
     const call = next.messages.filter(({ role }) => role === "assistant")
       .flatMap(({ content }) => content).find((part) => part.id === id);
     assert.deepEqual(Object.keys(result), ["diagnostics"]);
@@ -1082,17 +1046,17 @@ for (const extra of [0, 1]) {
       assert.equal(call?.input?.document?.children, undefined, "the guard must not retain the oversized draft");
       assert.ok(Array.isArray(result.diagnostics) && result.diagnostics.length > 0);
     }
-    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+    assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   });
 }
 
-test("Dashboard V2 checks one draft locally and returns only bounded diagnostics", async (t) => {
+test("magazine article checks one draft locally and returns only bounded diagnostics", async (t) => {
   const routed = [];
   const host = await mountPlugin(t, {
-    ...dashboardHost,
+    ...magazineHost,
     investigate(body) { routed.push(body); return {}; },
   });
-  const id = await openPublicationTurn(host);
+  const { id, binding } = await openArticleTurn(host);
   const { additionalProperties, properties, required } = host.tools.get(draftTool).input;
   assert.equal(additionalProperties, false);
   assert.deepEqual(Object.keys(properties), ["document"]);
@@ -1101,120 +1065,56 @@ test("Dashboard V2 checks one draft locally and returns only bounded diagnostics
   const marker = "FIXTURE_DRAFT_MUST_NOT_BE_ECHOED";
   const document = cleanDraft();
   document.children[0] = { type: "text", role: "fact", text: marker, refs: [] };
-  const checked = await callDashboardTool(host, id, draftTool, { document }, "call_invalid_draft");
+  const checked = await callMagazineTool(host, id, draftTool, { document }, "call_invalid_draft");
   assert.deepEqual(Object.keys(checked), ["diagnostics"]);
   assert.ok(Array.isArray(checked.diagnostics) && checked.diagnostics.length > 0);
   assert.ok(checked.diagnostics.every((code) => typeof code === "string" && /^[a-z][a-z0-9_:-]*$/i.test(code)));
   assert.ok(Buffer.byteLength(JSON.stringify(checked)) <= 1024, "draft diagnostics must be compact");
   assert.ok(!JSON.stringify(checked).includes(marker));
 
-  const repeated = await callDashboardTool(host, id, draftTool, { document: cleanDraft() },
+  const repeated = await callMagazineTool(host, id, draftTool, { document: cleanDraft() },
     "call_second_draft", { mayDeny: true });
   if (repeated !== null) {
     assert.equal(typeof repeated.error, "string", "a fresh tool-call ID does not renew draft checking");
     assert.deepEqual(Object.keys(repeated), ["error"]);
   }
   assert.deepEqual(routed, [], "draft checking must not contact the evidence authority");
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
-});
-
-test("Dashboard V2 rejects an invalid final answer after a clean local draft check", async (t) => {
-  const routed = [];
-  const host = await mountPlugin(t, {
-    ...dashboardHost,
-    investigate(body) { routed.push(body); return {}; },
-  });
-  const checked = cleanDraft();
-  const invalidFinal = cleanDraft();
-  invalidFinal.children[0].role = "fact";
-  const prompts = [];
-  let diagnostics;
-  let readFinal = false;
-  const runner = createWickOpenCodeRunner({
-    discover: async () => endpoint,
-    headers: async () => headers,
-    makeClient: async () => ({
-      rpc(contract) {
-        assert.equal(contract.id, "waystation-wick-dashboard");
-        return {
-          open(input) {
-            assert.equal(input.publicationVersion, 2);
-            return host.dashboard("open", input);
-          },
-          cancel: (input) => host.dashboard("cancel", input),
-        };
-      },
-      session: {
-        async prompt({ sessionID: id, text }) {
-          prompts.push(text);
-          await startDashboardToolTurn(host, id, text);
-        },
-      },
-      experimental: { session: {
-        async wait({ sessionID: id }) {
-          diagnostics = await callDashboardTool(host, id, draftTool, { document: checked }, "call_clean_draft");
-          await host.dispatch("session", "model.request", {
-            sessionID: id, agent: host.sessions.get(id).agent, kind: "primary", model: defaultModel, headers: {},
-          });
-        },
-      } },
-      message: {
-        async list({ type }) {
-          if (type === "idle") return { data: [{ outcome: "succeeded" }] };
-          assert.equal(type, "assistant");
-          readFinal = true;
-          return { data: [{
-            time: { completed: 1 }, finish: "stop", content: [{ type: "text", text: JSON.stringify(invalidFinal) }],
-          }] };
-        },
-      },
-    }),
-  });
-  await assert.rejects(runner({
-    dashboardDirectory: host.neutral, runId: dashboardRunID, deadline: dashboardInput().deadline,
-    evidenceToken: publicationToken, publicationVersion: 2, evidence: { projects: [], issues: [], series: [] },
-  }), /document|reference|citation/i);
-  assert.deepEqual(diagnostics, { diagnostics: [] }, "the checked candidate was valid");
-  assert.equal(readFinal, true, "failure came after the normal guarded turn produced its final answer");
-  assert.equal(prompts.length, 1, "draft checking did not submit a second prompt");
-  assert.match(prompts[0], /\binspir\w*\b[\s\S]*?\bsurpris\w*\b[\s\S]*?\binform\w*\b[\s\S]*?\bcelebrat\w*\b/i);
-  assert.doesNotMatch(prompts[0], /80%|20%|frame possibilities as questions/i);
-  assert.deepEqual(routed, []);
-  assert.equal(host.removed.length, 1, "the invalid final answer still closes its guarded session");
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
 });
 
 for (const [label, options] of [
   ["no neutral directory is configured", { neutralHost: true }],
-  ["the plugin is running in a different directory", { dashboardConfigured: true }],
-  ["the host is a workspace", { ...dashboardHost, workspaceID: "fixture-workspace" }],
-  ["the configured directory is a Git repository root", { ...dashboardHost, neutralGit: "root" }],
-  ["the configured directory is below a Git repository root", { ...dashboardHost, neutralGit: "ancestor" }],
-  ["the host has no provider.get API", { ...dashboardHost, missingModelLookup: "provider.get" }],
-  ["the host has no model.list API", { ...dashboardHost, missingModelLookup: "model.list" }],
+  ["the plugin is running in a different directory", { magazineConfigured: true }],
+  ["the host is a workspace", { ...magazineHost, workspaceID: "fixture-workspace" }],
+  ["the configured directory is a Git repository root", { ...magazineHost, neutralGit: "root" }],
+  ["the configured directory is below a Git repository root", { ...magazineHost, neutralGit: "ancestor" }],
+  ["the host has no provider.get API", { ...magazineHost, missingModelLookup: "provider.get" }],
+  ["the host has no model.list API", { ...magazineHost, missingModelLookup: "model.list" }],
 ]) {
-  test(`Dashboard host refuses admission when ${label}`, async (t) => {
+  test(`magazine host refuses admission when ${label}`, async (t) => {
     const host = await mountPlugin(t, options);
-    const result = await host.dashboard("open", dashboardInput());
+    const identity = await host.magazine("identity", {});
+    const result = await host.magazine("open", magazineInput(identity?.binding ?? magazineRunID));
     assert.equal(result?.sessionID, undefined);
     assert.deepEqual(host.created, []);
   });
 }
 
 for (const level of ["provider", "model", "variant"]) {
-  test(`Dashboard host refuses an unsafe ${level} body overlay added after admission`, async (t) => {
-    const host = await mountPlugin(t, dashboardHost);
-    const issued = await host.dashboard("open", dashboardInput());
+  test(`magazine host refuses an unsafe ${level} body overlay added after admission`, async (t) => {
+    const host = await mountPlugin(t, magazineHost);
+    const binding = await magazineBinding(host);
+    const issued = await host.magazine("open", magazineInput(binding));
     assert.match(issued?.sessionID ?? "", /^ses_/, "admission must succeed with clean model configuration");
     const { agent } = host.sessions.get(issued.sessionID);
     await host.dispatch("session", "prompt", {
-      sessionID: issued.sessionID, messageID: "msg_fixture_dashboard", delivery: "steer",
-      prompt: { text: "Fixture snapshot only" },
+      sessionID: issued.sessionID, messageID: "msg_fixture_magazine", delivery: "steer",
+      prompt: { text: magazinePrompt },
     });
     host.setBodyOverlay(level);
-    await assert.rejects(host.dispatch("session", "model.request", {
-      sessionID: issued.sessionID, agent, kind: "primary", model: defaultModel, headers: {},
-    }), /\bbody\b.*\b(?:overlays?|overrides?)\b|\b(?:overlays?|overrides?)\b.*\bbody\b/i);
-    assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+    await assert.rejects(host.dispatch("session", "model.request", magazineModelRequest(issued.sessionID, agent)),
+      /\bbody\b.*\b(?:overlays?|overrides?)\b|\b(?:overlays?|overrides?)\b.*\bbody\b/i);
+    assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
     assert.deepEqual(host.removed, [issued.sessionID]);
   });
 }
@@ -1223,9 +1123,9 @@ for (const [label, returnedSession] of [
   ["directory", (_session, projectLocation) => ({ location: { directory: projectLocation.directory } })],
   ["project ID", (_session, projectLocation) => ({ projectID: projectLocation.project.id })],
 ]) {
-  test(`Dashboard host removes a session returned by OpenCode with the wrong ${label}`, async (t) => {
-    const host = await mountPlugin(t, { ...dashboardHost, returnedSession });
-    const result = await host.dashboard("open", dashboardInput());
+  test(`magazine host removes a session returned by OpenCode with the wrong ${label}`, async (t) => {
+    const host = await mountPlugin(t, { ...magazineHost, returnedSession });
+    const result = await host.magazine("open", magazineInput(await magazineBinding(host)));
     assert.equal(result?.sessionID, undefined);
     assert.equal(host.created.length, 1, "exercise the host returning an unexpected identity after creation");
     assert.deepEqual(host.removed, [sessionID]);
@@ -1234,18 +1134,19 @@ for (const [label, returnedSession] of [
   });
 }
 
-test("Dashboard host rejects expired opens and cleans up at the original deadline without its caller", async (t) => {
-  const host = await mountPlugin(t, dashboardHost);
+test("magazine host rejects expired opens and cleans up at the original deadline without its caller", async (t) => {
+  const host = await mountPlugin(t, magazineHost);
+  const binding = await magazineBinding(host);
   const now = Date.UTC(2026, 11, 13);
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  const expired = await host.dashboard("open", {
-    ...dashboardInput(now), runID: "516a5ffa-ddec-4a46-a24a-14161e702f69",
-  });
+  const expired = await host.magazine("open", magazineInput(binding, {
+    deadline: now, runID: "516a5ffa-ddec-4a46-a24a-14161e702f69",
+  }));
   assert.equal(expired?.sessionID, undefined);
   assert.deepEqual(host.created, []);
 
   // There is deliberately no close, cancellation, or caller activity before expiry.
-  const issued = await host.dashboard("open", dashboardInput(now + 1200));
+  const issued = await host.magazine("open", magazineInput(binding, { deadline: now + 1200 }));
   assert.match(issued?.sessionID ?? "", /^ses_/);
   const session = host.sessions.get(issued.sessionID);
   assert.ok(session);
@@ -1259,15 +1160,16 @@ test("Dashboard host rejects expired opens and cleans up at the original deadlin
   assert.equal(host.sessions.has(issued.sessionID), false);
   assert.equal(host.selectAgent(session), undefined);
   assert.ok(host.sessions.has(foregroundID));
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
 });
 
-test("Dashboard host does not grant a fresh lease if session creation crosses the deadline", async (t) => {
+test("magazine host does not grant a fresh lease if session creation crosses the deadline", async (t) => {
   const create = Promise.withResolvers();
-  const host = await mountPlugin(t, { ...dashboardHost, beforeCreate: () => create.promise });
+  const host = await mountPlugin(t, { ...magazineHost, beforeCreate: () => create.promise });
+  const binding = await magazineBinding(host);
   const now = Date.UTC(2026, 11, 13);
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  const opening = host.dashboard("open", dashboardInput(now + 1000));
+  const opening = host.magazine("open", magazineInput(binding, { deadline: now + 1000 }));
   try {
     await setImmediate();
     assert.equal(host.created.length, 1, "session creation must be in flight before advancing time");
@@ -1280,25 +1182,27 @@ test("Dashboard host does not grant a fresh lease if session creation crosses th
   assert.equal(host.sessions.has(sessionID), false);
 });
 
-test("Dashboard host cancellation before admission fences a late open by run ID", async (t) => {
-  const host = await mountPlugin(t, dashboardHost);
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {}, "cancel can confirm an unseen run");
-  const late = await host.dashboard("open", dashboardInput());
+test("magazine host cancellation before admission fences a late open by run ID", async (t) => {
+  const host = await mountPlugin(t, magazineHost);
+  const binding = await magazineBinding(host);
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {}, "cancel can confirm an unseen run");
+  const late = await host.magazine("open", magazineInput(binding));
   assert.equal(late?.sessionID, undefined);
   assert.deepEqual(host.created, [], "the tombstone must fence late admission even with a future deadline");
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
 });
 
-test("Dashboard host cancellation fences an in-flight open and never confirms before cleanup", async (t) => {
+test("magazine host cancellation fences an in-flight open and never confirms before cleanup", async (t) => {
   const create = Promise.withResolvers();
-  const host = await mountPlugin(t, { ...dashboardHost, beforeCreate: () => create.promise });
-  const opening = host.dashboard("open", dashboardInput());
+  const host = await mountPlugin(t, { ...magazineHost, beforeCreate: () => create.promise });
+  const binding = await magazineBinding(host);
+  const opening = host.magazine("open", magazineInput(binding));
   let cancelling;
   let confirmation;
   try {
     await setImmediate();
     assert.equal(host.created.length, 1, "create must be in flight when cancellation arrives");
-    cancelling = host.dashboard("cancel", dashboardCancel).then((result) => { confirmation = result; });
+    cancelling = host.magazine("cancel", magazineCancel(binding)).then((result) => { confirmation = result; });
     await setImmediate();
     assert.notDeepEqual(confirmation, {}, "cleanup is not confirmed while OpenCode can still create the session");
   } finally {
@@ -1307,31 +1211,32 @@ test("Dashboard host cancellation fences an in-flight open and never confirms be
   assert.equal((await opening)?.sessionID, undefined, "an in-flight cancellation must not issue a promptable session");
   await cancelling;
   assert.deepEqual(host.removed, [sessionID]);
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
-  assert.equal((await host.dashboard("open", dashboardInput()))?.sessionID, undefined);
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
+  assert.equal((await host.magazine("open", magazineInput(binding)))?.sessionID, undefined);
   assert.equal(host.created.length, 1);
 });
 
-test("Dashboard host cannot confirm cancellation after failed removal until cleanup is retried", async (t) => {
+test("magazine host cannot confirm cancellation after failed removal until cleanup is retried", async (t) => {
   let unavailable = true;
   const host = await mountPlugin(t, {
-    ...dashboardHost,
+    ...magazineHost,
     beforeRemove() {
       if (unavailable) throw new Error("Fixture OpenCode removal unavailable");
     },
   });
-  const issued = await host.dashboard("open", dashboardInput());
+  const binding = await magazineBinding(host);
+  const issued = await host.magazine("open", magazineInput(binding));
   assert.match(issued?.sessionID ?? "", /^ses_/);
   try {
-    assert.equal((await host.dashboard("cancel", dashboardCancel))?.fixtureError, "guard_unavailable");
+    assert.equal((await host.magazine("cancel", magazineCancel(binding)))?.fixtureError, "guard_unavailable");
     assert.ok(host.sessions.has(issued.sessionID));
-    assert.equal((await host.dashboard("open", dashboardInput()))?.sessionID, undefined);
+    assert.equal((await host.magazine("open", magazineInput(binding)))?.sessionID, undefined);
     assert.equal(host.created.length, 1);
   } finally {
     unavailable = false;
   }
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
-  assert.deepEqual(await host.dashboard("cancel", dashboardCancel), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
+  assert.deepEqual(await host.magazine("cancel", magazineCancel(binding)), {});
   assert.deepEqual(host.removed, [issued.sessionID]);
   assert.ok(host.sessions.has(foregroundID));
 });

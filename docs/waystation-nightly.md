@@ -8,27 +8,32 @@ require separate approval.
 
 The job uses an explicit `WAYSTATION_STORE`, the top-level `data/` directory
 of the authority checkout. Leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET`
-unset. Explicit service mode is refused before the job takes a lock or
-recovers any state. The job commits changes to `data/` on the current
-branch, preserves unrelated staged files, and pushes the resulting commit
-to `origin/master`. With no changes it skips the commit, but still pushes.
+unset. The job refuses service mode before taking a lock. It commits changes
+to `data/` on the current branch, excluding the retired `data/dashboard/`
+archive. It preserves unrelated staged files and pushes the resulting
+commit to `origin/master`. With no changes it skips the commit, but still pushes.
 If a push fails, the local commit remains for the next run. It does not
-force-push. The local snapshot coordinates with Waystation and dashboard
-writers; the push happens after both locks are released.
+force-push. The local snapshot uses the canonical store lock to coordinate
+with Waystation writers. The push happens after the lock is released.
 
-The job recovers interrupted dashboard publications before staging and
-requires every store integrity check to pass. Use a full checkout with a
-committed, trackable `data/issued-ids.md` and intact store metadata. Git must
-also accept the issue, project, knowledge, dashboard, and other durable
-records. Keep the normal ignore rules for local runtime files. A failed or
+Previously committed archive history remains in Git. Local and staged legacy
+files stay untouched and are not included in new backup commits, so orphaned
+evidence is not picked up by the job. The job does not automatically recover
+or delete archive data.
+
+The job requires every store integrity check to pass before staging. Use a
+full checkout with a committed, trackable `data/issued-ids.md` and intact
+store metadata. Git must also accept the issue, project, knowledge, and
+other durable records. Keep the normal ignore rules for local runtime files. A failed or
 incomplete check stops the job before any staging or push. Logs name the
 failed operation without printing private Git or recovery details. Run
 `waystation doctor` privately for store diagnostics, and keep any recovery
 journal until the failure is understood.
 
 For an ignore failure, inspect `git ls-files --others --ignored
---exclude-standard -- data` privately in the store checkout. Correct rules
-that hide durable records; do not force-add ignored files.
+--exclude-standard -- data ':(top,exclude)data/dashboard'` privately in the
+store checkout. Correct rules that hide durable records; do not force-add
+ignored files.
 
 ## Before applying the upgrade
 
@@ -38,7 +43,7 @@ that hide durable records; do not force-add ignored files.
    checkout, current branch, local commit identity, and the configured `origin`
    and its push access. Run `node "$release/app/bin/waystation.mjs" doctor` privately with
    `WAYSTATION_STORE` set to the absolute store path. Confirm the remote is
-   private before pushing archived dashboard evidence.
+   approved for the data and history it will receive.
 2. On the authority as the service user, inspect `systemctl --user cat
    waystation-backup.timer waystation-backup.service`. Preserve the original
    service and any drop-ins for recovery. Stop the timer with
@@ -63,11 +68,8 @@ that hide durable records; do not force-add ignored files.
 5. Only after that verification, remove the old package dependency through
    the separately authorized upgrade. If the host has a legacy
    `activation.backupCli` setting, review the launcher's removal in the
-   installer plan. Keep the old daemon active for installer preflight and
-   keep the dashboard archive local-only through the upgrade. Activation
-   can restart the old daemon on failure. Only after verifying the
-   compatible daemon should you separately approve any opt-in to tracking
-   through the [dashboard migration runbook](waystation-dashboard-migration.md).
+   installer plan. Keep the old daemon active for installer preflight.
+   Activation can restart the old daemon on failure.
 
 If cutover fails **before** removing the old launcher, stop the timer,
 restore the saved service settings, reload the user manager and verify

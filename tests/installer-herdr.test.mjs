@@ -20,12 +20,14 @@ const modFiles = {
     "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
-    "icons/wick-dashboard.svg",
+    "icons/book-open.svg",
   ],
   "wick-dashboard": [],
 };
 const wickModule = "mods/waystation-creations/wick-sidebar.js";
-const dashboardFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
+const wickModFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
+const wickIcon = "mods/waystation-creations/icons/book-open.svg";
+const oldWickIcon = "mods/waystation-creations/icons/wick-dashboard.svg";
 const stockFiles = [
   "settings.json", "layouts/main.json", "layouts/.state/waystation.json",
   "mods/sheet-side/main.js", "mods/waystation-creations/local-note.txt", "sounds/notification.wav",
@@ -120,8 +122,9 @@ function fixture(t) {
 
   function installed(layout, { legacyMods = false } = {}) {
     for (const [path, bytes] of managed) {
-      if (!legacyMods || !dashboardFiles.includes(path)) write(target(path), bytes);
+      if (!legacyMods || ![...wickModFiles, wickIcon].includes(path)) write(target(path), bytes);
     }
+    if (legacyMods) write(target(oldWickIcon), "<svg/>\n");
     for (const path of stockFiles) write(target(path), `Keep local contents: ${path}\n`);
     write(target(layoutPath), json(layout));
   }
@@ -202,7 +205,7 @@ test("migrates a legacy flat layout and client together, preserving unrelated lo
   const waystationService = { ...f.waystationService, project: "fixture" };
   const changes = f.plan({ waystationService });
   assert.deepEqual(changes.map(({ path }) => path).sort(),
-    [layoutPath, wickModule, ...dashboardFiles].map(f.target).sort());
+    [layoutPath, wickModule, wickIcon, ...wickModFiles].map(f.target).sort());
   const layout = changes.find(({ path }) => path === f.target(layoutPath));
   assert.deepEqual(bytes(layout.before), Buffer.from(json(live)));
   const expected = structuredClone(live);
@@ -217,7 +220,7 @@ test("migrates a legacy flat layout and client together, preserving unrelated lo
   const mod = changes.find(({ path }) => path === f.target(wickModule));
   assert.deepEqual(bytes(mod.before), oldModule);
   assert.deepEqual(bytes(mod.after), readFileSync(f.source(wickModule)));
-  for (const file of dashboardFiles) {
+  for (const file of [wickIcon, ...wickModFiles]) {
     const change = changes.find(({ path }) => path === f.target(file));
     assert.equal(change.before, null);
     assert.deepEqual(bytes(change.after), readFileSync(f.source(file)));

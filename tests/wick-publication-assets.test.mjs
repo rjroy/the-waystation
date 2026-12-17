@@ -5,7 +5,9 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { serviceDashboard } from "../src/service-client.mjs";
+import { serviceMagazine } from "../src/service-client.mjs";
+import { magazineAddress, sealMagazinePage } from "./herdr-wick-magazine-fixtures.mjs";
+import { evidence, sourceId } from "./herdr-wick-publication-fixtures.mjs";
 import { startHttpsFixture } from "./https-fixture.mjs";
 
 const adapter = fileURLToPath(new URL("../bin/waystation-herdr.mjs", import.meta.url));
@@ -19,27 +21,22 @@ const alt = "Fixture text equivalent stays native.";
 const fill = "#125abc";
 const assetName = /^wick-assets\/[0-9a-f]{64}\.svg(?![\s\S])/;
 
-function editionResponse(scope = alpha, { count = 1, color = fill, id = editionId } = {}) {
-  const capturedAt = Date.parse("2024-02-29T12:00:00Z");
-  return {
+function pageResponse(scope = alpha, { count = 1, color = fill, pageId = "diagram" } = {}) {
+  return sealMagazinePage({
     scope,
-    edition: {
-      id, scope, capturedAt, publishedAt: capturedAt + 1_000,
-      document: {
-        version: 2,
-        children: Array.from({ length: count }, (_, index) => ({
-          type: "figure", caption, alt, refs: ["alpha-1"], width: 80, height: 40,
-          marks: [{ type: "rect", x: index + 1, y: 2, width: 10, height: 7, fill: color }],
-        })),
-      },
-      evidence: {
-        projects: [{ project: "alpha" }],
-        issues: [{ id: "alpha-1", project: "alpha" }],
-        series: [],
-      },
+    editionId, storyId: "field-notes", pageId,
+    document: {
+      version: 2,
+      children: Array.from({ length: count }, (_, index) => ({
+        type: "figure", caption, alt, refs: [sourceId], width: 80, height: 40,
+        marks: [{ type: "rect", x: index + 1, y: 2, width: 10, height: 7, fill: color }],
+      })),
     },
-  };
+    evidence,
+  });
 }
+
+const address = magazineAddress(pageResponse());
 
 async function fixture(t, { defaultProfile = false, useXdgConfig = !defaultProfile } = {}) {
   const cwd = await mkdtemp("/tmp/opencode/ws-wick-assets-");
@@ -57,7 +54,7 @@ async function fixture(t, { defaultProfile = false, useXdgConfig = !defaultProfi
   const xdgConfigHome = join(cwd, "config");
   await mkdir(appHome, { recursive: true, mode: 0o700 });
   const requests = [];
-  let response = { body: editionResponse() };
+  let response = { body: pageResponse() };
   const { url, caFile } = await startHttpsFixture({ after: (close) => disposers.push(close) }, cwd, {
     async handler(req, res) {
       const chunks = [];
@@ -73,9 +70,9 @@ async function fixture(t, { defaultProfile = false, useXdgConfig = !defaultProfi
   });
 
   async function invoke(action, {
-    project = alpha.project, params = { editionId }, root = defaultProfile ? undefined : appHome,
+    project = alpha.project, params = address, root = defaultProfile ? undefined : appHome,
   } = {}) {
-    const request = { url, project: project ?? undefined, operation: `dashboard.${action}`, params };
+    const request = { url, project: project ?? undefined, operation: `magazine.${action}`, params };
     const env = {
       PATH: process.env.PATH, HOME: cwd,
       ...(useXdgConfig ? { XDG_CONFIG_HOME: xdgConfigHome } : {}),
@@ -106,13 +103,13 @@ async function fixture(t, { defaultProfile = false, useXdgConfig = !defaultProfi
   };
 }
 
-const lookup = (project = alpha.project, id = editionId) => ({
+const lookup = (project = alpha.project, params = address) => ({
   method: "POST",
-  path: "/v1/wick/dashboard/edition",
-  body: { editionId: id, ...(project === null ? {} : { project }) },
+  path: "/v1/wick/magazine/page",
+  body: { ...params, ...(project === null ? {} : { project }) },
 });
 
-function assets(reply, scope, count, id = editionId) {
+function assets(reply, scope, count, params = address) {
   assert.equal(reply?.ok, true, JSON.stringify(reply));
   const mappings = reply.result?.assets;
   assert.ok(Array.isArray(mappings), "expected a batch of asset mappings");
@@ -120,7 +117,7 @@ function assets(reply, scope, count, id = editionId) {
   const paths = mappings.map(({ path }) => path);
   for (const path of paths) assert.match(path, assetName);
   assert.deepEqual(reply, {
-    ok: true, result: { scope, editionId: id, releasable: true, assets: paths.map((path, index) => ({ index, path })) },
+    ok: true, result: { scope, ...params, releasable: true, assets: paths.map((path, index) => ({ index, path })) },
   });
   return paths;
 }
@@ -130,7 +127,7 @@ function denied(reply) {
   assert.deepEqual(Object.keys(reply).sort(), ["error", "ok"]);
   assert.match(reply.error?.code ?? "", /\S/);
   assert.match(reply.error?.message ?? "", /\S/);
-  assert.ok(!JSON.stringify(reply).includes(caption), "failure exposed edition content");
+  assert.ok(!JSON.stringify(reply).includes(caption), "failure exposed page content");
 }
 
 async function assertAsset(f, path, { x = 1, color = fill } = {}) {
@@ -181,16 +178,18 @@ test("graphics prefers XDG_CONFIG_HOME over HOME and honors an explicit HERDR_AP
     assert.deepEqual(await readdir(f.appHome), [], "the HOME profile must remain untouched");
 
     const color = "#af2301";
-    f.replyWith({ body: editionResponse(alpha, { color }) });
-    const [overridden] = assets(await f.graphics({ root: f.appHome }), alpha, 1);
+    const changed = pageResponse(alpha, { color });
+    const params = magazineAddress(changed);
+    f.replyWith({ body: changed });
+    const [overridden] = assets(await f.graphics({ root: f.appHome, params }), alpha, 1, params);
     await assertAsset(f, overridden, { color });
     assert.deepEqual(await cacheEntries(f), [basename(overridden)]);
     assert.deepEqual(await cacheEntries(xdgProfile), [basename(path)]);
-    assert.deepEqual(f.requests, [lookup(), lookup()]);
+    assert.deepEqual(f.requests, [lookup(), lookup(alpha.project, params)]);
   });
 
 for (const [action, params] of [
-  ["releaseGraphics", { editionId }],
+  ["releaseGraphics", address],
   ["sweepGraphics", { startup: true }],
 ]) {
   test(`${action} cleans the default Herdr profile when HERDR_APP_HOME is unset`, { timeout: 30_000 }, async (t) => {
@@ -211,7 +210,7 @@ test("invalid explicit roots do not fall back to the default Herdr profile", { t
     denied(await f.graphics({ root }));
   }
   assert.deepEqual(await readdir(f.appHome), []);
-  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.requests, [lookup(), lookup(), lookup()]);
 });
 
 test("graphics writes private SVGs with different names for changed geometry and scope", { timeout: 25_000 }, async (t) => {
@@ -224,84 +223,93 @@ test("graphics writes private SVGs with different names for changed geometry and
   assert.equal(directory.mode & 0o077, 0, "asset directory must be private");
 
   const color = "#af2301";
-  f.replyWith({ body: editionResponse(alpha, { color }) });
-  const [changed] = assets(await f.graphics(), alpha, 1);
+  const changedPage = pageResponse(alpha, { color });
+  const params = magazineAddress(changedPage);
+  f.replyWith({ body: changedPage });
+  const [changed] = assets(await f.graphics({ params }), alpha, 1, params);
   assert.notEqual(changed, first);
   const after = await assertAsset(f, changed, { color });
   assert.notEqual(after, before);
 
-  f.replyWith({ body: editionResponse(portfolio, { color }) });
-  const [otherScope] = assets(await f.graphics({ project: null }), portfolio, 1);
+  f.replyWith({ body: pageResponse(portfolio, { color }) });
+  const [otherScope] = assets(await f.graphics({ project: null, params }), portfolio, 1, params);
   assert.notEqual(otherScope, changed);
   assert.notEqual(otherScope, first);
   await assertAsset(f, otherScope, { color });
-  assert.deepEqual(f.requests, [lookup(), lookup(), lookup(null)]);
+  assert.deepEqual(f.requests, [lookup(), lookup(alpha.project, params), lookup(null, params)]);
 });
 
 test("a cold or warm 16-figure batch makes one exact lookup and a warm cache cannot bypass denial",
   { timeout: 35_000 }, async (t) => {
     const f = await fixture(t);
-    f.replyWith({ body: editionResponse(alpha, { count: 16 }) });
-    const cold = assets(await f.graphics(), alpha, 16);
-    assert.deepEqual(f.requests, [lookup()]);
+    const body = pageResponse(alpha, { count: 16 });
+    const params = magazineAddress(body);
+    const read = lookup(alpha.project, params);
+    f.replyWith({ body });
+    const cold = assets(await f.graphics({ params }), alpha, 16, params);
+    assert.deepEqual(f.requests, [read]);
     assert.equal(new Set(cold).size, 16);
     await Promise.all(cold.map((path, index) => assertAsset(f, path, { x: index + 1 })));
     assert.deepEqual(await cacheEntries(f), cold.map((path) => basename(path)).sort(), "no temporary files remain");
 
-    assert.deepEqual(assets(await f.graphics(), alpha, 16), cold);
-    assert.deepEqual(f.requests, [lookup(), lookup()]);
+    assert.deepEqual(assets(await f.graphics({ params }), alpha, 16, params), cold);
+    assert.deepEqual(f.requests, [read, read]);
 
     f.replyWith({ status: 403, body: { error: "project_unavailable" } });
-    denied(await f.graphics());
-    assert.deepEqual(f.requests, [lookup(), lookup(), lookup()]);
+    denied(await f.graphics({ params }));
+    assert.deepEqual(f.requests, [read, read, read]);
 
-    f.replyWith({ body: editionResponse(alpha, { id: otherEditionId }) });
-    denied(await f.graphics());
-    assert.deepEqual(f.requests, [lookup(), lookup(), lookup(), lookup()]);
+    f.replyWith({ body: { ...body, editionId: otherEditionId } });
+    denied(await f.graphics({ params }));
+    assert.deepEqual(f.requests, [read, read, read, read]);
   });
 
-test("an exact-edition 404 evicts the previously cached graphics", { timeout: 25_000 }, async (t) => {
+test("an exact-page 404 evicts the previously cached graphics", { timeout: 25_000 }, async (t) => {
   const f = await fixture(t);
-  f.replyWith({ body: editionResponse(alpha, { count: 2 }) });
-  const cached = assets(await f.graphics(), alpha, 2);
+  const body = pageResponse(alpha, { count: 2 });
+  const params = magazineAddress(body);
+  f.replyWith({ body });
+  const cached = assets(await f.graphics({ params }), alpha, 2, params);
   await Promise.all(cached.map((path, index) => assertAsset(f, path, { x: index + 1 })));
 
   f.replyWith({ status: 404, body: { error: "edition_unavailable" } });
-  denied(await f.graphics());
-  assert.deepEqual(f.requests, [lookup(), lookup()]);
+  denied(await f.graphics({ params }));
+  assert.deepEqual(f.requests, [lookup(alpha.project, params), lookup(alpha.project, params)]);
   for (const path of cached) await assert.rejects(lstat(join(f.appHome, path)), { code: "ENOENT" });
 });
 
-test("releaseGraphics removes only that display's assets with no service request", { timeout: 35_000 }, async (t) => {
+test("releaseGraphics removes only the exact page's assets with no service request", { timeout: 35_000 }, async (t) => {
   const f = await fixture(t);
-  f.replyWith({ body: editionResponse(alpha, { count: 2 }) });
-  const released = assets(await f.graphics(), alpha, 2);
+  const target = pageResponse(alpha, { count: 2 });
+  const params = magazineAddress(target);
+  f.replyWith({ body: target });
+  const released = assets(await f.graphics({ params }), alpha, 2, params);
   await Promise.all(released.map((path, index) => assertAsset(f, path, { x: index + 1 })));
 
-  f.replyWith({ body: editionResponse(portfolio) });
-  const [otherScope] = assets(await f.graphics({ project: null }), portfolio, 1);
-  f.replyWith({ body: editionResponse(alpha, { id: otherEditionId }) });
-  const [otherEdition] = assets(
-    await f.graphics({ params: { editionId: otherEditionId } }), alpha, 1, otherEditionId,
-  );
-  const kept = [otherScope, otherEdition];
-  const before = await Promise.all(kept.map((path) => assertAsset(f, path)));
-  const requests = [lookup(), lookup(null), lookup(alpha.project, otherEditionId)];
+  f.replyWith({ body: { ...target, scope: portfolio } });
+  const otherScope = assets(await f.graphics({ project: null, params }), portfolio, 2, params);
+  const otherPage = pageResponse(alpha, { pageId: "followup" });
+  const otherAddress = magazineAddress(otherPage);
+  f.replyWith({ body: otherPage });
+  const [otherPath] = assets(await f.graphics({ params: otherAddress }), alpha, 1, otherAddress);
+  const kept = [...otherScope, otherPath];
+  const before = await Promise.all(kept.map((path, index) => assertAsset(f, path, { x: index === 1 ? 2 : 1 })));
+  const requests = [lookup(alpha.project, params), lookup(null, params), lookup(alpha.project, otherAddress)];
   assert.deepEqual(f.requests, requests);
 
-  const reply = await f.releaseGraphics();
+  const reply = await f.releaseGraphics({ params });
   assert.equal(reply?.ok, true, JSON.stringify(reply));
   for (const path of released) await assert.rejects(lstat(join(f.appHome, path)), { code: "ENOENT" });
-  assert.deepEqual(await Promise.all(kept.map((path) => assertAsset(f, path))), before);
+  assert.deepEqual(await Promise.all(kept.map((path) => readFile(join(f.appHome, path), "utf8"))), before);
   assert.deepEqual(await cacheEntries(f), kept.map((path) => basename(path)).sort());
   assert.deepEqual(f.requests, requests);
 });
 
-test("serviceDashboard rejects the local-only graphics operations before HTTP", { timeout: 15_000 }, async (t) => {
+test("serviceMagazine rejects the local-only graphics operations before HTTP", { timeout: 15_000 }, async (t) => {
   const f = await fixture(t);
   const env = { WAYSTATION_URL: f.url, WAYSTATION_PROJECT: alpha.project };
-  for (const operation of ["graphics", "releaseGraphics"]) {
-    await assert.rejects(serviceDashboard(operation, { editionId }, env), { message: "Invalid Wick dashboard request" });
+  for (const operation of ["graphics", "releaseGraphics", "sweepGraphics"]) {
+    await assert.rejects(serviceMagazine(operation, address, env), { message: "Invalid magazine request" });
   }
   assert.deepEqual(f.requests, []);
 });
@@ -309,10 +317,10 @@ test("serviceDashboard rejects the local-only graphics operations before HTTP", 
 test("graphics rejects caller-supplied paths, origins and scope overrides", { timeout: 30_000 }, async (t) => {
   const f = await fixture(t);
   for (const params of [
-    { editionId: "../outside.svg" },
-    { editionId, path: "../outside.svg" },
-    { editionId, url: "https://example.invalid" },
-    { editionId, project: "beta" },
+    { ...address, pageId: "../outside.svg" },
+    { ...address, path: "../outside.svg" },
+    { ...address, url: "https://example.invalid" },
+    { ...address, project: "beta" },
   ]) {
     denied(await f.graphics({ params }));
   }
@@ -356,15 +364,18 @@ test("graphics denies a symlink in place of a warm asset", { timeout: 20_000 }, 
 
 test("graphics rejects an oversized or invalid batch before installing any assets", { timeout: 30_000 }, async (t) => {
   const f = await fixture(t);
-  f.replyWith({ body: editionResponse(alpha, { count: 17 }) });
-  denied(await f.graphics());
-  assert.deepEqual(f.requests, [lookup()]);
+  const oversized = pageResponse(alpha, { count: 17 });
+  const oversizedAddress = magazineAddress(oversized);
+  f.replyWith({ body: oversized });
+  denied(await f.graphics({ params: oversizedAddress }));
+  assert.deepEqual(f.requests, [lookup(alpha.project, oversizedAddress)]);
   assert.deepEqual(await cacheEntries(f), []);
 
-  const malformed = editionResponse(alpha, { count: 2 });
-  malformed.edition.document.children[1].marks[0].fill = "url(../outside.svg)";
-  f.replyWith({ body: malformed });
-  denied(await f.graphics());
-  assert.deepEqual(f.requests, [lookup(), lookup()]);
+  const malformed = pageResponse(alpha, { count: 2 });
+  malformed.document.children[1].marks[0].fill = "url(../outside.svg)";
+  f.replyWith({ body: sealMagazinePage(malformed) });
+  const malformedAddress = magazineAddress(malformed);
+  denied(await f.graphics({ params: malformedAddress }));
+  assert.deepEqual(f.requests, [lookup(alpha.project, oversizedAddress), lookup(alpha.project, malformedAddress)]);
   assert.deepEqual(await cacheEntries(f), []);
 });

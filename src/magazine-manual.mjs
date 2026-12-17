@@ -63,7 +63,7 @@ function validSources(issue, sourceFile) {
       !object(sourceFile.sources) || Object.keys(sourceFile.sources).length > 32) return false;
   for (const [key, source] of Object.entries(sourceFile.sources)) {
     if (!id(key) || !fields(source, ["tool", "input", "endLine", "anchor"], ["supports"]) || source.tool !== readTool ||
-        !fields(source.input, ["project", "path", "startLine"]) || !validInvestigation(readTool, source.input, 2) ||
+        !fields(source.input, ["project", "path", "startLine"]) || !validInvestigation(readTool, source.input) ||
         !Number.isSafeInteger(source.endLine) || source.endLine < source.input.startLine ||
         source.endLine - source.input.startLine >= 100 || !label(source.anchor, 512) ||
         (source.supports !== undefined && (typeof source.supports !== "string" || source.supports.length > 4096))) return false;
@@ -141,12 +141,12 @@ function manuscriptBundle({ issue, attachments }, scope, cited, publishedAt) {
   });
 }
 
-export async function produceAuthoredMagazine({ store, dashboardDirectory, scope, binding, draft, now, checkLease }) {
+export async function produceAuthoredMagazine({ store, magazineDirectory, scope, binding, draft, now, checkLease }) {
   if (!draft.issue.stories.every(story => story.sections.some(section => section.paragraphs.some(paragraph =>
     paragraph.citationKeys.length && ["observation", "interpretation"].includes(paragraph.kind))))) {
     return { reason: "feature_without_evidence" };
   }
-  const authority = await openMagazineEvidence({ store, scope, knowledge: [], dashboardDirectory, exactScope: true });
+  const authority = await openMagazineEvidence({ store, scope, knowledge: [], magazineDirectory, exactScope: true });
   try {
     checkLease();
     if (authority.binding !== binding) return { reason: "evidence_or_scope_changed" };

@@ -62,7 +62,7 @@ function writeHerdrPayload(dir) {
       "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
       "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
       "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
-      "icons/wick-dashboard.svg",
+      "icons/book-open.svg",
     ],
     "wick-dashboard": [],
   };

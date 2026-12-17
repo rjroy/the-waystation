@@ -21,14 +21,10 @@
     "src/dashboard-assets-windows.mjs",
     "src/dashboard-client.mjs",
     "src/dashboard-document.mjs",
-    "src/dashboard-service.mjs",
-    "src/dashboard-evidence.mjs",
     "src/dashboard-figures.mjs",
     "src/dashboard-investigation.mjs",
     "src/dashboard-redaction.mjs",
     "src/dashboard-checkout.mjs",
-    "src/dashboard-store.mjs",
-    "src/dashboard-migration.mjs",
     "src/magazine-assignment.mjs",
     "src/magazine-document.mjs",
     "src/magazine-editorial.mjs",
@@ -37,6 +33,7 @@
     "src/magazine-evidence-worker.mjs",
     "src/magazine-png.mjs",
     "src/magazine-press.mjs",
+    "src/magazine-producer-lock.mjs",
     "src/magazine-store.mjs",
     "src/observation-cli.mjs",
     "src/observation-operation.mjs",
@@ -76,8 +73,7 @@
     "bin/waystation-magazine.mjs",
     "docs/wick-editor-assignment.md",
     "docs/wick-editorial-brief.md",
-    "scripts/waystation-nightly.mjs",
-    "scripts/waystation-dashboard-migrate.mjs"
+    "scripts/waystation-nightly.mjs"
   ],
   "bin": {
     "waystation": "./bin/waystation.mjs",

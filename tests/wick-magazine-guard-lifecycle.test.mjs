@@ -8,7 +8,7 @@ import { charge, editorialPortfolio } from "./wick-magazine-editorial-fixtures.m
 const guard = randomUUID();
 const sourceTool = "wick_magazine_directory";
 const makeRun = (f, options) => f.withProfile(() => runMagazineEditorial({
-  store: f.store, dashboardDirectory: f.dashboardDirectory, authorization: f.authorization(), ...options,
+  store: f.store, magazineDirectory: f.magazineDirectory, authorization: f.authorization(), ...options,
 }));
 const grant = (settle) => ({ maxCost: charge.cost, verify: async () => true, settle });
 
@@ -87,7 +87,7 @@ test("failed settlement and a lost guard cleanup acknowledgement hold before the
         } };
       }, {
         requiresMagazineReservation: true,
-        async cancelDashboard({ runId, binding }) {
+        async cancelMagazine({ runId, binding }) {
           cleanup.push({ runId, binding });
           throw new Error("fixture: guard cleanup cannot be confirmed");
         },
@@ -116,7 +116,7 @@ test("failed settlement and a lost guard cleanup acknowledgement hold before the
         assert.equal(blocked.usage.assignments, 0);
         let reconciled;
         await reconcileMagazineRun({ store: f.store, runner: {
-          async cancelDashboard({ runId, binding }) { reconciled = { runId, binding }; },
+          async cancelMagazine({ runId, binding }) { reconciled = { runId, binding }; },
         } });
         assert.deepEqual(reconciled, cleanup[0], "cleanup must target the original bound run");
       }

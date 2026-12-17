@@ -29,8 +29,8 @@ export function editorialPortfolio(t, { includeOutside = true } = {}) {
     assert.equal(existsSync(dir), false, "editorial fixture removed");
   });
   const store = join(dir, "store");
-  const dashboardDirectory = join(dir, "neutral");
-  mkdirSync(dashboardDirectory);
+  const magazineDirectory = join(dir, "neutral");
+  mkdirSync(magazineDirectory);
   const profile = {
     PATH: process.env.PATH, HOME: dir, TMPDIR: dir, XDG_RUNTIME_DIR: dir,
     XDG_CONFIG_HOME: join(dir, "config"), XDG_CACHE_HOME: join(dir, "cache"),
@@ -118,7 +118,7 @@ export function editorialPortfolio(t, { includeOutside = true } = {}) {
       for (const [key, value] of previous) apply(key, value);
     }
   }
-  return { dir, profile, store, dashboardDirectory, authorization, git, write, issue, review, revokeReview, omittedReviewed,
+  return { dir, profile, store, magazineDirectory, authorization, git, write, issue, review, revokeReview, omittedReviewed,
     withProfile, revokeProject: (project) => manage("rename-project", project, `${project}renamed`) };
 }
 

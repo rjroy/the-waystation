@@ -17,8 +17,8 @@ const sessions = new Map();
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/u;
 const runPattern = /^[a-f0-9-]{36}$/u;
 
-// The existing Dashboard investigation transport carries the capability,
-// not assignment authority. Dispatch by authority-local active run, never
+// The investigation transport carries the capability, not assignment
+// authority. Dispatch by authority-local active run, never
 // by a caller-supplied mode, project, or claimed provider.
 export function registerMagazineInvestigation(store, runId, token, invoke) {
   const key = `${store}\0${runId}`;
@@ -70,7 +70,7 @@ function authoredExcerpt(result, startLine, endLine) {
   return { source: { ...result.source, excerpt }, observation: identity, anchorFragments };
 }
 
-export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboardDirectory, {
+export function magazineEvidenceAuthority(store, scope, eligiblePaths, magazineDirectory, {
   alreadyLocked = false, exactScope = false,
 } = {}) {
   const allowed = new Set(scope.projects);
@@ -78,8 +78,12 @@ export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboard
   for (const entry of eligiblePaths) {
     if (magazineEvidencePathAllowed(entry.path)) eligible.get(entry.project)?.add(entry.path);
   }
-  const local = join(dirname(store), `.${basename(store)}.dashboard`);
-  const excluded = join(dirname(store), `.${basename(store)}.magazine`);
+  const archiveRoots = [
+    join(dirname(store), `.${basename(store)}.dashboard`),
+    join(store, "dashboard"),
+    join(dirname(store), `.${basename(store)}.magazine`),
+    ...(magazineDirectory ? [magazineDirectory] : []),
+  ];
   function captureLocked() {
     const { epoch, issuedIds } = validateControlRecords(store);
     const registrations = readProjects(join(store, "projects"));
@@ -90,7 +94,7 @@ export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboard
     }
     let issues, knowledge;
     return {
-      scope, projects, registrations, local, dir: join(store, "dashboard"), epoch,
+      scope, projects, registrations, epoch,
       get issueSnapshot() { return issues ??= readIssueSnapshotLocked(store, registrations, issuedIds); },
       get knowledgeSnapshot() { return knowledge ??= magazineKnowledgeSnapshotLocked(store, projects, eligible); },
     };
@@ -103,7 +107,7 @@ export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboard
     return magazineDigest([policyVersion, view.epoch, directoryIdentity(store), scope.project,
       view.projects.map((record) => [record, directoryIdentity(dirname(record.common)), directoryIdentity(record.common)])]);
   }
-  const checkoutView = ({ projects, registrations, epoch, dir }) => ({ scope, projects, registrations, epoch, local, dir });
+  const checkoutView = ({ projects, registrations, epoch }) => ({ scope, projects, registrations, epoch });
   const initial = locked((view) => ({
     identity: identity(view),
     checkout: checkoutView(view),
@@ -134,17 +138,14 @@ export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboard
       if (!snapshot) locked(assertBinding);
       return { items };
     }
-    const found = access(view => investigateLocked(store, view, {
-      tool, params, publicationVersion: 2, magazine: true,
-    }));
+    const found = access(view => investigateLocked(view, { tool, params }));
     if (!found.checkout) return found;
     if (alreadyLocked || mutableTools.has(tool)) throw new Error("Cannot walk checkouts under the store lock");
     // Do not hold the store lock during the bounded checkout walk. Verify it
     // before and after, and use the very bytes the excerpt was taken from.
     const result = investigateCheckout(store, {
-      checkout: found.checkout, archiveRoots: [...found.archiveRoots, excluded, ...(dashboardDirectory ? [dashboardDirectory] : [])],
-      registrations: snapshot?.registrations,
-    }, { tool, params: query, magazine: true });
+      checkout: found.checkout, archiveRoots, registrations: snapshot?.registrations,
+    }, { tool, params: query });
     if (!snapshot) locked(assertBinding);
     return endLine === undefined ? result : authoredExcerpt(result, query.startLine, endLine);
   }
@@ -185,7 +186,7 @@ export function magazineEvidenceAuthority(store, scope, eligiblePaths, dashboard
     directory: initial.directory,
     read(tool, input, endLine) {
       if (!object(input) || !allowed.has(input.project) ||
-          !(isMagazinePrivateTool(tool) ? validMagazinePageRequest(tool, input) : validInvestigation(tool, input, 2))) return {};
+          !(isMagazinePrivateTool(tool) ? validMagazinePageRequest(tool, input) : validInvestigation(tool, input))) return {};
       if (input.path !== undefined && !magazineEvidencePathAllowed(input.path)) return {};
       if (endLine !== undefined && (tool !== "wick_dashboard_read" || input.startLine === undefined ||
           !Number.isSafeInteger(endLine) || endLine < input.startLine || endLine - input.startLine >= 100)) return {};

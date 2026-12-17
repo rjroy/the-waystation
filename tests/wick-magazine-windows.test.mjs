@@ -244,7 +244,7 @@ test("Windows adapter installs private PNGs, reauthorizes warm reads, and releas
   const active = await verifyRaster(f, accepted(await f.invoke("magazine.graphics")));
   const stale = new Date(Date.now() - 2 * 60 * 60_000);
   await utimes(storyFile, stale, stale);
-  accepted(await f.invoke("dashboard.sweepGraphics", { params: {} }));
+  accepted(await f.invoke("magazine.sweepGraphics", { params: {} }));
   assert.deepEqual(await readdir(f.assets), [basename(active)], "the Windows idle sweep removes only stale raster files");
   assert.deepEqual(await readFile(active), f.png);
   assert.equal(f.requests.length, reads + 1, "the sweep did not perform a remote lookup");
@@ -303,7 +303,7 @@ test("Windows adapter refuses directory junctions and a linked warm asset withou
 
   await symlink(outside, f.assets, "junction");
   refused(await f.invoke("magazine.graphics"), "graphics_unavailable");
-  refused(await f.invoke("dashboard.sweepGraphics", { params: {} }), "graphics_unavailable");
+  refused(await f.invoke("magazine.sweepGraphics", { params: {} }), "graphics_unavailable");
   assert.deepEqual(await readdir(outside), [basename(sentinel)]);
   await rm(f.assets);
 

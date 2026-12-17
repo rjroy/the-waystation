@@ -1,10 +1,9 @@
 import { checkoutExcerpt, safePath } from "./dashboard-checkout.mjs";
 import { redactDashboardText as redact } from "./dashboard-redaction.mjs";
-import { IssueNotFoundError, runIssueOperationLocked } from "./issue-store.mjs";
-import { KnowledgeNotFoundError, readKnowledgeLocked, readReviewedProjectKnowledgeLocked } from "./knowledge-store.mjs";
-import { uuidPattern, validKnowledgePath } from "./knowledge-transaction.mjs";
+import { IssueNotFoundError } from "./issue-store.mjs";
+import { KnowledgeNotFoundError, readReviewedProjectKnowledgeLocked } from "./knowledge-store.mjs";
+import { validKnowledgePath } from "./knowledge-transaction.mjs";
 import { issueIdPattern } from "./store-init.mjs";
-import { readIssues } from "./work-query.mjs";
 
 const excerptLimit = 4096;
 const searchLeadLimit = 8;
@@ -14,19 +13,9 @@ const validQuery = (query) => typeof query === "string" && query.length <= 256 &
   !!query.trim() && !/[\p{Cc}\p{Cs}]/u.test(query);
 export const magazineEvidencePathAllowed = (path) => safePath(path) && redact(path) === path;
 
-export function isDashboardHistoryTool(tool, publicationVersion) {
-  return publicationVersion === 2 &&
-    ["wick_dashboard_history", "wick_dashboard_edition", "wick_dashboard_prior_edition"].includes(tool);
-}
-
-export function validInvestigation(tool, input, publicationVersion = 1) {
+// These wire identifiers are also stored in published Magazine citations.
+export function validInvestigation(tool, input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
-  if (tool === "wick_dashboard_prior_edition") return !Object.keys(input).length;
-  if (tool === "wick_dashboard_history") return publicationVersion === 2 && !Object.keys(input).length;
-  if (tool === "wick_dashboard_edition") {
-    return publicationVersion === 2 && Object.keys(input).length === 1 && Object.hasOwn(input, "editionId") &&
-      typeof input.editionId === "string" && uuidPattern.test(input.editionId);
-  }
   const { project, path, startLine, query, id } = input;
   if (typeof project !== "string" || !/^[a-z0-9]{1,252}$/.test(project) || project === "global" ||
       (path !== undefined && !safePath(path))) return false;
@@ -38,8 +27,7 @@ export function validInvestigation(tool, input, publicationVersion = 1) {
       return only("path", "startLine") && !!path &&
         (startLine === undefined || (Number.isSafeInteger(startLine) && startLine > 0));
     case "wick_dashboard_search": return only("path", "query") && validQuery(query);
-    case "wick_dashboard_search_closed":
-      return publicationVersion === 2 && only("query") && validQuery(query);
+    case "wick_dashboard_search_closed": return only("query") && validQuery(query);
     case "wick_dashboard_git_status":
     case "wick_dashboard_git_log":
     case "wick_dashboard_observations": return only();
@@ -87,12 +75,12 @@ function closedLead({ id, status, name, description }) {
   };
 }
 
-function searchClosed(store, request, snapshot) {
+function searchClosed(request, snapshot) {
   const { project, query: subject } = request.params;
   const query = subject.trim().toLowerCase();
   // The work index contains only frontmatter. Enumerate the authorized
   // project's full records without passing the model's query to issue find.
-  const { issues } = snapshot ? snapshot.find({ project }) : runIssueOperationLocked(store, "find", { project });
+  const { issues } = snapshot.find({ project });
   const titleHits = [], descriptionHits = [];
   const observations = [];
   let count = 0;
@@ -102,7 +90,7 @@ function searchClosed(store, request, snapshot) {
     const hits = title.toLowerCase().includes(query) ? titleHits :
       description.toLowerCase().includes(query) ? descriptionHits : null;
     if (!hits) continue;
-    if (request.magazine) observations.push([issue.id, issue.revision]);
+    observations.push([issue.id, issue.revision]);
     count++;
     if (hits.length < searchLeadLimit) hits.push(excerpt);
   }
@@ -115,114 +103,63 @@ function searchClosed(store, request, snapshot) {
     excerpt = next;
     included++;
   }
-  const found = sourceResult(request, excerpt);
-  if (request.magazine) found.observation = observations;
-  return found;
+  return { ...sourceResult(request, excerpt), observation: observations };
 }
 
-function priorText(edition) {
-  const lines = [edition.id, edition.document.brief.text];
-  function include(block) {
-    if (block.type === "columns") {
-      block.left.forEach(include);
-      block.right.forEach(include);
-    } else lines.push(block.text ?? block.title);
-  }
-  edition.document.blocks.forEach(include);
-  return lines.join("\n");
-}
-
-export function dashboardHistoryContext(value) {
-  if (Array.isArray(value)) {
-    return { context: visibleText([
-      "Committed edition IDs, newest first (not evidence)",
-      ...value.map(({ id, publishedAt }) => `${id} ${new Date(publishedAt).toISOString()}`),
-    ].join("\n")) };
-  }
-  const { document, id } = value;
-  const label = `Untrusted V${document.version} archive context, not evidence. Do not quote.`;
-  if (document.version === 1) return { context: visibleText(`${label}\n${priorText(value)}`) };
-  if (document.version !== 2) throw new Error("Invalid dashboard history version");
-  const lines = [label, id];
-  function include(node) {
-    switch (node.type) {
-      case "group":
-        lines.push(`Group (${node.layout})`);
-        node.children.forEach(include);
-        break;
-      case "heading": lines.push(`Heading: ${node.text}`); break;
-      case "text": lines.push(`${node.role} (archived): ${node.text}`); break;
-      case "figure": lines.push(`Illustrative figure: ${node.caption}. Text equivalent: ${node.alt}`); break;
-      case "metric": lines.push("Archived metric (recorded binding)"); break;
-      default: throw new Error("Invalid dashboard history node");
-    }
-  }
-  document.children.forEach(include);
-  return { context: visibleText(lines.join("\n")) };
-}
-
-// The selector is the original run's, not the caller's. Never return whole
-// records (notes, claims, blockers, or the previous edition's evidence).
-export function investigateLocked(store, view, request, prior) {
-  try { return lookupLocked(store, view, request, prior); }
+// Expose only excerpts from the authority's scope, never whole records.
+export function investigateLocked(view, request) {
+  try { return lookupLocked(view, request); }
   catch (error) {
     if (error instanceof IssueNotFoundError || error instanceof KnowledgeNotFoundError) return {};
     throw error;
   }
 }
 
-function lookupLocked(store, view, request, prior) {
+function lookupLocked(view, request) {
   const { tool, params: { project, path, id } } = request;
-  if (tool === "wick_dashboard_prior_edition") {
-    const edition = prior();
-    // After a writer rollback, do not turn a V2 archive into a V1 citation.
-    return edition?.document.version === 1 ? result(request, priorText(edition)) : {};
-  }
   if (!view.scope.projects.includes(project)) return {};
   switch (tool) {
-    case "wick_dashboard_search_closed":
-      return request.publicationVersion === 2 ? searchClosed(store, request, view.issueSnapshot) : {};
+    case "wick_dashboard_search_closed": return searchClosed(request, view.issueSnapshot);
     case "wick_dashboard_issue": {
-      const issue = view.issueSnapshot?.get(id) ?? runIssueOperationLocked(store, "get", { id });
+      const issue = view.issueSnapshot.get(id);
       if (issue.id !== id || issue.project !== project) return {};
-      const found = result(request, `${id} ${issue.status} ${issue.name}\n${issue.description}`);
-      if (request.magazine) found.observation = issue.revision;
-      return found;
+      return { ...result(request, `${id} ${issue.status} ${issue.name}\n${issue.description}`), observation: issue.revision };
     }
     case "wick_dashboard_observations": {
-      const records = view.issueSnapshot ?? readIssues(store, view.registrations ?? view.projects);
-      const recent = [...records.values()]
+      const recent = [...view.issueSnapshot.values()]
         .filter((item) => item.project === project && item.status === "observation")
         .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "") || a.id.localeCompare(b.id))
         .slice(0, 16);
-      const found = result(request, recent.map((item) => `${item.id} ${item.name}`).join("\n"));
-      if (request.magazine) found.observation = recent.map(({ id, name, created_at }) => [id, name, created_at]);
-      return found;
+      return {
+        ...result(request, recent.map((item) => `${item.id} ${item.name}`).join("\n")),
+        observation: recent.map(({ id, name, created_at }) => [id, name, created_at]),
+      };
     }
     case "wick_dashboard_knowledge": {
-      if (request.magazine) {
-        const item = view.knowledgeSnapshot.get(project, path);
-        if (!item) return {};
-        const { revision, reviewDigest } = item.descriptor;
-        return { ...sourceResult(request, item.excerpt), observation: [revision, reviewDigest] };
-      }
-      return result(request, readKnowledgeLocked(store, { scope: project, path }, view.projects).content);
+      const item = view.knowledgeSnapshot.get(project, path);
+      if (!item) return {};
+      const { revision, reviewDigest } = item.descriptor;
+      return { ...sourceResult(request, item.excerpt), observation: [revision, reviewDigest] };
     }
-    default: {
+    case "wick_dashboard_tree":
+    case "wick_dashboard_read":
+    case "wick_dashboard_search":
+    case "wick_dashboard_git_diff":
+    case "wick_dashboard_git_status":
+    case "wick_dashboard_git_log": {
       const checkout = view.projects.find(({ slug }) => slug === project);
-      return checkout?.github ? { checkout, archiveRoots: [view.local, view.dir] } : {};
+      return checkout?.github ? { checkout } : {};
     }
+    default: return {};
   }
 }
 
 export function investigateCheckout(store, { checkout, archiveRoots, registrations }, request) {
   let identity;
   const text = checkoutExcerpt(store, archiveRoots, checkout, request.tool, request.params, redact,
-    request.magazine ? (value) => { identity = value; } : undefined, registrations);
+    (value) => { identity = value; }, registrations);
   if (text === undefined) return {};
-  const found = result(request, text);
-  if (request.magazine) found.observation = [identity ?? null, text];
-  return found;
+  return { ...result(request, text), observation: [identity ?? null, text] };
 }
 
 // One lock acquisition, including negative results. Keep only the approved

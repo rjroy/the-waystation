@@ -19,6 +19,7 @@ const layoutPath = "layouts/waystation.json";
 const preferencePath = "waystation-local-service.json";
 const preferenceLimit = 512;
 const adapterPath = "app/bin/waystation-herdr.mjs";
+const legacyWickIcon = "mods/waystation-creations/icons/wick-dashboard.svg";
 const managedPath = /^(?:app\/(?:bin|src)|mods\/[a-z0-9-]+(?:\/(?:fonts|icons))?)\/[\w.-]+\.(?:mjs|js|json|svg|ttf|txt|md)$|^mods\/[a-z0-9-]+\/LICENSE$/;
 
 function insist(condition, message) {
@@ -438,7 +439,18 @@ function assertDesktop(ctx, before) {
     "Herdr settings or existing session identities changed; inspect the desktop. Do not roll back on session churn.");
 }
 
-function adapterRead(ctx, intent, service, { script = service.args[0], operation = "dashboard.latest" } = {}) {
+function validMagazineProbe(result, project) {
+  const scope = result?.scope;
+  return Array.isArray(scope?.projects) && scope.projects.every(identifier) &&
+    (project === undefined ? scope.project === null :
+      scope.projects.length === 1 && scope.projects[0] === scope.project &&
+      (result.configuredProject ?? scope.project) === project) &&
+    (result.manifest === null || identifier(result.manifest?.editionId));
+}
+
+function adapterRead(ctx, intent, service, { script = service.args[0], operation } = {}) {
+  // Older publication receipts can still be verified without probing a retired endpoint.
+  operation ??= intent.entries.some(({ relative }) => relative === legacyWickIcon) ? "projects.list" : "magazine.manifest";
   checkPreference(ctx, intent);
   insist(path.isAbsolute(service.command) && /^node(?:js|\.exe)?$/i.test(path.basename(service.command)),
     "The configured Herdr adapter command is not native Node.");
@@ -449,12 +461,12 @@ function adapterRead(ctx, intent, service, { script = service.args[0], operation
   const result = reply?.result;
   insist(reply?.ok === true && (operation === "projects.list"
     ? Array.isArray(result?.projects) && result.projects.every(identifier) && (!project || result.projects.length > 0)
-    : typeof result?.available === "boolean"), `Read-only ${operation} did not succeed.`);
+    : validMagazineProbe(result, project)), `Read-only ${operation} did not succeed.`);
   checkPreference(ctx, intent);
 }
 
 function changedEntries(intent) {
-  // The existing creations sidebar consumes assets and the complete dashboard.
+  // Publish assets and the Magazine mod before the sidebar that uses them.
   function order(relative) {
     if (relative === layoutPath) return 9;
     if (relative === "mods/waystation-creations/mod.json") return 8;

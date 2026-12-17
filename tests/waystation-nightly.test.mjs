@@ -201,7 +201,7 @@ test("nightly waits for a store writer to finish before committing its records",
   assert.equal(f.refs(), `${destination} ${f.git("rev-parse", "HEAD")}`);
 });
 
-test("nightly commits the linked dashboard edition but not a bundle left by an interrupted publication", (t) => {
+function assertNightlyLeavesDashboardOffline(t, { staged }) {
   const f = fixture(t);
   const epoch = readFileSync(join(f.checkout, "data/epoch"), "utf8").trimEnd().split("\n").at(-1);
   const linkedId = "00000000-0000-4000-8000-000000000002";
@@ -228,20 +228,41 @@ test("nightly commits the linked dashboard edition but not a bundle left by an i
   writeJson(`${durable}/tracking.json`, { version: 1, epoch, trackEvidence: true });
   writeJson(linkedPath, { lineage, edition: linked });
   writeJson(head, { id: linkedId, runId: linked.runId, publishedAt: linked.publishedAt, key: "b".repeat(64) });
-  // Model process death after the bundle was written but before switching the
-  // durable head. Recovery must happen before Git stages the store.
+  f.git("add", "--", durable);
+  f.git("commit", "-qm", "Save legacy Dashboard archive");
+  const archiveCommit = f.git("rev-parse", "HEAD");
+  // The old producer died after saving the new bundle but before switching the head.
   writeJson(journal, { version: 1, epoch, lineage, id: orphanId, prior: linkedId });
   writeJson(orphanPath, { lineage, edition: orphan });
+  if (staged) {
+    writeJson(linkedPath, { lineage, edition: { ...linked, evidence: { fixture: "unpublished change" } } });
+    f.git("add", "--", linkedPath, orphanPath);
+  }
+  const indexBefore = f.git("ls-files", "--stage", "--", durable);
+  const paths = [`${durable}/tracking.json`, head, linkedPath, orphanPath, journal];
+  const before = paths.map((path) => readFileSync(join(f.checkout, path)));
+  const ordinary = "ordinary pending store change";
+  f.write("data/pending.txt", `${ordinary}\n`);
 
   ok(f.invoke());
-  assert.equal(f.git("show", `HEAD:${head}`), readFileSync(join(f.checkout, head), "utf8"));
-  assert.deepEqual(JSON.parse(f.git("show", `HEAD:${linkedPath}`)), { lineage, edition: linked });
-  assert.equal(f.git("ls-tree", "-r", "--name-only", "HEAD", "--", orphanPath), "");
-  assert.equal(f.git("ls-files", "--", orphanPath), "");
-  assert.equal(existsSync(join(f.checkout, orphanPath)), false);
-  assert.equal(existsSync(join(f.checkout, journal)), false);
+  assert.equal(f.git("log", "--format=%H", `${archiveCommit}..HEAD`, "--", durable), "",
+    "no new commit may publish an orphan or change the legacy archive, even if already staged");
+  assert.equal(f.git("diff", "--name-only", archiveCommit, "HEAD"), "data/pending.txt");
+  assert.equal(f.git("show", "HEAD:data/pending.txt"), ordinary);
+  assert.deepEqual(paths.map((path) => readFileSync(join(f.checkout, path))), before,
+    "preserve the local archive and do not recover the legacy journal");
+  assert.equal(f.git("ls-files", "--stage", "--", durable), indexBefore,
+    "do not stage or unstage legacy archive entries");
+  assert.equal(f.git("ls-files", "--", ".data.dashboard"), "");
+  assert.equal(existsSync(join(f.checkout, ".data.dashboard.lock")), false);
   assert.equal(f.refs(), `${destination} ${f.git("rev-parse", "HEAD")}`);
-});
+}
+
+for (const [label, staged] of [["an untracked orphan", false], ["pre-staged archive changes", true]]) {
+  test(`nightly backs up ordinary data without publishing retired Dashboard evidence with ${label}`, (t) => {
+    assertNightlyLeavesDashboardOffline(t, { staged });
+  });
+}
 
 for (const [label, corrupt] of [
   ["missing store epoch", (f) => rmSync(join(f.checkout, "data/epoch"))],
@@ -292,7 +313,6 @@ test("nightly rejects an ignored allocated issue even when its ledger is eligibl
 test("nightly refuses explicit service mode without locking or recovering the local store", (t) => {
   const f = fixture(t);
   const storeLock = join(f.checkout, ".data.waystation.lock");
-  const dashboardLock = join(f.checkout, ".data.dashboard.lock");
   // Initialization is complete and no process owns the fixture lock.
   rmSync(storeLock);
   const journal = ".data.waystation-journal";
@@ -305,29 +325,7 @@ test("nightly refuses explicit service mode without locking or recovering the lo
   assert.notEqual(rejected.status, 0);
   assert.match(rejected.stderr, /service mode|WAYSTATION_MODE/i);
   assert.equal(existsSync(storeLock), false);
-  assert.equal(existsSync(dashboardLock), false);
   assert.equal(readFileSync(join(f.checkout, journal), "utf8"), pending);
-  assert.deepEqual(gitState(f), before);
-});
-
-test("nightly reports a failed dashboard recovery without exposing journal evidence", (t) => {
-  const f = fixture(t);
-  const local = join(f.checkout, ".data.dashboard");
-  mkdirSync(local, { mode: 0o700 });
-  const journalPath = join(local, "publication.json");
-  const secret = "s3cr3t!";
-  // Invalid JSON makes the underlying parser exception quote the input.
-  writeFileSync(journalPath, secret, { mode: 0o600 });
-  f.write("data/pending.txt", "must not stage\n");
-  const before = gitState(f);
-
-  const rejected = f.invoke();
-  assert.notEqual(rejected.status, 0);
-  assert.match(rejected.stderr, /dashboard.*(?:recover|publication)|recover.*dashboard/i);
-  const output = `${rejected.stdout}\n${rejected.stderr}`;
-  assert.ok(!output.includes(secret), "do not disclose journal contents");
-  assert.doesNotMatch(output, /SyntaxError|Unexpected token/i, "do not emit the underlying parser exception");
-  assert.equal(readFileSync(journalPath, "utf8"), secret);
   assert.deepEqual(gitState(f), before);
 });
 

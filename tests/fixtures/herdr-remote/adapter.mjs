@@ -15,10 +15,10 @@ const script = process.argv[1];
 appendFileSync(fixture.journal, `${JSON.stringify({ event: "adapter", published, script, operation, url })}\n`);
 if (operation === "projects.list") {
   console.log(JSON.stringify({ ok: true, result: { projects: ["ws"] } }));
-} else if (operation === "dashboard.latest" && script !== fixture.previous) {
+} else if (operation === "magazine.manifest" && script !== fixture.previous) {
   console.log(JSON.stringify({
     ok: true,
-    result: { available: true, scope: { projects: ["ws"], project: null }, edition: null, run: null, outcome: null },
+    result: { scope: { projects: ["ws"], project: "ws" }, manifest: null },
   }));
 } else {
   console.log(JSON.stringify({ ok: false, error: `Unknown operation: ${operation}` }));

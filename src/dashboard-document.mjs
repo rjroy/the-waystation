@@ -23,13 +23,12 @@ function text(value) {
   if (!isDashboardPlainText(value)) invalid();
 }
 
-const currentSourceTools = new Set([
+// Published Magazine pages persist these source tool IDs.
+const publicationSourceTools = new Set([
   "wick_dashboard_tree", "wick_dashboard_read", "wick_dashboard_search", "wick_dashboard_git_status",
   "wick_dashboard_git_diff", "wick_dashboard_git_log", "wick_dashboard_issue", "wick_dashboard_observations",
-  "wick_dashboard_knowledge",
+  "wick_dashboard_knowledge", "wick_dashboard_search_closed",
 ]);
-const legacySourceTools = new Set([...currentSourceTools, "wick_dashboard_prior_edition"]);
-const publicationSourceTools = new Set([...currentSourceTools, "wick_dashboard_search_closed"]);
 const sourceRef = (value) => /^(?:source-|retrieved-source-)[A-Za-z0-9_-]{0,95}[A-Za-z0-9](?![\s\S])/.test(value);
 const sourceField = (value, maxBytes) => typeof value === "string" &&
   Buffer.byteLength(value) <= maxBytes && !unsafeCharacters.test(value);
@@ -38,21 +37,17 @@ const sourcePath = (value) => sourceField(value, 512) && !/[\\:%<>`]|^~/u.test(v
 const sourceProject = (value) => typeof value === "string" &&
   /^[a-z0-9]+(?![\s\S])/.test(value) && value !== "global";
 
-function registerSources(evidence, refs, capturedProjects, version) {
+function registerSources(evidence, refs, capturedProjects) {
   if (!Object.hasOwn(evidence, "sources")) return;
   const registry = evidence.sources;
   if (!registry || typeof registry !== "object" || Array.isArray(registry)) invalid();
   const members = capturedProjects === undefined ? null : new Set(capturedProjects);
-  const allowedTools = version === 2 ? publicationSourceTools : legacySourceTools;
   for (const [ref, record] of Object.entries(registry)) {
     if (!sourceRef(ref) || refs.has(ref) || !record || typeof record !== "object") invalid();
-    const hasProject = Object.hasOwn(record, "project");
-    const hasPath = Object.hasOwn(record, "path");
-    exact(record, ["tool", "excerpt", ...(hasProject ? ["project"] : []), ...(hasPath ? ["path"] : [])]);
-    if (!allowedTools.has(record.tool) || !sourceField(record.excerpt, 4096) ||
-        (hasProject ? !sourceProject(record.project) ||
-          (members !== null && !members.has(record.project)) : record.tool !== "wick_dashboard_prior_edition") ||
-        (hasPath && !sourcePath(record.path))) invalid();
+    exact(record, ["tool", "excerpt", "project"], ["path"]);
+    if (!publicationSourceTools.has(record.tool) || !sourceField(record.excerpt, 4096) ||
+        !sourceProject(record.project) || (members !== null && !members.has(record.project)) ||
+        (Object.hasOwn(record, "path") && !sourcePath(record.path))) invalid();
     refs.add(ref);
   }
 }
@@ -113,73 +108,19 @@ function validatePublication(document, evidence, refs) {
 }
 
 // Only the host can supply reference targets, measured labels and values, or
-// publication metadata. V2 geometry is illustrative, not measured.
+// publication metadata. Geometry is illustrative, not measured.
 export function validateDashboardDocument(document, evidence, {
-  requireRefs = false, allowUnresolvedSources = false, capturedProjects,
+  allowUnresolvedSources = false, capturedProjects,
 } = {}) {
-  const version = document?.version;
-  if (version !== 2) {
-    exact(document, ["version", "brief", "blocks"]);
-    if (version !== 1 || !Array.isArray(document.blocks) ||
-        Buffer.byteLength(JSON.stringify(document)) > 64 * 1024) invalid();
-  }
-  const issues = new Set(evidence.issues.map(({ id }) => id));
-  const sources = new Set([...evidence.projects.map(({ project }) => project), ...issues]);
-  registerSources(evidence, sources, capturedProjects, version);
-  function refs(values, { required = requireRefs, issuesOnly = false } = {}) {
-    const allowed = issuesOnly ? issues : sources;
+  const sources = new Set([...evidence.projects.map(({ project }) => project), ...evidence.issues.map(({ id }) => id)]);
+  registerSources(evidence, sources, capturedProjects);
+  function refs(values, { required }) {
     // Only the runner lacks the run's live registry. Publication still
-    // requires every reference to resolve, and dependencies are issue-only.
+    // requires every reference to resolve.
     if (!Array.isArray(values) || (required && !values.length) ||
         !values.every((ref) => typeof ref === "string" &&
-          (allowed.has(ref) || (!issuesOnly && allowUnresolvedSources === true && sourceRef(ref))))) invalid();
+          (sources.has(ref) || (allowUnresolvedSources === true && sourceRef(ref))))) invalid();
   }
-  if (version === 2) {
-    validatePublication(document, evidence, refs);
-    return document;
-  }
-
-  const series = new Set(evidence.series.map(({ id }) => id));
-  exact(document.brief, ["text", "refs"]);
-  text(document.brief.text);
-  refs(document.brief.refs);
-  let count = 0;
-  function block(item, nested) {
-    if (++count > 32) invalid();
-    switch (item?.type) {
-      case "heading":
-        exact(item, ["type", "text"]);
-        text(item.text);
-        break;
-      case "text":
-      case "question":
-      case "comparison":
-        exact(item, ["type", "text", "refs"]);
-        text(item.text);
-        refs(item.refs, { required: requireRefs && item.type !== "question" });
-        break;
-      case "bars":
-      case "metrics":
-        exact(item, ["type", "series", "title"]);
-        text(item.title);
-        if (typeof item.series !== "string" || !series.has(item.series)) invalid();
-        break;
-      case "dependencies":
-        exact(item, ["type", "title", "refs"]);
-        text(item.title);
-        refs(item.refs, { required: true, issuesOnly: true });
-        break;
-      case "columns":
-        exact(item, ["type", "left", "right"]);
-        if (nested) invalid();
-        for (const column of [item.left, item.right]) {
-          if (!Array.isArray(column) || !column.length) invalid();
-          for (const child of column) block(child, true);
-        }
-        break;
-      default: invalid();
-    }
-  }
-  for (const item of document.blocks) block(item, false);
+  validatePublication(document, evidence, refs);
   return document;
 }

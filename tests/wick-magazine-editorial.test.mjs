@@ -251,7 +251,7 @@ async function pilot(t, options = {}, authorize = (f) => f.authorization(), sign
   const run = script(f, typeof options === "function" ? options(f) : options);
   const authorization = authorize(f);
   const result = await f.withProfile(() => runMagazineEditorial({
-    store: f.store, dashboardDirectory: f.dashboardDirectory, authorization, runner: run.runner, signal,
+    store: f.store, magazineDirectory: f.magazineDirectory, authorization, runner: run.runner, signal,
   }));
   assert.deepEqual(run.faults, [], "host rejection must not hide a broken recording runner expectation");
   return { ...run, f, authorization, result };

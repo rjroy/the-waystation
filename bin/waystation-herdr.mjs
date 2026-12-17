@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
 import { creationRequest } from "../src/creation-client.mjs";
-import { closeDashboardGraphics, dashboardGraphics, sweepDashboardGraphics } from "../src/dashboard-assets.mjs";
-import { validDashboardInput } from "../src/dashboard-client.mjs";
+import { magazineGraphics, releaseMagazineGraphics, sweepMagazineGraphics } from "../src/dashboard-assets.mjs";
 import { validMagazineInput } from "../src/magazine-document.mjs";
-import { requireServiceConfig, serviceDashboard, serviceMagazine, serviceObservation, serviceSettings, serviceWick } from "../src/service-client.mjs";
+import { requireServiceConfig, serviceMagazine, serviceObservation, serviceSettings, serviceWick } from "../src/service-client.mjs";
 
 const fields = new Map([
   ["creation.list", []],
@@ -39,18 +38,11 @@ function parseRequest(args) {
   const { operation, params } = request;
   if (typeof operation === "string" && operation.startsWith("magazine.")) {
     const action = operation.slice("magazine.".length);
-    if (!validMagazineInput(["graphics", "releaseGraphics"].includes(action) ? "page" : action, params)) {
-      throw new Error("Invalid magazine operation or parameters.");
-    }
-    return request;
-  }
-  if (typeof operation === "string" && operation.startsWith("dashboard.")) {
-    const action = operation.slice("dashboard.".length);
     const valid = action === "sweepGraphics"
       ? isObject(params) && Object.keys(params).every((key) => key === "startup" && params[key] === true)
-      : validDashboardInput(["graphics", "releaseGraphics"].includes(action) ? "edition" : action, params);
+      : validMagazineInput(["graphics", "releaseGraphics"].includes(action) ? "page" : action, params);
     if (!valid) {
-      throw new Error("Invalid dashboard operation or parameters.");
+      throw new Error("Invalid magazine operation or parameters.");
     }
     return request;
   }
@@ -105,13 +97,10 @@ async function dispatch(operation, params, env) {
   const [resource, action] = operation.split(".");
   if (resource === "creation") return creationRequest(action, params, env, { includeRoot: true });
   if (resource === "observation") return serviceObservation(action, params, env);
-  if (["dashboard", "magazine"].includes(resource) && ["graphics", "releaseGraphics", "sweepGraphics"].includes(action)) {
-    const root = herdrProfile();
-    if (action === "graphics") return dashboardGraphics(params, env, root);
-    if (action === "releaseGraphics") return closeDashboardGraphics(params, env, root);
-    return sweepDashboardGraphics(params, root);
-  }
   if (resource === "magazine") {
+    if (action === "graphics") return magazineGraphics(params, env, herdrProfile());
+    if (action === "releaseGraphics") return releaseMagazineGraphics(params, env, herdrProfile());
+    if (action === "sweepGraphics") return sweepMagazineGraphics(params, herdrProfile());
     const result = await serviceMagazine(action, params, env);
     if (action === "page") {
       const { illustrationBytes, ...page } = result;
@@ -121,7 +110,6 @@ async function dispatch(operation, params, env) {
     return configuredProject && configuredProject !== result.scope.project
       ? { ...result, configuredProject } : result;
   }
-  if (resource === "dashboard") return serviceDashboard(action, params, env);
   if (resource === "settings") return serviceSettings(action, params, env);
   return serviceWick(action, params, env);
 }
@@ -172,7 +160,7 @@ async function reply(args) {
       case "observation_unavailable":
         return failure(error.code, "The observation is no longer available.");
       case "edition_unavailable":
-        return request.operation === "dashboard.graphics" || request.operation.startsWith("magazine.")
+        return request.operation.startsWith("magazine.")
           ? failure(error.code, "The Wick edition is no longer available.")
           : failure("service_error", `The Waystation service could not complete ${request.operation}.`);
       case "graphics_unavailable":
@@ -182,9 +170,6 @@ async function reply(args) {
       case "revision_conflict":
         return failure(error.code, "The observation changed. Review the latest version before saving.");
       case "write_outcome_unknown": {
-        if (request.operation === "dashboard.refresh") {
-          return failure(error.code, "The dashboard refresh may have started. Check its outcome before trying again.");
-        }
         const resource = request.operation === "creation.remember" ? "checkout" :
           request.operation === "settings.update" ? "settings" : "observation";
         return failure(error.code, `The ${resource} write may have succeeded. Check the service before trying again.`);

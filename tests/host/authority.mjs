@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { startService } from "../../src/service-socket.mjs";
 import { startHttpsFixture } from "../https-fixture.mjs";
 
-export async function startHostAuthority(t, { store, applicationWrite = false, protectedKnowledge = false, dashboard }) {
+export async function startHostAuthority(t, { store, applicationWrite = false, protectedKnowledge = false }) {
   const directory = mkdtempSync("/tmp/opencode/ws-host-authority-");
   const socket = join(directory, "daemon.sock");
   const hostId = protectedKnowledge ? "native-fixture" : undefined;
@@ -26,7 +26,7 @@ export async function startHostAuthority(t, { store, applicationWrite = false, p
       }
     }
   });
-  daemon = await startService({ store, socket, applicationWrite, knowledgeHosts, dashboard });
+  daemon = await startService({ store, socket, applicationWrite, knowledgeHosts });
   const { url, caFile } = await startHttpsFixture({ after: (close) => cleanup.push(close) }, directory, { socket });
   const knowledgeHostFile = protectedKnowledge ? join(directory, "host.json") : undefined;
   if (knowledgeHostFile) {

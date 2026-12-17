@@ -11,7 +11,7 @@ The release directory has exactly two entries:
 ```text
 <artifact>/
   app/       Expanded npm package, with its production node_modules
-  herdr/     layouts/waystation.json and the version's three Waystation mods
+  herdr/     layouts/waystation.json and the version's four Waystation mods
 ```
 
 Take both trees from the same release. Include the packaged CLI executables, including `app/bin/waystation-herdr.mjs`, and preserve their executable bits. Dependency symlinks must be relative and resolve inside `app/`; the installer rejects symlinks in the Herdr payload. Do not include environment files, credentials, stores, or host configuration.
@@ -91,10 +91,6 @@ Pass the reviewed manuscript as JSON on stdin. For status, put `{"jobId":"…"}`
 
 ## Activate and verify
 
-**For a local-only dashboard archive, upgrade the daemon before opting in to Git tracking.** Keep the old daemon active for the installer preflight, and leave the archive local-only through apply and verify. The installer may restart the previous daemon if activation fails. Once you have verified the compatible daemon, seek separate approval for the [dashboard migration](waystation-dashboard-migration.md). If the nightly job still uses the old launcher, complete its cutover before applying the upgrade.
-
-**Before upgrading a store with migrated dashboard history, identify a compatible rollback release.** Do not plan to fall back to a legacy release that writes dashboard editions to the sibling local archive. See the [coordinated dashboard rollback procedure](waystation-dashboard-migration.md#coordinated-rollback).
-
 Use absolute paths in `host.json`. Inspect the staged release and host settings before applying:
 
 ```sh
@@ -129,8 +125,6 @@ Changing the recorded OpenCode profile or managed CLI path also keeps the older 
 The installer leaves the pair in place when it cannot validate the chain, finds an extra backup in the transaction, or finds a reference from the nightly job, the Wick daily app link, a sibling launcher in the configured CLI directory, installed client settings, a running process, or C's rollback. A retained release archive is eligible only if its bytes match the checksum and its build and smoke records tie that checksum to the applied payload digest. Rotation reports its result on stderr without changing the successful apply result. If it reports incomplete removal, inspect the named pair before upgrading again. There is no scheduled cleanup or general sweep, and `verify`, repeated `apply`, and `rollback` do not retire older pairs.
 
 ## Roll back
-
-**After dashboard migration, run installer rollback only if the target release supports the migrated `data/dashboard/` archive.** Installer rollback changes application files and the running service, not the store or its tracking policy. Do not allow a legacy service to write to the local archive. If the previous release is incompatible, stop and follow the [coordinated dashboard rollback procedure](waystation-dashboard-migration.md#coordinated-rollback) instead.
 
 ```sh
 node scripts/waystation-install.mjs rollback \

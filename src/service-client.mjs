@@ -3,7 +3,6 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "
 import { isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { isCanonicalGitHubRepository } from "./github-repository.mjs";
-import { projectDashboardEdition, validDashboardInput, validDashboardResult } from "./dashboard-client.mjs";
 import { matchesIssueList } from "./issue-list.mjs";
 import { validMagazineInput, validateMagazineResult } from "./magazine-document.mjs";
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
@@ -16,8 +15,6 @@ const unknownObservationWrite = () => Object.assign(
   new Error("Observation write outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
 const unknownCreationWrite = () => Object.assign(
   new Error("Creation write outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
-const unknownDashboardRefresh = () => Object.assign(
-  new Error("Dashboard refresh outcome unknown; reconcile the request before retrying"), { code: "write_outcome_unknown" });
 const unknownSettingsWrite = () => Object.assign(
   new Error("Settings save outcome unknown; re-read before retrying"), { code: "write_outcome_unknown" });
 
@@ -173,11 +170,10 @@ function attachProjectAliases(body, header) {
 
 function postService({ url }, path, body, signal, observation = false, write = false, issue = false, host = null, workReferences) {
   const creation = path.startsWith("/v1/creation/");
-  const dashboard = path.startsWith("/v1/wick/dashboard/");
   const magazine = path.startsWith("/v1/wick/magazine/");
   const settings = path.startsWith("/v1/settings/");
   const resource = issue ? "issue" : observation ? "observation" : creation ? "creation" :
-    dashboard ? "Wick dashboard" : settings ? "settings" : path.startsWith("/v1/wick/") ? "Wick" : "work";
+    settings ? "settings" : path.startsWith("/v1/wick/") ? "Wick" : "work";
   return new Promise((resolveResponse, reject) => {
     let req;
     let timer;
@@ -197,8 +193,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
       settle(write && attempted && !definitive && !tlsNotAuthenticated
         ? host ? new Error("Knowledge write outcome unknown; re-read before retrying") :
           issue ? new Error("Issue write outcome unknown; re-read before retrying") :
-            creation ? unknownCreationWrite() : dashboard ? unknownDashboardRefresh() :
-              settings ? unknownSettingsWrite() : unknownObservationWrite()
+            creation ? unknownCreationWrite() : settings ? unknownSettingsWrite() : unknownObservationWrite()
         : host ? new Error("Knowledge service request failed") : error);
       req?.destroy();
     };
@@ -266,7 +261,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                  return;
                }
              }
-               if (write || host || observation || creation || dashboard || magazine || settings) {
+                if (write || host || observation || creation || magazine || settings) {
               let response;
               try { response = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* ambiguous reply */ }
               const known = host ? new Map([
@@ -289,13 +284,9 @@ function postService({ url }, path, body, signal, observation = false, write = f
                   [415, ["json_required"]],
                   ...(path === "/v1/creation/remember" ? [[503, ["service_busy"]]] : []),
                    ]) : magazine ? new Map([
-                     [400, ["invalid_request"]], [404, ["edition_unavailable", "project_unregistered"]],
-                   ]) : dashboard ? new Map([
-                   [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
-                    [404, ["project_unregistered", "project_unavailable", "not_found",
-                      ...(path === "/v1/wick/dashboard/edition" ? ["edition_unavailable"] : [])]],
-                   [413, ["body_too_large"]], [415, ["json_required"]],
-                 ]) : settings ? new Map([
+                      [400, ["invalid_request"]], [403, ["investigation_unavailable"]],
+                      [404, ["edition_unavailable", "project_unregistered"]],
+                    ]) : settings ? new Map([
                    [400, ["invalid_request", "invalid_json"]], [403, ["write_disabled"]],
                    [404, ["not_found"]], [408, ["request_timeout"]], [413, ["body_too_large"]],
                    [415, ["json_required"]], [503, ["service_busy"]],
@@ -313,7 +304,7 @@ function postService({ url }, path, body, signal, observation = false, write = f
                const conflict = observation && res.statusCode === 409 && (rejected || !write);
                const error = new Error(conflict ? "Revision conflict: observation has changed"
                  : `Service ${resource} request failed (HTTP ${res.statusCode}${rejected && (write || creation) ? `: ${response.error}` : ""})`);
-                 if (rejected && (observation || creation || dashboard || magazine || settings)) error.code = response.error;
+                  if (rejected && (observation || creation || magazine || settings)) error.code = response.error;
                fail(error, rejected);
                return;
              }
@@ -1052,28 +1043,10 @@ export async function serviceMagazine(operation, input, env = process.env) {
   return result;
 }
 
-export async function serviceDashboard(operation, input, env = process.env) {
-  const config = serviceConfig(env);
-  // Graphics lifecycle operations belong only to the local Herdr adapter.
-  if (!["latest", "refresh", "wait", "history", "edition"].includes(operation) ||
-      !validDashboardInput(operation, input)) throw new Error("Invalid Wick dashboard request");
-  const { project } = config;
-  const refresh = operation === "refresh";
-  const body = project === undefined ? input : { ...input, project };
-  const result = await postService(config, `/v1/wick/dashboard/${operation}`, body, undefined, false, refresh);
-  if (!validDashboardResult(operation, input, result, project, (slug) => canonicalProject(result, slug))) {
-    throw refresh ? unknownDashboardRefresh() : new Error("Invalid Wick dashboard response");
-  }
-  if ((operation === "latest" || operation === "edition") && result.edition !== null) {
-    return { ...result, edition: projectDashboardEdition(result.edition) };
-  }
-  return result;
-}
-
-// Unlike the operator-facing Dashboard operations, investigation scope is
-// derived exclusively from the authority's run capability, not client config.
-export function serviceDashboardInvestigate(input, env, signal) {
-  return postService(serviceConfig(env), "/v1/wick/dashboard/investigate", input, signal);
+// Investigation scope is derived exclusively from the authority's run
+// capability, not client config.
+export function serviceMagazineInvestigate(input, env, signal) {
+  return postService(serviceConfig(env), "/v1/wick/magazine/investigate", input, signal);
 }
 
 function selectionScope(input, project) {
