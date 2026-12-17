@@ -218,7 +218,7 @@ def main():
                 selection(host)
             else:
                 from work import work
-                work(host)
+                work(host, sys.argv[5])
 
 
 if __name__ == "__main__":

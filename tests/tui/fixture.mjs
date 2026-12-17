@@ -49,13 +49,17 @@ function packPlugin(fixture, env, probe) {
     assert.ok(Array.isArray(manifest.files) && manifest.files.length, "declare a public package files allowlist");
     for (const entry of manifest.files) {
       const parts = entry.split("/");
-      assert.ok(["src", "bin", "dist"].includes(parts[0]) && parts.every((part) => /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(part)),
+      const markdownDoc = parts[0] === "docs" && parts.length === 2 && extname(entry) === ".md";
+      const fileOnly = markdownDoc || entry === "scripts/waystation-nightly.mjs";
+      assert.ok((["src", "bin", "dist"].includes(parts[0]) || fileOnly) &&
+        parts.every((part) => /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(part)),
         `unsafe or unsupported package files entry: ${entry}`);
       let current = root;
       for (const part of parts) {
         current = join(current, part);
         assert.ok(!lstatSync(current).isSymbolicLink(), `unsafe package parent: ${current}`);
       }
+      if (fileOnly) assert.ok(lstatSync(current).isFile(), `expected a package file: ${entry}`);
       stageTree(current, join(stage, entry));
     }
   }
@@ -78,7 +82,7 @@ function installFromGit(fixture, env, tag) {
 
 function gitFixtures(fixture, env) {
   const git = (...args) => command("git", args, fixture, env);
-  for (const project of ["alpha", "beta", "empty"]) {
+  for (const project of ["alpha", "beta", "empty", "unlinked"]) {
     git("init", "-q", join(fixture, project));
     git("-C", join(fixture, project), "remote", "add", "origin", `git@github.com:fixture/${project}.git`);
     git("-C", join(fixture, project), "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
@@ -87,14 +91,15 @@ function gitFixtures(fixture, env) {
   git("-C", join(fixture, "alpha"), "worktree", "add", "-q", "-b", "linked", join(fixture, "alpha-linked"));
 }
 
-function seedStore(fixture, installed, env, dependencies) {
+function seedStore(fixture, installed, env, dependencies, alphaName) {
   const cli = join(installed, "bin", "waystation.mjs");
   const waystation = (...args) => sandbox(fixture, env, [
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--", "/usr/bin/node", cli, ...args,
   ]);
   waystation("init");
-  for (const project of ["alpha", "beta", "empty"]) {
+  waystation("register", "alpha", join(fixture, "alpha"), ...(alphaName ? ["--name", alphaName] : []));
+  for (const project of ["beta", "empty"]) {
     waystation("register", project, join(fixture, project));
   }
   sandbox(fixture, env, [
@@ -131,11 +136,13 @@ export function runFixture(t, mode, { target = "installed", source = "pack", tag
   const installed = mode === "probe" || source === "pack"
     ? packPlugin(fixture, env, mode === "probe")
     : installFromGit(fixture, env, tag);
+  // Release installs exercise a stable ID label; current source exercises display names.
+  const alphaName = mode === "work" && source === "pack" ? "Platform Team" : undefined;
   const dependencies = realpathSync(join(root, "node_modules"));
   if (mode !== "probe") {
     // Node's ESM resolver needs a fixture-local ancestor for the checkout's
     // installed dependency tree. Expose it read-only in the host sandbox.
-    seedStore(fixture, installed, env, dependencies);
+    seedStore(fixture, installed, env, dependencies, alphaName);
   }
   // The checkout form lets OpenCode resolve the plugin straight from the
   // local working tree. The probe keeps its stub because terminal.py loads it
@@ -154,7 +161,7 @@ export function runFixture(t, mode, { target = "installed", source = "pack", tag
     "--ro-bind", dependencies, join(fixture, "node_modules"),
     "--ro-bind", helpers, "/tui",
     "--ro-bind", join(root, "tests", "https-fixture.mjs"), "/https-fixture.mjs",
-    "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode, installed,
+    "--", "/usr/bin/python3", "-B", "-u", "/tui/terminal.py", fixture, binary, mode, installed, alphaName ?? "alpha",
   ], 100_000);
   if (output.trim()) t.diagnostic(output.trim());
 }
