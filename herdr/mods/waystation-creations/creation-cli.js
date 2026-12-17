@@ -44,7 +44,7 @@ export function projectName(projectNames, project) {
 
 // RFC 3492 decoding for a DNS-length A-label. Some URL runtimes pass invalid
 // ASCII A-labels through unchanged; validate IDNA by round-tripping Unicode.
-// Keep this in sync with Wick Dashboard (Herdr isolates mod imports).
+// Keep this in sync with the Wick reader (Herdr isolates mod imports).
 function decodeALabel(label) {
   const encoded = label.slice(4);
   const delimiter = encoded.lastIndexOf("-");

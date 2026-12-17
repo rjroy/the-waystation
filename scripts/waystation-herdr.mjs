@@ -1,26 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { cleanAbsolute, PlanError, validClientService } from "./waystation-install.mjs";
+import { cleanAbsolute, layoutPath, managedMods, PlanError, validClientService } from "./waystation-install.mjs";
 
-export const layoutPath = "layouts/waystation.json";
-const modFiles = {
-  "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
-  "waystation-chrome": [
-    "approved-a5.svg", "fonts/IMFellEnglishSC-Regular.ttf", "fonts/OFL-IMFellEnglishSC.txt",
-    "fonts/OFL-SourceSans3.txt", "fonts/SourceSans3-Bold.ttf", "fonts/SourceSans3-Medium.ttf",
-    "fonts/SourceSans3-Regular.ttf", "fonts/SourceSans3-SemiBold.ttf",
-  ],
-  "waystation-creations": [
-    "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
-    "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
-    "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
-    "icons/wick-dashboard.svg",
-  ],
-  "wick-dashboard": [],
-};
-export const managedMods = Object.freeze(Object.entries(modFiles).flatMap(([mod, files]) =>
-  ["mod.json", "main.js", ...files].map((file) => `mods/${mod}/${file}`)));
+export { layoutPath, managedMods };
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const artifactError = "artifact_incompatible";
 const targetError = "target_drift";
@@ -98,12 +81,13 @@ function parseLayout(image, path, code) {
   }
 }
 
-const dashboardObserverId = "wick-dashboard-observer";
-const isDashboardObserver = node =>
+// Preserve the stored IDs: Magazine uses this observer for its native readiness handshake.
+const magazineObserverId = "wick-dashboard-observer";
+const isMagazineObserver = node =>
   node.content?.mod === "wick-dashboard" && node.content.props?.observer === true;
 const visible = node => !Object.hasOwn(node, "hidden") || node.hidden === false;
 
-function dashboardSpacer(nodes, root) {
+function observerSpacer(nodes, root) {
   const work = nodes.filter(({ node }) => node.id === "work");
   const bottom = nodes.filter(({ node }) => node.id === "work-bottom");
   if (root.type !== "row" || !visible(root) || work.length !== 1 || bottom.length !== 1) return null;
@@ -177,15 +161,15 @@ function layoutAnchors(layout, path, code, packaged) {
       fail(code, path, "Expected weighted upper sidebar sections and independently resizable fixed Observations and Wick blocks.");
     }
   }
-  const spacer = dashboardSpacer(nodes, layout);
-  const observers = nodes.filter(({ node }) => node.id === dashboardObserverId || isDashboardObserver(node));
+  const spacer = observerSpacer(nodes, layout);
+  const observers = nodes.filter(({ node }) => node.id === magazineObserverId || isMagazineObserver(node));
   const observer = observers.length === 1 && observers[0].parent === spacer &&
-    spacer?.children.length === 1 && observers[0].node.id === dashboardObserverId &&
+    spacer?.children.length === 1 && observers[0].node.id === magazineObserverId &&
     observers[0].node.type === "block" && visible(observers[0].node) &&
     isDeepStrictEqual(observers[0].node.content, { mod: "wick-dashboard", props: { observer: true } }) ?
     observers[0].node : null;
   return { spaces, wick, upper, list, insertAt, group, groupAt, observer,
-    emptyDashboardSpacer: !observers.length && spacer?.children.length === 0 ? spacer : null };
+    emptyObserverSpacer: !observers.length && spacer?.children.length === 0 ? spacer : null };
 }
 
 function addChange(changes, path, before, source, nextBytes = source.bytes) {
@@ -243,8 +227,8 @@ export function planHerdrLayout({ source, sourcePath, before, path, waystationSe
     anchors.list.children.splice(anchors.groupAt, anchors.group.length, upper);
     edited = true;
   }
-  if (anchors.emptyDashboardSpacer && packagedAnchors.observer) {
-    anchors.emptyDashboardSpacer.children.push(packagedAnchors.observer);
+  if (anchors.emptyObserverSpacer && packagedAnchors.observer) {
+    anchors.emptyObserverSpacer.children.push(packagedAnchors.observer);
     edited = true;
   }
 

@@ -100,16 +100,16 @@ exec /usr/bin/git "$@"
     if (enabled) writeFileSync(join(dir, name), "");
     else rmSync(join(dir, name), { force: true });
   }
-  async function launch(name, { enabled = true, model = approvedProvider.model, probe = false, forkProbe = false } = {}) {
+  async function launch(name, { enabled = true, probe = false, forkProbe = false } = {}) {
     if (enabled) assert.ok(existsSync(operator), "Missing authority-local magazine commission/status/cancel CLI");
     const socketPath = join(dir, `${name}.sock`);
     const operatorSocket = join(dir, `${name}-op.sock`);
-    const env = { ...profile, PATH: `${shims}:${profile.PATH}`, WAYSTATION_WICK_MODEL: model,
+    const env = { ...profile, PATH: `${shims}:${profile.PATH}`,
       ...(probe || forkProbe ? { WS_PRESS_PROBE_DIR: dir } : {}),
       ...(forkProbe ? { NODE_OPTIONS: `--import=${probeModule}` } : {}) };
     const args = [...(probe && !forkProbe ? ["--import", probeModule] : []), daemon, dir, socketPath, operatorSocket, enabled ? "on" : "off"];
     const child = spawn(process.execPath, args, {
-      cwd: f.dashboardDirectory, env, stdio: ["ignore", "ignore", "pipe"],
+      cwd: f.magazineDirectory, env, stdio: ["ignore", "ignore", "pipe"],
     });
     let stderr = "", exit;
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-20_000); });
@@ -226,7 +226,6 @@ test("magazine reads work with the press off, and neither ingress nor Herdr can 
     assert.equal((await service.read(`magazine.${op}`)).ok, false);
   }
   assert.deepEqual(f.events("inference"), []);
-  assert.deepEqual(f.events("dashboard"), [], "empty magazine must not create a Dashboard edition");
 });
 
 test("magazine raster reaches the private native cache only after an exact authorized read", { timeout: 30_000 }, async t => {
@@ -316,9 +315,6 @@ test("serial authority-local publication, exact-address replay and local graphic
   const [first, duplicate] = await Promise.all([service.submit("first"), service.submit("first")]);
   assert.equal(duplicate.id, first.id, "duplicate requests attach to the same durable job");
   await until(() => f.events("inference").length === 1, "first pitch inference");
-  const dashboard = success(await service.read("dashboard.refresh", { requestId: "c6cc43df-8033-46c4-85a2-32e9ba2dd1db", trigger: "manual" }));
-  assert.notEqual(dashboard.status, "started", "magazine and Dashboard share the active slot");
-  assert.deepEqual(f.events("dashboard"), []);
   f.set("hold-pitch", false);
   const firstEdition = await published(service, first);
   const firstAddress = addressFor(firstEdition);
@@ -340,8 +336,6 @@ test("serial authority-local publication, exact-address replay and local graphic
   f.set("hold-pitch");
   const second = await service.submit("second");
   await until(() => f.events("inference").filter(({ kind }) => kind === "pitch").length === 2, "next issue in production");
-  const replacementModel = "fixture-provider/replacement#balanced";
-  assert.equal(success(await service.read("settings.update", { wickModel: replacementModel })).wickModel, replacementModel);
   assert.deepEqual(await manifest(service), firstEdition);
   assert.deepEqual(success(await service.read("magazine.page", firstAddress)), firstPage);
   f.set("hold-pitch", false);
@@ -372,23 +366,12 @@ test("serial authority-local publication, exact-address replay and local graphic
   denied(await service.read("magazine.page", firstAddress));
   denied(await service.read("magazine.graphics", firstAddress));
   assert.deepEqual(await manifest(service), secondEdition);
-  assert.deepEqual(f.events("dashboard"), []);
-  const legacy = success(await service.read("dashboard.refresh", { trigger: "manual", requestId: "69b4d28b-100e-49e4-9fce-a4842f0c714b" }, "alpha"));
-  assert.equal(legacy.status, "started");
-  await until(async () => {
-    const { status } = success(await service.read("dashboard.wait", { runId: legacy.run.id }, "alpha"));
-    if (status === "pending") return false;
-    assert.equal(status, "published");
-    return true;
-  }, "the old V1 chain to publish without the magazine");
 
   const inferenceCount = f.events("inference").length;
   await service.stop();
   const reader = await f.launch("read-only", { enabled: false });
   assert.deepEqual(await manifest(reader), secondEdition);
-  assert.equal(success(await reader.read("dashboard.latest", {}, "alpha")).edition.document.version, 1);
   assert.equal(f.events("inference").length, inferenceCount);
-  assert.equal(f.events("dashboard").length, 1);
   const secondAddress = addressFor(secondEdition);
   success(await reader.read("magazine.graphics", secondAddress)); // Warm the new client's cache.
   f.f.revokeProject("beta");
@@ -496,7 +479,7 @@ test("the durable head, not the job acknowledgement, decides recovery around the
   assert.deepEqual(await manifest(service, saved.editionId), saved);
 });
 
-test("restart preserves the approved provider and an unknown charge without sending the job to new defaults", { timeout: 55_000 }, async (t) => {
+test("restart preserves the approved provider and an unknown charge without replaying the assignment", { timeout: 55_000 }, async (t) => {
   const f = fixture(t);
   let service = await f.launch("unknown");
   f.set("hold-pitch");
@@ -506,9 +489,7 @@ test("restart preserves the approved provider and an unknown charge without send
   assert.equal((await service.stop()).signal, "SIGKILL");
   f.set("hold-pitch", false);
   f.set("provider-unavailable");
-  const replacement = "fixture-provider/replacement#balanced";
-  service = await f.launch("unknown-restart", { model: replacement });
-  assert.equal(success(await service.read("settings.get")).wickModel, replacement);
+  service = await f.launch("unknown-restart");
   const resumed = await service.submit("unknown-outcome");
   assert.equal(resumed.id, job.id);
   const result = await service.terminal(resumed);
@@ -516,7 +497,7 @@ test("restart preserves the approved provider and an unknown charge without send
   assert.deepEqual(result.authorization.provider, approvedProvider);
   assert.equal(result.usage.assignments, 1);
   assert.equal(result.usage.uncertainCost, charge.cost);
-  assert.deepEqual(f.events("inference"), [running], "an unknown provider outcome cannot be replayed or sent to replacement");
+  assert.deepEqual(f.events("inference"), [running], "an unknown provider outcome cannot be replayed");
   assert.equal(await manifest(service), null);
 });
 

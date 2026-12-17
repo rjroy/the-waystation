@@ -22,8 +22,7 @@ import { authenticateKnowledgeHost, validateKnowledgeHosts } from "./knowledge-h
 import { uuidPattern, validKnowledgePath, validKnowledgeScope } from "./knowledge-transaction.mjs";
 import { creationOperation, creationRequest, resolveWickCheckout } from "./creation-checkouts.mjs";
 import { reconcileWickLocked, stageWickFinish, startWickWorker, wickOptions, wickReadLocked } from "./wick-worker.mjs";
-import { dashboardService } from "./dashboard-service.mjs";
-import { dashboardOperation } from "./dashboard-store.mjs";
+import { magazineInvestigationFor, unavailableMagazineEvidence } from "./magazine-investigation.mjs";
 import { hasMagazineStore, magazineRead, pruneMagazineStore } from "./magazine-store.mjs";
 import { projectSlug, object } from "./magazine-assignment.mjs";
 import { validMagazineInput } from "./magazine-document.mjs";
@@ -591,7 +590,7 @@ const queuedReadOperations = new Set([
   "work", "issue", "issue-list", "application-issue/find", "application-issue/get",
   "creation/list", "creation/identify",
   "observation/projects", "observation/overview", "observation/list", "observation/get",
-  "wick-read", "dashboard/latest", "dashboard/history", "dashboard/edition", "settings/get",
+  "wick-read", "settings/get",
   "magazine/manifest", "magazine/page",
 ]);
 
@@ -722,7 +721,7 @@ function workers(store, maxPending = 0) {
 
 export async function startService({
   store: configuredStore, socket, signal, ingress, selection, observationWrite, applicationWrite,
-  knowledgeHosts, wick, dashboard, wickModel, magazine,
+  knowledgeHosts, wick, wickModel, magazine,
 }) {
   if (ingress !== undefined && (!ingress || typeof ingress !== "object" || Array.isArray(ingress) ||
       !["local", "tailscale"].includes(ingress.mode) || Object.keys(ingress).some((key) => key !== "mode"))) {
@@ -737,12 +736,12 @@ export async function startService({
   }
   const hooks = ["reserveInference", "beforeGuardOpen", "beforeHeadSwitch", "afterHeadSwitch", "clock", "runner"];
   if (magazine !== undefined && (!object(magazine) || magazine.operatorSocket === socket ||
-      ((magazine.reserveInference !== undefined || magazine.dashboardDirectory !== undefined) &&
-        (typeof magazine.dashboardDirectory !== "string" || !isAbsolute(magazine.dashboardDirectory))) ||
+      ((magazine.reserveInference !== undefined || magazine.magazineDirectory !== undefined) &&
+        (typeof magazine.magazineDirectory !== "string" || !isAbsolute(magazine.magazineDirectory))) ||
       (magazine.runner && (typeof magazine.reserveInference !== "function" || magazine.runner.requiresMagazineReservation !== true ||
-        typeof magazine.runner.cancelDashboard !== "function")) ||
+        typeof magazine.runner.cancelMagazine !== "function")) ||
       Object.keys(magazine).some(key => hooks.includes(key) ? typeof magazine[key] !== "function"
-        : !["operatorSocket", "dashboardDirectory"].includes(key)))) {
+        : !["operatorSocket", "magazineDirectory"].includes(key)))) {
     throw new Error("Invalid Wick magazine authority configuration");
   }
   const magazineOptions = magazine && { ...magazine };
@@ -751,10 +750,9 @@ export async function startService({
   const hosts = validateKnowledgeHosts(knowledgeHosts);
   const store = storePath(configuredStore);
   const wickConfig = wickOptions(wick, ({ project }) => wickPool.run("wick-checkout", undefined, undefined, { project }).promise);
-  const fallbackModel = wickModel ?? wick?.model ?? dashboard?.model ?? defaultWickModel;
+  const fallbackModel = wickModel ?? wick?.model ?? defaultWickModel;
   const wickPool = wickConfig ? workers(store) : null;
   const pool = workers(store, foregroundPendingLimit);
-  const dashboardHandler = dashboardService(store, dashboard, pool, dashboard ? workers(store) : null, workers(store), fallbackModel);
   validateSocketPath(socket);
   // Cooperating launchers cannot race each other between the check and bind.
   // A stale guard is deliberately not removed automatically.
@@ -770,7 +768,6 @@ export async function startService({
     if (operator?.listening) operator.close();
     clearTimeout(retentionTimer);
     magazineMaintenance?.stop();
-    dashboardHandler.stop();
     wickWorker?.stop();
     wickPool?.stop();
     pool.stop();
@@ -780,9 +777,9 @@ export async function startService({
     if (signal?.aborted) throw new Error("Service startup cancelled");
     ensureAbsent(socket);
     await pool.run("startup").promise;
-    // Generators already required a valid bootstrap model. A saved override
-    // can replace it; with generation off, an operator can repair it via Settings.
-    if ((wickConfig || dashboard) && !validWickModel(fallbackModel)) effectiveWickModel(store, fallbackModel);
+    // A saved override can replace an invalid bootstrap model. With the
+    // What's Next worker off, an operator can repair it via Settings.
+    if (wickConfig && !validWickModel(fallbackModel)) effectiveWickModel(store, fallbackModel);
     const handleSelection = selection === undefined ? null : selectionRegistry(selection, () => pool.run("startup").promise);
     const reservations = dispatchReservations();
     let heavyKnowledgeRequests = 0;
@@ -793,7 +790,7 @@ export async function startService({
       const selectionRoute = req.url === "/v1/selection/report" || req.url === "/v1/selection/lookup";
       const issueRoute = req.url === "/v1/work/issue";
       const wickRoute = /^\/v1\/wick\/(latest|issue)$/.exec(req.url)?.[1];
-      const dashboardRoute = /^\/v1\/wick\/dashboard\/(latest|refresh|wait|history|edition|investigate)$/.exec(req.url)?.[1];
+      const magazineInvestigateRoute = req.url === "/v1/wick/magazine/investigate";
       const magazineRoute = /^\/v1\/wick\/magazine\/(manifest|page)$/.exec(req.url)?.[1];
       const settingsRoute = req.url === "/v1/settings/get" ? "get" : req.url === "/v1/settings/update" ? "update" : null;
       const creationRoute = /^\/v1\/creation\/(list|identify|remember|resolve)$/.exec(req.url)?.[1];
@@ -803,7 +800,8 @@ export async function startService({
       const hostOperation = /^\/v1\/knowledge\/host\/(add|patch|remove|import|proposal-get|proposal-edit|accept|reject|dispatch-prepare|dispatch-bind|dispatch-check)$/.exec(req.url)?.[1];
       const observation = /^\/v1\/observation\/(projects|overview|list|get|create|patch)$/.exec(req.url)?.[1];
       if (req.url !== "/v1/work" && !issueRoute && !wickRoute && !creationRoute && !applicationIssueRoute && !readRoute &&
-          !dashboardRoute && !magazineRoute && !settingsRoute && !hostOperation && !observation && !(selectionRoute && handleSelection)) {
+          !magazineInvestigateRoute && !magazineRoute && !settingsRoute && !hostOperation && !observation &&
+          !(selectionRoute && handleSelection)) {
         reply(res, 404, { error: "not_found" }); return;
       }
       let host;
@@ -833,6 +831,26 @@ export async function startService({
         res.once("close", release);
       }
       readBody(req, res, async (body) => {
+        if (magazineInvestigateRoute) {
+          // An active authority-local run and its capability grant access.
+          // Client selectors and regular Magazine read permissions do not.
+          let result;
+          try {
+            if (!magazineShutdown.signal.aborted) {
+              result = await magazineInvestigationFor(store, body)?.();
+            }
+          } catch {
+            // Do not disclose why a capability or its evidence query failed.
+            log("Magazine investigation failed");
+          }
+          if (!res.destroyed) {
+            const issued = result && !result.error;
+            log("Magazine investigation %s", issued ? "issued" : "denied");
+            if (issued) reply(res, 200, result);
+            else reply(res, 403, unavailableMagazineEvidence);
+          }
+          return;
+        }
         if (magazineRoute) {
           if (!object(body)) return reply(res, 400, { error: "invalid_request" });
           const { project, ...input } = body;
@@ -840,7 +858,7 @@ export async function startService({
             return reply(res, 400, { error: "invalid_request" });
           }
           try {
-            const now = (magazineOptions?.clock ?? dashboard?.clock)?.();
+            const now = magazineOptions?.clock?.();
             if (now !== undefined && (!Number.isSafeInteger(now) || now < 0)) throw new Error("Invalid clock");
             const task = pool.run(`magazine/${magazineRoute}`, undefined, undefined, { input: body, now }, res);
             res.once("close", task.cancel);
@@ -883,11 +901,6 @@ export async function startService({
           } finally {
             res.off("close", cancelOnClose);
           }
-          return;
-        }
-        if (dashboardRoute) {
-          const result = await dashboardHandler.handle(dashboardRoute, body, res);
-          if (!res.destroyed) reply(res, result.status, result.body, result.aliases);
           return;
         }
         if (creationRoute) {
@@ -1121,13 +1134,12 @@ export async function startService({
     }
     await listenPrivate(server, socket);
     if (signal?.aborted) throw new Error("Service startup cancelled");
-    dashboardHandler.startRetention();
     if (!magazineOptions) {
       const sweep = async () => {
         try {
           if (hasMagazineStore(store)) {
             magazineMaintenance ??= workers(store);
-            await magazineMaintenance.run("magazine-prune", undefined, undefined, { now: dashboard?.clock?.() }).promise;
+            await magazineMaintenance.run("magazine-prune").promise;
           }
         } catch { log("Magazine retention unavailable"); }
         if (!magazineShutdown.signal.aborted) {
@@ -1185,9 +1197,8 @@ if (process.argv[1] === workerFile && process.argv[2] === "--service-worker" && 
             : operation === "wick-read" ? wickRead(store, scope, id, request)
             : operation === "settings/get" ? effectiveWickModel(store, request.fallbackModel)
             : operation === "settings/update" ? withStoreLockTimeout(store, () => saveWickModelLocked(store, request.wickModel), 3)
-            : operation.startsWith("dashboard/") ? dashboardOperation(store, operation.slice(10), request)
             : operation.startsWith("magazine/") ? magazineRead(store, operation.slice(9), request)
-            : operation === "magazine-prune" ? pruneMagazineStore(store, request.now)
+            : operation === "magazine-prune" ? pruneMagazineStore(store)
             : operation === "wick-checkout" ? resolveWickCheckout(store, request.project)
             : /^wick-(scan|begin|finish)$/.test(operation)
               ? withStoreLockTimeout(store, () => reconcileWickLocked(store, operation.slice(5), request), 3)

@@ -339,7 +339,7 @@ function stageFixture(t) {
     "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js",
     "project-icon.js", "sidebar.js", "spaces.js", "wick-cli.js", "wick-sidebar.js",
   ]) write(join(creations, name), `Fixture file: ${name}\n`);
-  for (const name of ["cube", "binoculars", "compass-star", "wick-dashboard"]) {
+  for (const name of ["cube", "binoculars", "compass-star", "book-open"]) {
     write(join(creations, "icons", `${name}.svg`), `<svg id="${name}"/>\n`);
   }
   const dependency = join(f.artifact, "app/node_modules/fixture-dep/bin/fixture.js");

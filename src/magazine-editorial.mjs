@@ -2,7 +2,6 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
-import { dashboardNeedsRecovery, openDashboardLock, tryDashboardLock } from "./dashboard-store.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 import { magazinePageDigest, validateMagazineBundle } from "./magazine-document.mjs";
 import { openMagazineEvidence } from "./magazine-evidence-worker.mjs";
@@ -13,6 +12,7 @@ import {
 import {
   magazineDigest, magazineEvidenceAuthority, registerMagazineInvestigation, unavailableMagazineEvidence,
 } from "./magazine-investigation.mjs";
+import { legacyProducerNeedsRecovery, openMagazineProducerLock, tryMagazineProducerLock } from "./magazine-producer-lock.mjs";
 import { storePath } from "./work-query.mjs";
 
 const lease = 300_000;
@@ -188,7 +188,7 @@ export async function reconcileMagazineRun({ store, runner, signal, receipt }) {
   const previous = unconfirmedRuns.get(key);
   const run = receipt ?? previous;
   if (!run) return true;
-  requireEditorial(await runner.cancelDashboard({ ...run, signal }) !== false, "cleanup_unconfirmed");
+  requireEditorial(await runner.cancelMagazine({ ...run, signal }) !== false, "cleanup_unconfirmed");
   if (previous?.runId === run.runId && previous.binding === run.binding && unconfirmedRuns.get(key) === previous) {
     unconfirmedRuns.delete(key);
   }
@@ -196,9 +196,9 @@ export async function reconcileMagazineRun({ store, runner, signal, receipt }) {
 }
 
 // Checkout facts are observations, not an atomic lock across repositories.
-export function checkMagazineEditorialEvidence({ store, dashboardDirectory, authorization, receipt }) {
+export function checkMagazineEditorialEvidence({ store, magazineDirectory, authorization, receipt }) {
   requireEditorial(validMagazineAuthorization(authorization) && receipt?.version === 1, "invalid_receipt");
-  const authority = magazineEvidenceAuthority(storePath(store), authorization.scope, authorization.knowledge, dashboardDirectory);
+  const authority = magazineEvidenceAuthority(storePath(store), authorization.scope, authorization.knowledge, magazineDirectory);
   requireEditorial(authority.binding === receipt.binding, "evidence_or_scope_changed");
   authority.revalidate(receipt.dependencies);
 }
@@ -223,7 +223,7 @@ async function settleReservation(grant, fields) {
 // Only the local press may supply durable lifecycle callbacks. No callbacks,
 // approval, or resumed state are selected by model output or reader input.
 export async function runMagazineEditorial({
-  store: configuredStore, dashboardDirectory, authorization: approval, runner, signal,
+  store: configuredStore, magazineDirectory, authorization: approval, runner, signal,
   reserveInference, beforeGuardOpen, production,
 }) {
   const usage = { assignments: 0, cost: 0, uncertainCost: 0, ...production?.usage };
@@ -232,7 +232,7 @@ export async function runMagazineEditorial({
     status: value, ...(reason ? { reason } : {}), usage: { ...usage }, audit, ...result,
   });
   if (signal?.aborted) return status("cancelled", "cancelled");
-  if (!validMagazineAuthorization(approval) || !isAbsolute(dashboardDirectory ?? "") || typeof runner !== "function") {
+  if (!validMagazineAuthorization(approval) || !isAbsolute(magazineDirectory ?? "") || typeof runner !== "function") {
     return status("held", "invalid_authorization");
   }
   const authorization = structuredClone(approval);
@@ -364,8 +364,8 @@ export async function runMagazineEditorial({
     const investigate = investigation({ assignment, candidate, slate, notebook, sources, reads, live, token, evidenceState });
     let fd;
     try {
-      fd = openDashboardLock(store);
-      requireEditorial(tryDashboardLock(store, fd) && !dashboardNeedsRecovery(store), "shared_slot_busy");
+      fd = openMagazineProducerLock(store);
+      requireEditorial(tryMagazineProducerLock(store, fd) && !legacyProducerNeedsRecovery(store), "shared_slot_busy");
       checkTurn();
       if (reserveInference) {
         // This callback is a trusted authority integration, never RPC input
@@ -401,7 +401,7 @@ export async function runMagazineEditorial({
       const attempt = Promise.resolve().then(() => {
         checkTurn();
         return runner({
-          dashboardDirectory, runId, deadline, signal: turnSignal, evidenceToken: token,
+          magazineDirectory, runId, deadline, signal: turnSignal, evidenceToken: token,
           authorization: structuredClone(authorization), assignment: structuredClone(assignment),
           investigate, onUsage: (reported) => { actualCost = reported?.cost; },
           async onGuardBinding(identity) {
@@ -449,8 +449,8 @@ export async function runMagazineEditorial({
       clearTimeout(timer);
       let reservationSettled = !reservation;
       try {
-        if (binding && !cleanupConfirmed && runner.cancelDashboard) {
-          const run = { dashboardDirectory, runId, binding };
+        if (binding && !cleanupConfirmed && runner.cancelMagazine) {
+          const run = { magazineDirectory, runId, binding };
           unconfirmedRuns.set(store, run);
           const cleanupSignal = AbortSignal.timeout(10_000);
           try { cleanupConfirmed = await waitForAssignment(
@@ -558,7 +558,7 @@ export async function runMagazineEditorial({
   }
 
   try {
-    authority = await openMagazineEvidence({ store, scope, knowledge, dashboardDirectory, exactScope: !!production });
+    authority = await openMagazineEvidence({ store, scope, knowledge, magazineDirectory, exactScope: !!production });
     if (production) {
       requireEditorial(authority.binding === production.binding &&
         (!production.resume || production.resume.binding === authority.binding), "evidence_or_scope_changed");
@@ -648,7 +648,7 @@ export async function runMagazineEditorial({
     const receipt = structuredClone({ version: 1, binding: authority.binding, dependencies: [...dependencies.values()] });
     Object.defineProperties(result, {
       preflight: { value: () => {
-        checkMagazineEditorialEvidence({ store, dashboardDirectory, authorization, receipt });
+        checkMagazineEditorialEvidence({ store, magazineDirectory, authorization, receipt });
         eligible();
       } },
       receipt: { value: receipt },

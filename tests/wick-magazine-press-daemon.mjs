@@ -14,11 +14,9 @@ const server = await startService({
   socket,
   ingress: { mode: "local" },
   applicationWrite: true,
-  wickModel: process.env.WAYSTATION_WICK_MODEL,
-  dashboard: { runner, clock, cancel: runner.cancelDashboard },
   magazine: enabled === "off" ? undefined : {
     operatorSocket,
-    dashboardDirectory: process.cwd(),
+    magazineDirectory: process.cwd(),
     runner,
     reserveInference: pressReservation(dir),
     clock,

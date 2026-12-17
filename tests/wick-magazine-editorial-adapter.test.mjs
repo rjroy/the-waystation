@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import test from "node:test";
 import { registerWickGuard } from "../src/wick-guard.mjs";
 import { createWickOpenCodeRunner } from "../src/wick-opencode.mjs";
-import { dashboardRpc } from "../src/wick-rpc.mjs";
+import { magazineRpc } from "../src/wick-rpc.mjs";
 import { magazineScope } from "./herdr-wick-magazine-fixtures.mjs";
 import { approvedProvider } from "./wick-magazine-editorial-fixtures.mjs";
 
@@ -21,14 +21,6 @@ const reviewed = { candidateId: review.input.candidate.id, revision: review.inpu
   decision: "accept", reason: "Fixture-reviewed." };
 const charge = 0.125;
 const runtimeHeaders = { Authorization: "fixture-local-runtime-credential" };
-
-function requiresMagazineMode() {
-  const schema = dashboardRpc.methods.open.input;
-  assert.ok(Object.hasOwn(schema.properties, "assignment"),
-    "Missing phase 2 capability: guarded open must route an explicit magazine assignment distinct from V1/V2");
-  assert.ok(Object.hasOwn(schema.properties, "provider"),
-    "Missing phase 2 capability: guarded open must carry the approved inference provider binding");
-}
 
 async function runtime(t) {
   const directory = mkdtempSync("/tmp/opencode/ws-wick-editorial-adapter-");
@@ -70,7 +62,7 @@ async function runtime(t) {
   }
   const world = {
     location: { ...location, project: { id: "global", directory, canonical: directory } },
-    options: { dashboardDirectory: directory },
+    options: { magazineDirectory: directory },
     agent: {
       async list() { return { location, data: [] }; },
       async transform(transform) {
@@ -113,6 +105,8 @@ async function runtime(t) {
       investigation.push(call);
       return { items: [{ text: reviewText }], cursor: null };
     });
+  assert.equal(magazineRpc.id, "waystation-wick-magazine");
+  assert.deepEqual(rpcs.get(magazineRpc.id)?.contract, magazineRpc);
 
   const wire = {
     rpc(contract) {
@@ -185,7 +179,7 @@ async function runtime(t) {
   });
   function input(assignment = select, extra = {}) {
     return {
-      dashboardDirectory: directory, runId: randomUUID(), deadline: Date.now() + 60_000,
+      magazineDirectory: directory, runId: randomUUID(), deadline: Date.now() + 60_000,
       signal: new AbortController().signal, evidenceToken: randomBytes(32).toString("base64url"),
       assignment, authorization: { scope: structuredClone(magazineScope), provider: { ...approvedProvider },
         budget: { maxAssignments: 8, maxCost: 1, maxActiveMs: 40 * 60_000 }, knowledge: [] },
@@ -208,15 +202,14 @@ async function runtime(t) {
     loseCleanupAck() { confirmCleanup = false; } };
 }
 
-test("the real guarded adapter routes typed magazine turns, waits for binding and never gives review tools to V1/V2",
+test("the real guarded adapter routes typed magazine turns and waits for binding before disclosure",
   async (t) => {
-    requiresMagazineMode();
     const r = await runtime(t);
     r.setReply(reviewed);
     const call = r.input(review);
     r.setAfterInference(async ({ base, context }) => {
       assert.ok(Object.hasOwn(context.tools, draftTool), "a review receives the paged inspection tool");
-      for (const name of ["shell", "read", "subagent", "execute", "wick_dashboard_prior_edition"]) {
+      for (const name of ["shell", "read", "subagent", "execute", directoryTool, "wick_dashboard_prior_edition"]) {
         assert.ok(!Object.hasOwn(context.tools, name), `unexpected grant: ${name}`);
       }
       assert.deepEqual(context.system, []);
@@ -245,34 +238,15 @@ test("the real guarded adapter routes typed magazine turns, waits for binding an
     assert.ok(!text.includes(call.evidenceToken) && !text.includes(runtimeHeaders.Authorization));
     assert.equal(r.sessions.size, 0, "the real guard removed the session before accepting the output");
 
-    r.setAfterInference(({ context }) => {
-      assert.ok(!Object.hasOwn(context.tools, draftTool) && !Object.hasOwn(context.tools, directoryTool),
-        "an ordinary Dashboard turn must not acquire new magazine tools");
-    });
-    for (const version of [1, 2]) {
-      const document = version === 1
-        ? { version: 1, brief: { text: "Fixture Dashboard", refs: ["alpha"] }, blocks: [] }
-        : { version: 2, children: [{ type: "text", role: "fact", text: "Fixture Dashboard", refs: ["alpha"] }] };
-      r.setReply(document);
-      assert.deepEqual(await r.runner({
-        dashboardDirectory: call.dashboardDirectory, runId: randomUUID(), deadline: call.deadline,
-        publicationVersion: version, evidenceToken: randomBytes(32).toString("base64url"),
-        evidence: { projects: [{ project: "alpha" }], issues: [], series: [], sources: {} },
-        onGuardBinding: call.onGuardBinding,
-      }), document);
-    }
+    await assert.rejects(r.runner(r.input(select, { assignment: undefined })));
+    assert.equal(r.disclosures.length, 1, "a Magazine call without an assignment cannot enter inference");
   });
 
-test("a mutable shared model or endpoint cannot receive magazine material without the approved binding", async (t) => {
-  requiresMagazineMode();
+test("an unapproved model or endpoint cannot receive magazine material", async (t) => {
   const r = await runtime(t);
   assert.deepEqual((await r.runner(r.input())).output, selected);
-  // The common Dashboard default can change, but magazine assignments remain
-  // bound to the approved model, even on a fresh guarded session.
-  assert.deepEqual((await r.runner(r.input(select, { model: "replacement/alternate" }))).output, selected);
-  assert.equal(new Set(r.calls.filter(({ event }) => event === "create").map(({ id }) => id)).size, 2);
   assert.deepEqual(r.disclosures.map(({ model, endpoint }) => ({ model, endpoint })),
-    Array.from({ length: 2 }, () => ({ model, endpoint: approvedProvider.endpoint })));
+    [{ model, endpoint: approvedProvider.endpoint }]);
 
   r.setEndpoint("https://replacement.fixture.invalid/v1");
   await assert.rejects(r.runner(r.input()));
@@ -288,7 +262,7 @@ test("a mutable shared model or endpoint cannot receive magazine material withou
     async onGuardBinding() { throw new Error("Fixture lost binding acknowledgment"); },
   })));
   assert.equal(r.calls.filter(({ event }) => event === "create").length, beforeUnacknowledged);
-  assert.equal(r.disclosures.length, 2, "no inference body reached an unauthorized or unverifiable destination");
+  assert.equal(r.disclosures.length, 1, "no inference body reached an unauthorized or unverifiable destination");
   assert.equal(r.sessions.size, 0, "denied assignments cannot retain sessions");
 });
 
@@ -314,7 +288,6 @@ test("the approved alias and endpoint cannot disclose Wick material to a remappe
 });
 
 test("private review lookups are bounded by the real guard's per-assignment limits", async (t) => {
-  requiresMagazineMode();
   const r = await runtime(t);
   r.setReply(reviewed);
   r.setReviewText("é".repeat(7_500));
@@ -341,8 +314,7 @@ test("private review lookups are bounded by the real guard's per-assignment limi
   assert.deepEqual((await r.runner(r.input(review))).output, reviewed);
 });
 
-test("guarded magazine adapter discards wrong output types and unconfirmed cleanup, with no Dashboard fallback", async (t) => {
-  requiresMagazineMode();
+test("guarded magazine adapter discards wrong output types and unconfirmed cleanup without retrying", async (t) => {
   const r = await runtime(t);
   r.setReply({ version: 2, children: [{ type: "heading", text: "Article supplied instead of a decision" }] });
   await assert.rejects(r.runner(r.input()));
@@ -350,6 +322,6 @@ test("guarded magazine adapter discards wrong output types and unconfirmed clean
   r.setReply(selected);
   r.loseCleanupAck();
   await assert.rejects(r.runner(r.input()));
-  assert.equal(r.disclosures.length, 2, "the adapter never retries or switches to an ordinary Wick turn");
+  assert.equal(r.disclosures.length, 2, "the adapter does not retry either failed assignment");
   assert.equal(r.calls.filter(({ event }) => event === "cancel").length, 2);
 });

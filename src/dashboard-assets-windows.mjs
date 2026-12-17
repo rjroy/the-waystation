@@ -4,7 +4,7 @@ import { sep } from "node:path";
 const device = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i;
 const rejected = code => Object.assign(new Error("Windows asset cache rejected."), { code });
 
-export function windowsProfile(path) {
+function windowsProfile(path) {
   if (typeof path !== "string" || path.length > 1024 || !path.isWellFormed() ||
       !/^[A-Za-z]:[\\/]/.test(path)) throw rejected("profile");
   const parts = path.slice(3).split(/[\\/]/);

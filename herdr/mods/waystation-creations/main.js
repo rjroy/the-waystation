@@ -166,7 +166,7 @@ class WickModelSettings {
   render(t) {
     const panel = v_flex().flex_none().min_w(0).gap(5).pt(9).border_t(1).border_color(t.border)
       .child(div().font_semibold().child(WICK_MODEL))
-      .child(settingsNote(t, "Shared setting for future periodic Wick recommendations and Dashboard runs."));
+      .child(settingsNote(t, "Shared setting for future Wick recommendations."));
     if (!this.current()) {
       return panel.child(settingsNote(t, this.stale ? "The service changed. Reopen Waystation settings to continue." :
         this.dialog.snapshot ? "No Waystation service is configured." : "Waiting for the local service configuration…"));

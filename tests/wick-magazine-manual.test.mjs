@@ -106,7 +106,7 @@ async function fixture(t, { providerFree = false } = {}) {
       await stop();
       const events = existsSync(join(dir, "events")) ? readEvents() : [];
       assert.deepEqual(events.filter(({ event }) =>
-        ["reservation-attempt", "grant-created", "inference", "dashboard", "guard-cleanup"].includes(event)), [],
+        ["reservation-attempt", "grant-created", "inference", "guard-cleanup", "fixture-error"].includes(event)), [],
       "manual publication must not touch inference, the provider, or the inference guard");
     } finally {
       rmSync(dir, { force: true, recursive: true });
@@ -157,6 +157,7 @@ async function fixture(t, { providerFree = false } = {}) {
     const args = providerFree ? [installedService] : [daemon, dir, socket, operatorSocket, "on"];
     const env = providerFree ? {
       ...profile, WAYSTATION_INGRESS: "local", WAYSTATION_SOCKET: socket, WAYSTATION_MAGAZINE_SOCKET: operatorSocket,
+      WAYSTATION_MAGAZINE_DIRECTORY: neutral,
     } : profile;
     child = spawn(process.execPath, args, { cwd: neutral, env, stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "", exit, spawnError;

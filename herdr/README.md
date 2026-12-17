@@ -31,8 +31,8 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   Without a configured Waystation service, the section starts folded. If it
   becomes unavailable while open, you can still fold it without making a Wick
   request.
-- The **Wick Dashboard** icon beside **What’s next?** opens Wick's dated briefing in a
-  native tab next to your terminals. It is separate from the per-project
+- The open-book button beside **What’s next?**, with the tooltip **Read Wick**,
+  opens [Wick Magazine](#read-wick-magazine). It is separate from the per-project
   recommendation previews.
 - Search, tabs, terminal panes, ordinary shells, and settings stay in place.
   Native agent shortcuts follow the displayed order. The folded rail still
@@ -85,10 +85,10 @@ its matching mods together when rolling back to an earlier revision; use
 
 ### Configure the Waystation service
 
-Creations, Observations, What’s next?, and Wick Dashboard get their adapter,
-default URL, and optional project pin from `waystationService` on the
-installed layout’s `spaces` block. The checked-in layout does not supply
-those values. Use the
+Creations, Observations, What’s next?, and the native Wick Magazine reader get
+their adapter, default URL, and optional project pin from `waystationService`
+on the installed layout’s `spaces` block. The checked-in layout does not
+supply those values. Use the
 [standalone installer](../docs/waystation-installer.md#describe-the-host)
 where applicable. If configuring the installed layout yourself, use the
 absolute path to the local Node executable as `command`. Set `args` to the
@@ -112,7 +112,7 @@ and `C:\\ProgramData\\Waystation\\bin\\waystation-herdr.mjs` in the JSON.
 `url` is the default HTTPS origin; TLS is verified. Specify `project` to
 limit the layout to one registered project, or omit it to use the registered
 projects on that service. A pin filters the view; it does not control who can
-read dashboard data. These settings do not provision ingress or grant write
+read Magazine issues. These settings do not provision ingress or grant write
 access. The adapter runs locally and does not fall back to a Unix socket or
 direct store access. Without valid service settings, native Spaces still
 work. Separate native Windows acceptance is still outstanding.
@@ -210,21 +210,22 @@ If a save is unconfirmed, use **Check model** to read back the current value
 before retrying.
 
 The [shared setting](../README.md#shared-wick-model) survives service restarts
-and applies to future recommendations and Dashboard runs for all projects.
-Saving does not start a run, enable generation, or alter existing output.
+and applies to future recommendations for all projects. Magazine commissions
+use their own provider approval. Saving does not start a run, enable
+generation, or alter existing output.
 
 ### Read Wick Magazine
 
-Select **M** (**Wick Magazine**) beside **What’s next?** or in the folded
-rail. On Linux, if `~/.local/share/wick/latest.html` has been published,
+Select the open-book button (**Read Wick**) beside **What’s next?** or in the
+folded rail. On Linux, if `~/.local/share/wick/latest.html` has been published,
 one click opens it in your default browser on this computer. No ready
 Space or Waystation connection is needed to open that local file, even
 when a remote Space is selected. If the browser cannot open it, Herdr
 reports the error instead of switching to the native reader.
 
-On Windows, or when there is no local HTML edition on Linux, **M**
-opens or selects the native Wick tab in a ready Space. This reads the
-saved issue without a Dashboard refresh or model call. Choose a story
+On Windows, or when there is no local HTML edition on Linux, the button opens
+or selects a native **Wick Magazine** tab in a ready Space. Opening the tab
+reads the saved issue without calling a model. Choose a story
 in **Contents**, use **Previous page** or **Next page**, or return to
 **Contents**. **Inspect sources** shows the current page's evidence.
 The native bookmark holds an address and scroll position, not an offline
@@ -232,46 +233,10 @@ copy. Reopening the native reader checks the saved edition and scope again.
 
 **No magazine yet.** means no issue is published for this scope. **Check
 for a magazine** only reads the feed. If access changes or an issue expires,
-check the configured HTTPS origin and project pin. An older adapter or
-service might not support magazines; update the service, adapter, sidebar
-and dashboard mod together. Choose **Dashboard archive** in the native
-Wick tab to read saved Dashboard briefings. Neither feed substitutes
-for the other.
-
-Magazine figures use the [same Linux profile and private cache](#read-wick-dashboard)
-as Dashboard. The adapter fetches the authorized page even on a cache hit,
-compiles its validated geometry locally and releases the files after the
-last display. No launcher override, operator socket or provider credentials
-belong in the layout. See [authority access and retention](../README.md#wick-magazine).
-
-### Read Wick Dashboard
-
-1. In the native Wick tab, choose **Dashboard archive**. To open the live
-   briefing, choose **Return to live**. Switch back to your terminal as
-   usual. The briefing uses the effective URL and layout pin, not the
-   terminal's current directory.
-2. In live mode the tab shows the latest eligible saved edition before
-   asking for an update. When **New edition ready** appears, select **View**
-   to switch; while you stay on the tab, the current page and scroll
-   position stay put until then. The first edition appears automatically
-   when ready. In the standard layout, reselecting the live tab loads the
-   latest eligible edition.
-   Use **Refresh** to request a new one without waiting for the current
-   edition to go stale. **Refresh** is disabled when generation is off.
-3. Choose **Replay edition** to see up to ten editions from the past seven
-   days in the current scope, newest first. Select an edition by its UTC
-   publication time. Replay shows the saved capture time, scope, text,
-   values, and figures. A pinned layout can replay only that project's archive.
-   Replay does not refresh or call the model, even if you reselect the tab.
-   Select **Return to live** to load the latest eligible edition, even
-   when it is older than seven days, and resume live updates.
-
-The replay list can include both V1 and V2 editions, even with generation
-off. V2 pages label **Fact**, **Interpretation**, and **Imagination**.
-Use **Inspect sources** where available to see what a passage or figure
-references. Columns stack at narrow widths without changing reading order.
-Figures are illustrative diagrams, not generated images. Replay uses the
-saved composition, not a screenshot, so width and theme can change.
+check the configured HTTPS origin and project pin. If the service or adapter
+does not support Magazine, update the service, adapter, sidebar, and Magazine
+mod together. The internal mod ID `wick-dashboard` stays the same so installed
+layouts can still find it. The mod now reads Magazine only.
 
 On Linux, the local adapter uses `HERDR_APP_HOME` when set. Otherwise it
 uses `$XDG_CONFIG_HOME/herdr-app` if `XDG_CONFIG_HOME` is nonempty, or
@@ -279,28 +244,12 @@ uses `$XDG_CONFIG_HOME/herdr-app` if `XDG_CONFIG_HOME` is nonempty, or
 absolute; an invalid override or XDG config path does not fall back.
 The profile must already exist, be owned and writable by your user, and have no
 symlink components or write access for others. The adapter uses a private
-`wick-assets/` cache there for compiled figures (up to 256 files and 8 MiB),
-not for the archive. It checks access to the exact saved edition even on
-a cache hit. If graphics are unavailable, the caption and text equivalent
-stay readable.
-
-The standard layout mounts a second instance of `wick-dashboard` in the
-visible 8 px `work-bottom` spacer to detect when you return to the tab.
-This observer makes no network requests. The installer adds it only to
-the standard, visible, empty spacer and leaves custom or occupied slots
-alone. Without the observer, you may need to select **Refresh** when you
-return to the live tab.
-
-If an update fails, the last valid page stays readable as long as the
-scope still matches. If the reply is lost, Herdr checks the outcome
-without resubmitting the refresh. **Update unconfirmed.** means it could
-not verify what happened. Hiding the tab stops waiting for updates, not
-an already accepted run. If the tab cannot reach the service or verify
-its scope on reopen, check the HTTPS origin and pin. The dashboard needs a
-compatible adapter and service. For persistent **Update deferred.** messages,
-see [generation limits and cleanup](../README.md#limits-and-recovery).
-The [archive](../README.md#wick-dashboard-archive) lives on the Waystation
-authority, not in the Herdr profile, and needs a separate private backup.
+`wick-assets/` cache there for compiled figures (up to 256 files and 8 MiB).
+It fetches the authorized page even on a cache hit, compiles validated
+geometry locally, and releases the files after the last display. If graphics
+are unavailable, the caption and text equivalent stay readable. No launcher
+override, operator socket, or provider credentials belong in the layout.
+See [Magazine access and retention](../README.md#wick-magazine).
 
 ### Capture an intermittent Observations failure
 
@@ -355,7 +304,7 @@ herdr/
         SourceSans3-Regular.ttf
         SourceSans3-SemiBold.ttf
     waystation-creations/  (copy the entire directory)
-    wick-dashboard/        (copy the entire directory)
+    wick-dashboard/        (Wick Magazine; copy the entire directory)
 ```
 
 No shipped Herdr file (`layouts/main.json`, `mods/sheet-side/`,
@@ -518,7 +467,7 @@ for which history the older binary can read.
 
 ## Revert
 
-Close open Wick Dashboard tabs and switch back to `main`. Review the four
+Close open Wick Magazine tabs and switch back to `main`. Review the four
 dedicated mod paths and save any local edits before removing them.
 
 ```bash

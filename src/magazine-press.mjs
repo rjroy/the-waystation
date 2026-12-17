@@ -20,6 +20,13 @@ const reject = () => { throw new Error("Invalid magazine job or operation"); };
 const time = value => Number.isSafeInteger(value) && value >= 0;
 const usage = () => ({ assignments: 0, cost: 0, uncertainCost: 0 });
 
+// Version 1 jobs and guard receipts stored this same host-owned directory
+// under the old key. Read it only from disk; use the new key for all new writes.
+function savedMagazineDirectory(record) {
+  if (Object.hasOwn(record, "magazineDirectory") && Object.hasOwn(record, "dashboardDirectory")) reject();
+  return Object.hasOwn(record, "magazineDirectory") ? record.magazineDirectory : record.dashboardDirectory;
+}
+
 function status(job) {
   const { id, authorization, deadline, status, usage, reason, editionId, createdAt, finishedAt, runs } = job;
   return { id, authorization, deadline, status, usage, reason, editionId, createdAt, finishedAt, runs };
@@ -50,7 +57,7 @@ function validate(ledger) {
 }
 
 export async function magazinePress(store, options, signal) {
-  const { runner, dashboardDirectory, reserveInference, clock = Date.now } = options;
+  const { runner, magazineDirectory, reserveInference, clock = Date.now } = options;
   const files = openMagazineStore(store);
   let ledger, active, started = false, stopped = false, poisoned = false, timer;
   function now() {
@@ -115,9 +122,10 @@ export async function magazinePress(store, options, signal) {
     if (guard) {
       const timeout = AbortSignal.timeout(10_000);
       try {
-        if (!uuid(guard.runId) || !uuid(guard.binding) || guard.dashboardDirectory !== dashboardDirectory) reject();
+        if (!uuid(guard.runId) || !uuid(guard.binding) || savedMagazineDirectory(guard) !== magazineDirectory) reject();
         await Promise.race([
-          reconcileMagazineRun({ store, runner, signal: timeout, receipt: guard }),
+          reconcileMagazineRun({ store, runner, signal: timeout,
+            receipt: { runId: guard.runId, binding: guard.binding, magazineDirectory } }),
           new Promise((_, fail) => timeout.addEventListener("abort", () => fail(timeout.reason), { once: true })),
         ]);
         files.clearGuard();
@@ -138,7 +146,7 @@ export async function magazinePress(store, options, signal) {
         // A reservation may have been granted even if the process never
         // received it. Preserve its ID for operator/provider reconciliation.
         finish(job, "outcome_unknown", "interrupted_assignment");
-      } else if (job.status === "commit" || job.status === "preflight" || job.dashboardDirectory !== dashboardDirectory) {
+      } else if (job.status === "commit" || job.status === "preflight" || savedMagazineDirectory(job) !== magazineDirectory) {
         finish(job, "held", "uncommitted_issue");
       } else if (job.kind !== "manual" && !reserveInference) {
         finish(job, "held", "commission_unavailable");
@@ -185,7 +193,7 @@ export async function magazinePress(store, options, signal) {
       // Include the ID so separate jobs never share a deletable draft.
       const draft = files.saveDraft({ id, manuscript: input });
       job = { id, requests: [], kind: "manual", manuscriptDigest, authorization, createdAt, deadline: createdAt + manualLease,
-        dashboardDirectory, draft, status: "queued", generation: 0, usage: usage(), runs: [], ...prepared };
+        magazineDirectory, draft, status: "queued", generation: 0, usage: usage(), runs: [], ...prepared };
       ledger.jobs.push(job);
     } else if (operation === "commission") {
       if (!reserveInference || !exact(input, "requestId", "deadline", "authorization") ||
@@ -207,7 +215,7 @@ export async function magazinePress(store, options, signal) {
         job.requests.push(requestId);
       } else {
         if (ledger.jobs.length >= 128 || ledger.jobs.filter(pending).length >= 8) reject();
-        job = { id: randomUUID(), requests: [requestId], authorization, createdAt, deadline, dashboardDirectory,
+        job = { id: randomUUID(), requests: [requestId], authorization, createdAt, deadline, magazineDirectory,
           status: "queued", generation: 0, usage: usage(), runs: [], ...prepared };
         ledger.jobs.push(job);
       }
@@ -260,7 +268,7 @@ export async function magazinePress(store, options, signal) {
         checkLease(true);
         Object.assign(current(runId), { phase: "bound", binding });
         save();
-        files.bind({ runId, binding, dashboardDirectory });
+        files.bind({ runId, binding, magazineDirectory });
         checkLease(true);
       },
       lateSettlement(runId) {
@@ -316,10 +324,10 @@ export async function magazinePress(store, options, signal) {
         const { id, manuscript } = files.loadDraft(job.draft);
         if (id !== job.id || !validAuthoredMagazine(manuscript)) reject();
         result = await produceAuthoredMagazine({
-          store, dashboardDirectory, scope, binding: job.binding, draft: manuscript, now, checkLease,
+          store, magazineDirectory, scope, binding: job.binding, draft: manuscript, now, checkLease,
         });
       } else result = await runMagazineEditorial({
-        store, dashboardDirectory, runner, reserveInference, authorization: job.authorization,
+        store, magazineDirectory, runner, reserveInference, authorization: job.authorization,
         beforeGuardOpen: options.beforeGuardOpen, signal: controller.signal, production: lifecycle(job, checkLease),
       });
       // Shutdown is not an operator cancellation. Leave the last durable
@@ -350,7 +358,7 @@ export async function magazinePress(store, options, signal) {
         ]);
       }
       checkLease();
-      authority = await openMagazineEvidence({ store, scope, knowledge, dashboardDirectory, exactScope: true });
+      authority = await openMagazineEvidence({ store, scope, knowledge, magazineDirectory, exactScope: true });
       checkLease();
       await files.commit(job, record, result.receipt, authority, now, checkLease);
       // Fence operator actions before yielding for worker teardown or an

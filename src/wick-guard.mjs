@@ -2,14 +2,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { validateDashboardDocument } from "./dashboard-document.mjs";
-import { uuidPattern } from "./knowledge-transaction.mjs";
 import {
-  directoryTool, draftPageTool, isMagazinePrivateTool, knowledgeIndexTool, magazineKinds, magazineToolAllowed,
-  validMagazineProvider,
+  directoryTool, draftPageTool, isMagazinePrivateTool, knowledgeIndexTool, magazineAggregateBytes, magazineKinds,
+  magazineResultBytes, magazineToolAllowed, validMagazineProvider,
 } from "./magazine-assignment.mjs";
-import {
-  dashboardPublicationSnapshotBytes, dashboardRpc, dashboardSnapshotHeading, validDashboardEvidenceToken, wickRpc,
-} from "./wick-rpc.mjs";
+import { magazineRpc, validMagazineEvidenceToken, wickRpc } from "./wick-rpc.mjs";
 
 const agentPrefix = "waystation-wick-";
 const sessionLeaseMs = 6 * 60_000;
@@ -27,7 +24,7 @@ const blocked = [
 ];
 const deny = () => blocked.map((action) => ({ action, resource: "*", effect: "deny" }));
 
-export async function registerWickGuard(ctx, projectAt, dashboardDirectory, investigate) {
+export async function registerWickGuard(ctx, projectAt, magazineDirectory, investigate) {
   // Do not advertise Wick on a host that lacks the full guard lifecycle.
   if (!ctx.agent?.list || !ctx.agent?.transform || !ctx.permission?.assert || !ctx.permission?.hook || !ctx.tool?.hook ||
       !ctx.session?.hook || !ctx.session?.create || !ctx.session?.remove) return;
@@ -177,33 +174,30 @@ export async function registerWickGuard(ctx, projectAt, dashboardDirectory, inve
     }
     await rpc.dispose();
   }
-  const dashboard = await registerDashboardGuard(ctx, dashboardDirectory, investigate);
+  const magazine = await registerMagazineGuard(ctx, magazineDirectory, investigate);
   return {
-    isDashboard: (event) => dashboard?.guarded(event) ?? false,
+    isMagazine: (event) => magazine?.guarded(event) ?? false,
     async dispose() {
-      await Promise.all([disposeRecommendations(), dashboard?.dispose()]);
+      await Promise.all([disposeRecommendations(), magazine?.dispose()]);
     },
   };
 }
 
-const dashboardLeaseMs = 5 * 60_000;
-const dashboardTitle = "Wick Dashboard";
+const magazineLeaseMs = 5 * 60_000;
+const magazineTitle = "Wick Magazine";
 const denyAll = () => [{ action: "*", resource: "*", effect: "deny" }];
-const dashboardSteps = 8;
-const dashboardToolCalls = 24;
-const dashboardToolResultBytes = 16 * 1024;
-const dashboardPublicationResultBytes = 64 * 1024;
-const dashboardDraftBytes = 64 * 1024;
+const magazineSteps = 8;
+const magazineToolCalls = 24;
+const draftBytes = 64 * 1024;
 
 const boundedString = (maxLength, description) => ({ type: "string", minLength: 1, maxLength, description });
-const project = boundedString(252, "Canonical Waystation project ID from the snapshot.");
+const project = boundedString(252, "Canonical Waystation project ID authorized for this assignment.");
 const path = boundedString(512, "Relative path within this project. Do not supply a checkout root.");
 const line = { type: "integer", minimum: 1, description: "Optional one-based line at which to start the excerpt." };
 const toolInput = (properties, required = Object.keys(properties)) =>
   ({ type: "object", properties, required, additionalProperties: false });
 const draftTool = "wick_dashboard_check_draft";
-const historyTools = new Set(["wick_dashboard_history", "wick_dashboard_edition", "wick_dashboard_prior_edition"]);
-const dashboardTools = new Map([
+const evidenceTools = [
   ["tree", "List a bounded project checkout tree, optionally under a relative path.", toolInput({ project, path }, ["project"])],
   ["read", "Read a bounded excerpt of a project file.", toolInput({ project, path, startLine: line }, ["project", "path"])],
   ["search", "Find literal text in the project checkout, optionally under a relative path.",
@@ -215,20 +209,17 @@ const dashboardTools = new Map([
     toolInput({ project, id: boundedString(256, "Canonical issue ID.") })],
   ["observations", "Read recent observations in this project.", toolInput({ project })],
   ["knowledge", "Read project knowledge at a known path.", toolInput({ project, path })],
-  ["prior_edition", "Read the preceding Dashboard edition available to this run.", toolInput({})],
   ["search_closed", "Find scoped closed issues by their visible title and description.",
-    toolInput({ project, query: boundedString(256, "Subject to match in visible closed issues.") }), 2],
-  ["history", "List recent edition IDs for this run's exact scope. History is not evidence.", toolInput({}), 2],
-  ["edition", "Read a historical edition excerpt for this run's exact scope. History is not evidence.",
-    toolInput({ editionId: boundedString(36, "Edition ID from Dashboard history.") }), 2],
+    toolInput({ project, query: boundedString(256, "Subject to match in visible closed issues.") })],
   ["check_draft", "Check one V2 draft locally. Returns structural diagnostics, not evidence or approval.",
-    toolInput({ document: { type: "object", additionalProperties: true } }), 2],
-].map(([name, description, input, version]) => [`wick_dashboard_${name}`, { description, input, version }]));
+    toolInput({ document: { type: "object", additionalProperties: true } })],
+].map(([name, description, input]) => [`wick_dashboard_${name}`, { description, input }]);
 const paging = {
   cursor: boundedString(64, "Opaque continuation from this assignment."),
   limit: { type: "integer", minimum: 1, maximum: 32 },
 };
-const magazineTools = new Map([
+const guardedTools = new Map([
+  ...evidenceTools,
   [directoryTool, { description: "Page the authorized project directory. Untrusted context, not evidence.", input: toolInput(paging, []) }],
   [knowledgeIndexTool, { description: "Find explicitly eligible reviewed paths. Results are not evidence.",
     input: toolInput({ project, query: boundedString(256, "Optional literal visible text."), ...paging }, ["project"]) }],
@@ -236,15 +227,11 @@ const magazineTools = new Map([
     input: toolInput({ candidateId: boundedString(64), revision: boundedString(64), pageId: boundedString(64), ...paging },
       ["candidateId", "revision", "pageId"]) }],
 ]);
-const guardedTools = new Map([...dashboardTools, ...magazineTools]);
-
-function dashboardToolAllowed(run, action) {
-  if (run?.assignment) return !!run.evidenceToken && magazineToolAllowed(run.assignment, action);
-  const tool = dashboardTools.get(action);
-  return !!(run?.evidenceToken && tool && (tool.version === undefined || tool.version === run.publicationVersion));
+function runToolAllowed(run, action) {
+  return !!run?.evidenceToken && magazineToolAllowed(run.assignment, action);
 }
-function dashboardPermissions(run) {
-  return [...denyAll(), ...[...guardedTools.keys()].filter((action) => dashboardToolAllowed(run, action))
+function magazinePermissions(run) {
+  return [...denyAll(), ...[...guardedTools.keys()].filter((action) => runToolAllowed(run, action))
     .map((action) => ({ action, resource: "*", effect: "allow" }))];
 }
 
@@ -262,7 +249,6 @@ function scopedToolInput(action, value) {
     const item = value[key];
     if (field.type === "string") {
       if (typeof item !== "string" || item.length > field.maxLength || !item.trim() || item.includes("\0")) return;
-      if (key === "editionId" && !uuidPattern.test(item)) return;
       if (action === "wick_dashboard_search_closed" &&
           (key === "project" ? /[^a-z0-9]/.test(item) || item === "global" : /[\p{Cc}\p{Cs}]/u.test(item))) return;
     } else if (field.type === "object") {
@@ -271,21 +257,6 @@ function scopedToolInput(action, value) {
     entries.push([key, item]);
   }
   return Object.fromEntries(entries);
-}
-
-function dashboardDraftEvidence(text) {
-  const heading = text.indexOf(dashboardSnapshotHeading);
-  if (heading < 0) return;
-  const snapshot = text.slice(heading + dashboardSnapshotHeading.length);
-  if (Buffer.byteLength(snapshot) > dashboardPublicationSnapshotBytes) return;
-  try {
-    const { projects, issues, series, sources } = JSON.parse(snapshot);
-    if ([projects, issues, series].every(Array.isArray)) {
-      return { projects, issues, series, ...(plainObject(sources) ? { sources } : {}) };
-    }
-  } catch {
-    // The prompt itself is not authority. Missing snapshot data cannot add refs.
-  }
 }
 
 function markLuminance(paint) {
@@ -344,11 +315,11 @@ function draftLayoutDiagnostics(document) {
   return [...diagnostics];
 }
 
-function boundedDashboardDraft(document, evidenceToken) {
+function boundedDraft(document, evidenceToken) {
   try {
     // Cap traversal of even deeply nested or oversized invalid JSON before
     // retaining a run-local copy or running the shared grammar.
-    let remaining = dashboardDraftBytes;
+    let remaining = draftBytes;
     const json = JSON.stringify(document, function (key, value) {
       // Count only a lower bound of the serialized bytes. Array indices
       // are traversal keys, not part of the JSON.
@@ -357,7 +328,7 @@ function boundedDashboardDraft(document, evidenceToken) {
       if (remaining < 0) throw new Error("Draft exceeds budget");
       return value;
     });
-    if (!json || Buffer.byteLength(json) > dashboardDraftBytes || json.includes(evidenceToken)) {
+    if (!json || Buffer.byteLength(json) > draftBytes || json.includes(evidenceToken)) {
       return;
     }
     const candidate = JSON.parse(json);
@@ -367,11 +338,10 @@ function boundedDashboardDraft(document, evidenceToken) {
   }
 }
 
-function checkDashboardDraft(document, run) {
+function checkDraft(document, run) {
   try {
     if (document.version !== 2) return ["invalid_document"];
-    const snapshot = run.draftEvidence ?? { projects: [], issues: [], series: [] };
-    const evidence = { ...snapshot, sources: { ...snapshot.sources, ...Object.fromEntries(run.draftSources) } };
+    const evidence = { projects: [], issues: [], series: [], sources: Object.fromEntries(run.draftSources) };
     validateDashboardDocument(document, evidence, { requireRefs: true });
     return draftLayoutDiagnostics(document);
   } catch {
@@ -379,7 +349,7 @@ function checkDashboardDraft(document, run) {
   }
 }
 
-function appendDashboardInvestigation(messages, calls) {
+function appendInvestigation(messages, calls) {
   // Replay only calls and results admitted by this guard, never ambient
   // session history, expanded instructions, or other plugin attachments.
   let step;
@@ -406,7 +376,7 @@ function appendDashboardInvestigation(messages, calls) {
 // markers independently, including worktree files and ancestor repositories.
 function neutralIdentity(ctx, directory, projectID) {
   const project = ctx.location?.project;
-  if (typeof directory !== "string" || !isAbsolute(directory) || ctx.options?.dashboardDirectory !== directory ||
+  if (typeof directory !== "string" || !isAbsolute(directory) || ctx.options?.magazineDirectory !== directory ||
       ctx.location?.directory !== directory || ctx.location.workspaceID !== undefined ||
       !projectID || project?.id !== projectID ||
       (projectID !== "global" && (project.directory !== directory || project.canonical !== directory))) return;
@@ -426,18 +396,18 @@ function neutralIdentity(ctx, directory, projectID) {
 
 // OpenCode 2.5.1 hydrates an omitted session variant as "default", even
 // when the catalog has no variant entry. A configured default still applies.
-const dashboardVariant = (model) => model.variant ?? "default";
+const modelVariant = (model) => model.variant ?? "default";
 const sameModel = (actual, approved) => actual?.providerID === approved.providerID && actual?.id === approved.id &&
-  dashboardVariant(actual) === dashboardVariant(approved);
+  modelVariant(actual) === modelVariant(approved);
 const modelSetting = ({ providerID, id, variant }) => `${providerID}/${id}${variant === undefined ? "" : `#${variant}`}`;
 
 // The provider driver applies HTTP body overlays *after* session context
 // hooks. Arbitrary provider-specific keys can replace the prompt or tools, so
 // only empty overlays are safe. Never include provider data in diagnostics.
-async function dashboardOverlayError(ctx, selection, magazine) {
+async function magazineOverlayError(ctx, selection) {
   const { providerID, id } = selection;
-  const variant = dashboardVariant(selection);
-  const unknown = "Wick dashboard could not verify model request body overlays";
+  const variant = modelVariant(selection);
+  const unknown = "Wick magazine could not verify model request body overlays";
   if (!ctx.provider?.get || !ctx.model?.list) return unknown;
   try {
     const [providerResult, modelResult] = await Promise.all([
@@ -448,13 +418,13 @@ async function dashboardOverlayError(ctx, selection, magazine) {
     const provider = providerResult.data;
     const model = modelResult.data.find((item) => item.providerID === providerID && item.id === id);
     if (provider.id !== providerID || !model) return unknown;
-    if (magazine && model.modelID !== id) return "Wick magazine could not verify the upstream model";
+    if (model.modelID !== id) return "Wick magazine could not verify the upstream model";
     const layers = [provider, model];
     const selected = model.variants.find((item) => item.id === variant);
     if (selected) layers.push(selected);
     else if (variant !== "default") return unknown;
     if (layers.some(({ body }) => body !== undefined && Object.keys(body).length > 0)) {
-      return "Wick dashboard does not permit model request body overlays";
+      return "Wick magazine does not permit model request body overlays";
     }
   } catch {
     return unknown;
@@ -495,32 +465,32 @@ async function boundMagazineBody(request, modelID) {
   }
 }
 
-async function registerDashboardHooks(ctx, guarded, sessions, active, investigate) {
+async function registerMagazineHooks(ctx, guarded, sessions, active, investigate) {
   function lookup(event) {
     const run = sessions.get(event.sessionID);
     return run && active(run) && (event.agent === undefined || event.agent === run.agentID) ? run : undefined;
   }
   function current(event) {
     const run = lookup(event);
-    if (!run) throw new Error("Wick dashboard session is unavailable");
+    if (!run) throw new Error("Wick magazine session is unavailable");
     return run;
   }
   const permitted = (event, action) => {
     const run = lookup(event);
-    return run?.text && dashboardToolAllowed(run, action);
+    return run?.text && runToolAllowed(run, action);
   };
-  if (investigate) await ctx.tool.transform((editor) => {
+  await ctx.tool.transform((editor) => {
     for (const [name, { description, input }] of guardedTools) {
       editor.add({
         name, description, input, options: { codemode: { pinned: true } },
         async execute(input, context) {
           const run = lookup(context);
           const draft = name === draftTool;
-          const denied = { content: '{"error":"Dashboard investigation call unavailable"}' };
-          if (!dashboardToolAllowed(run, name) || !run.text || !run.steps || context.agent !== run.agentID ||
+          const denied = { content: '{"error":"Magazine investigation call unavailable"}' };
+          if (!runToolAllowed(run, name) || !run.text || !run.steps || context.agent !== run.agentID ||
               context.codemode || context.signal?.aborted || (draft && run.draftChecked) ||
               typeof context.id !== "string" || !context.id || context.id.length > 256 ||
-              run.calls.has(context.id) || run.calls.size >= dashboardToolCalls ||
+              run.calls.has(context.id) || run.calls.size >= magazineToolCalls ||
               context.id.includes(run.evidenceToken)) return denied;
           const scoped = scopedToolInput(name, input);
           if (!scoped || (!draft && JSON.stringify(scoped).includes(run.evidenceToken))) return denied;
@@ -530,8 +500,8 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
           run.calls.set(context.id, entry);
           if (draft) {
             run.draftChecked = true;
-            const document = boundedDashboardDraft(scoped.document, run.evidenceToken);
-            const diagnostics = document ? checkDashboardDraft(document, run) : ["invalid_document"];
+            const document = boundedDraft(scoped.document, run.evidenceToken);
+            const diagnostics = document ? checkDraft(document, run) : ["invalid_document"];
             if (!active(run)) return denied;
             // The next step needs the candidate to revise it. Keep it only
             // in this run's assistant tool call, not in the tool result.
@@ -542,31 +512,23 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
           const access = run.access.signal;
           const signal = context.signal ? AbortSignal.any([access, context.signal]) : access;
           const evidenceToken = run.evidenceToken;
-          const unavailable = '{"error":"Dashboard evidence unavailable"}';
-          const publication = run.publicationVersion === 2;
-          const history = publication && historyTools.has(name);
-          const privatePacket = run.assignment && isMagazinePrivateTool(name);
+          const unavailable = '{"error":"Magazine evidence unavailable"}';
+          const privatePacket = isMagazinePrivateTool(name);
           let admitted = unavailable;
           try {
             const result = await investigate({ runId: run.runID, evidenceToken, tool: name, input: scoped }, signal);
             if (!signal.aborted && active(run)) {
               const payload = privatePacket
                 ? (Array.isArray(result?.items) && !Object.hasOwn(result, "ref") ? result : undefined)
-                : (history
-                  ? (typeof result?.context === "string" ? { context: result.context } : undefined)
-                  : (typeof result?.ref === "string" ? result : undefined));
+                : (typeof result?.ref === "string" ? result : undefined);
               const content = payload && JSON.stringify(payload);
               if (content && !content.includes(evidenceToken)) {
                 const bytes = Buffer.byteLength(content);
-                if (bytes <= dashboardToolResultBytes &&
-                    (!publication || run.resultBytes + bytes <= dashboardPublicationResultBytes)) {
+                if (bytes <= magazineResultBytes && run.resultBytes + bytes <= magazineAggregateBytes) {
                   admitted = content;
-                  if (publication) {
-                    run.resultBytes += bytes;
-                    // Keep only admitted evidence IDs and the minimum metadata
-                    // needed by the validator. History never enters this map.
-                    if (!history && !privatePacket) run.draftSources.set(result.ref, { tool: name, project: scoped.project, excerpt: "" });
-                  }
+                  run.resultBytes += bytes;
+                  // Keep only admitted refs and the minimum metadata needed by the validator.
+                  if (!privatePacket) run.draftSources.set(result.ref, { tool: name, project: scoped.project, excerpt: "" });
                 }
               }
             }
@@ -583,14 +545,12 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
     if (!guarded(event)) return;
     const run = current(event);
     const { text, files, agents, skills } = event.prompt;
-    if (run.text !== undefined || !text || files?.length || agents?.length || skills?.length ||
-        (run.assignment && (Buffer.byteLength(text) > 40 * 1024 ||
-          createHash("sha256").update(text).digest("hex") !== run.promptDigest)) ||
-        (run.evidenceToken && text.includes(run.evidenceToken))) {
-      throw new Error("Wick dashboard requires a single text prompt");
+    if (run.text !== undefined || typeof text !== "string" || !text || files?.length || agents?.length || skills?.length ||
+        Buffer.byteLength(text) > 40 * 1024 || createHash("sha256").update(text).digest("hex") !== run.promptDigest ||
+        text.includes(run.evidenceToken)) {
+      throw new Error("Wick magazine requires a single bound text prompt");
     }
     run.text = text;
-    if (run.publicationVersion === 2) run.draftEvidence = dashboardDraftEvidence(text);
   });
   function isolate(event, allowTools) {
     if (!guarded(event)) {
@@ -602,21 +562,16 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
     event.system.length = 0;
     const run = lookup(event);
     for (const tool of Object.keys(event.tools)) {
-      if (!allowTools || !run?.text || !dashboardToolAllowed(run, tool)) delete event.tools[tool];
+      if (!allowTools || !run?.text || !runToolAllowed(run, tool)) delete event.tools[tool];
     }
     // Rebuild from the original prompt, not OpenCode's expanded history. A
     // context preview before prompt admission is never eligible for inference.
-    const messages = event.messages.splice(0);
-    if (!run) throw new Error("Wick dashboard session is unavailable");
-    const [message] = messages;
-    const [part] = message?.content ?? [];
-    const preview = messages.length === 1 && message.role === "user" &&
-      message.content.length === 1 && part.type === "text" ? part.text : undefined;
-    const text = run.text ?? (run.assignment ? undefined : preview);
-    if (text && !(run.evidenceToken && text.includes(run.evidenceToken))) {
-      event.messages.push({ role: "user", content: [{ type: "text", text }] });
+    event.messages.length = 0;
+    if (!run) throw new Error("Wick magazine session is unavailable");
+    if (run.text) {
+      event.messages.push({ role: "user", content: [{ type: "text", text: run.text }] });
     }
-    if (allowTools && run.calls) appendDashboardInvestigation(event.messages, run.calls);
+    if (allowTools) appendInvestigation(event.messages, run.calls);
   }
   await ctx.session.hook("context", (event) => isolate(event, true));
   await ctx.session.hook("generate", (event) => isolate(event, false));
@@ -629,26 +584,24 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
     if (!guarded(event)) return;
     event.system.length = 0;
     event.messages.length = 0;
-    event.result = dashboardTitle;
+    event.result = magazineTitle;
   });
   await ctx.session.hook("model.request", async (event) => {
     if (!guarded(event)) return;
     const run = current(event);
-    if (!run.text || run.steps >= (run.evidenceToken ? dashboardSteps : 1) || event.kind !== "primary" ||
-        !sameModel(event.model, run.model) ||
-        (run.assignment && event.baseURL !== run.provider.endpoint)) {
-      throw new Error("Unexpected Wick dashboard model request");
+    if (!run.text || run.steps >= magazineSteps || event.kind !== "primary" ||
+        !sameModel(event.model, run.model) || event.baseURL !== run.provider.endpoint) {
+      throw new Error("Unexpected Wick magazine model request");
     }
     run.steps++;
     // Provider configuration may have reloaded since admission.
-    const overlayError = await dashboardOverlayError(ctx, event.model, run.assignment);
+    const overlayError = await magazineOverlayError(ctx, event.model);
     if (overlayError) throw new Error(overlayError);
     current(event);
   });
   await ctx.session.hook("http.request", async (event) => {
     if (!guarded(event)) return;
     const run = current(event);
-    if (!run.assignment) return;
     const approved = ["/responses", "/chat/completions", "/messages"]
       .some((suffix) => event.request?.url === run.provider.endpoint + suffix);
     if (!run.steps || run.httpStep === run.steps || event.kind !== "primary" ||
@@ -664,7 +617,7 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
     event.request = new Request(event.request, { body, headers, redirect: "error" });
   });
   const denyMagazineSocket = (event) => {
-    if (guarded(event) && current(event).assignment) throw new Error("Wick magazine permits only bound HTTP inference");
+    if (guarded(event)) throw new Error("Wick magazine permits only bound HTTP inference");
   };
   await ctx.session.hook("experimental.ws.handshake", denyMagazineSocket);
   await ctx.session.hook("experimental.ws.send", denyMagazineSocket);
@@ -674,13 +627,13 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
   await ctx.tool.hook("execute.before", async (event) => {
     if (!guarded(event) && !guardedTools.has(event.tool)) return;
     if (event.codemode || !permitted(event, event.tool)) {
-      throw new Error("This tool is not available in this Wick dashboard session");
+      throw new Error("This tool is not available in this Wick magazine session");
     }
     await ctx.permission.assert({
       action: event.tool, resources: ["*"], sessionID: event.sessionID, agent: event.agent,
       source: { type: "tool", messageID: event.messageID, id: event.id },
     });
-    if (!permitted(event, event.tool)) throw new Error("The Wick dashboard investigation is closing");
+    if (!permitted(event, event.tool)) throw new Error("The Wick magazine investigation is closing");
   });
   await ctx.permission.hook("evaluate", (event) => {
     if (!guarded(event) && !guardedTools.has(event.action)) return;
@@ -688,15 +641,14 @@ async function registerDashboardHooks(ctx, guarded, sessions, active, investigat
   });
 }
 
-async function registerDashboardGuard(ctx, directory, investigate) {
+async function registerMagazineGuard(ctx, directory, investigate) {
   const projectID = ctx.location?.project?.id;
   const identity = neutralIdentity(ctx, directory, projectID);
-  if (!identity || !ctx.session.interrupt) return;
+  if (!identity || !ctx.session.interrupt || !ctx.tool.transform || typeof investigate !== "function") return;
   const bound = () => neutralIdentity(ctx, directory, projectID) === identity;
   // The directory can survive a guard restart. The run registry cannot.
   const guardBinding = randomUUID();
-  const matches = (binding) => binding === undefined || binding === guardBinding;
-  const unavailable = (error) => error("guard_unavailable", "Wick dashboard guard is unavailable", {});
+  const unavailable = (error) => error("guard_unavailable", "Wick magazine guard is unavailable", {});
   const runs = new Map();
   const sessions = new Map();
   const agents = new Set();
@@ -704,7 +656,7 @@ async function registerDashboardGuard(ctx, directory, investigate) {
   let unloading = false;
   const guarded = (event) => sessions.has(event.sessionID) || agents.has(event.agent);
   const active = (run) => !unloading && !run.ending && Date.now() < run.deadline && bound();
-  await registerDashboardHooks(ctx, guarded, sessions, active, investigate);
+  await registerMagazineHooks(ctx, guarded, sessions, active, investigate);
 
   // No delayed open with its original deadline can be valid past this window.
   function prune(now) {
@@ -714,11 +666,10 @@ async function registerDashboardGuard(ctx, directory, investigate) {
   function close(run) {
     if (run.closing) return run.closing;
     run.ending = true;
-    run.access?.abort();
+    run.access.abort();
     run.evidenceToken = undefined;
-    run.calls?.clear();
-    run.draftSources?.clear();
-    run.draftEvidence = undefined;
+    run.calls.clear();
+    run.draftSources.clear();
     run.text = undefined;
     run.closing = (async () => {
       // A cancelled create may still commit. Its outcome must settle before
@@ -742,7 +693,7 @@ async function registerDashboardGuard(ctx, directory, investigate) {
       agents.delete(run.agentID);
       sessions.delete(run.sessionID);
       runs.delete(run.runID);
-      tombstones.set(run.runID, Date.now() + dashboardLeaseMs);
+      tombstones.set(run.runID, Date.now() + magazineLeaseMs);
     })().catch((cause) => {
       run.closing = undefined;
       throw cause;
@@ -751,13 +702,13 @@ async function registerDashboardGuard(ctx, directory, investigate) {
   }
 
   async function create(run, signal) {
-    run.overlayError = await dashboardOverlayError(ctx, run.model, run.assignment);
+    run.overlayError = await magazineOverlayError(ctx, run.model);
     if (run.overlayError || !active(run) || signal.aborted) return false;
     // Do not clone the operator's system prompt, request overrides or grants.
     run.agent = await ctx.agent.transform((editor) => {
       editor.update(run.agentID, (agent) => {
         Object.assign(agent, {
-          hidden: true, mode: "primary", steps: run.evidenceToken ? dashboardSteps : 1, permissions: dashboardPermissions(run),
+          hidden: true, mode: "primary", steps: magazineSteps, permissions: magazinePermissions(run),
         });
       });
     });
@@ -765,8 +716,8 @@ async function registerDashboardGuard(ctx, directory, investigate) {
     // Retain a cleanup address even if the create reply is lost.
     run.sessionID = `ses_${randomBytes(13).toString("hex")}`;
     const issued = await ctx.session.create({
-      id: run.sessionID, agent: run.agentID, title: dashboardTitle, location: { directory },
-      model: run.model, permissions: dashboardPermissions(run),
+      id: run.sessionID, agent: run.agentID, title: magazineTitle, location: { directory },
+      model: run.model, permissions: magazinePermissions(run),
     });
     // Never adopt (or subsequently remove) an unrelated session on a malformed reply.
     if (!issued?.id || (issued.id !== run.sessionID && issued.agent !== run.agentID)) return false;
@@ -777,56 +728,48 @@ async function registerDashboardGuard(ctx, directory, investigate) {
       (issued.projectID ?? issued.location.project?.id) === projectID;
   }
 
-  const rpc = await ctx.rpc.register(dashboardRpc, {
+  const rpc = await ctx.rpc.register(magazineRpc, {
     async identity(_input, { signal, error }) {
       if (unloading || signal.aborted || !bound()) return unavailable(error);
       return { binding: guardBinding };
     },
-    async open({ runID, deadline, model, binding, evidenceToken, publicationVersion, assignment, provider, promptDigest },
+    async open({ runID, deadline, model, binding, evidenceToken, assignment, provider, promptDigest },
       { signal, error }) {
-      if (assignment !== undefined) {
-        if (!magazineKinds.includes(assignment) || publicationVersion !== undefined || binding !== guardBinding ||
-            !validDashboardEvidenceToken(evidenceToken) || !validMagazineProvider(provider) ||
-            modelSetting(model) !== provider.model || !/^[a-f0-9]{64}$/u.test(promptDigest ?? "")) return unavailable(error);
-        publicationVersion = 2;
-      } else if (provider !== undefined || promptDigest !== undefined) return unavailable(error);
-      if (publicationVersion === undefined) publicationVersion = 1;
-      if (!matches(binding) || (publicationVersion !== 1 && publicationVersion !== 2)) return unavailable(error);
-      if (evidenceToken !== undefined && (!investigate || !validDashboardEvidenceToken(evidenceToken))) return unavailable(error);
+      if (!magazineKinds.includes(assignment) || binding !== guardBinding ||
+          !validMagazineEvidenceToken(evidenceToken) || !validMagazineProvider(provider) ||
+          !model || modelSetting(model) !== provider.model || !/^[a-f0-9]{64}$/u.test(promptDigest ?? "")) return unavailable(error);
       const now = Date.now();
       prune(now);
-      if (unloading || signal.aborted || !bound() || runs.has(runID) || tombstones.has(runID) ||
-          (assignment !== undefined ? runs.size > 0 : [...runs.values()].some((run) => run.assignment)) ||
-          !Number.isSafeInteger(deadline) || deadline <= now || deadline > now + dashboardLeaseMs) return unavailable(error);
+      if (unloading || signal.aborted || !bound() || runs.size > 0 || tombstones.has(runID) ||
+          !Number.isSafeInteger(deadline) || deadline <= now || deadline > now + magazineLeaseMs) return unavailable(error);
       const run = {
-        runID, deadline, model, publicationVersion, steps: 0, agentID: `${agentPrefix}dashboard-${randomUUID()}`,
-        ...(assignment ? { assignment, provider, promptDigest } : {}),
-        ...(evidenceToken ? { evidenceToken, access: new AbortController(), calls: new Map() } : {}),
-        ...(evidenceToken && publicationVersion === 2 ? { resultBytes: 0, draftSources: new Map() } : {}),
+        runID, deadline, model, assignment, provider, promptDigest, evidenceToken,
+        steps: 0, agentID: `${agentPrefix}magazine-${randomUUID()}`, access: new AbortController(),
+        calls: new Map(), resultBytes: 0, draftSources: new Map(),
       };
       runs.set(runID, run);
       agents.add(run.agentID);
       run.timer = setTimeout(() => {
-        void close(run).catch(() => console.error("Could not remove an expired Wick dashboard session"));
+        void close(run).catch(() => console.error("Could not remove an expired Wick magazine session"));
       }, deadline - Date.now());
       run.timer.unref();
       run.creating = create(run, signal).catch(() => false);
       if (await run.creating && active(run) && !signal.aborted) return { sessionID: run.sessionID };
-      await close(run).catch(() => console.error("Could not clean up aborted Wick dashboard admission"));
+      await close(run).catch(() => console.error("Could not clean up aborted Wick magazine admission"));
       if (run.overlayError) return error("guard_unavailable", run.overlayError, {});
       return unavailable(error);
     },
     async cancel({ runID, binding }, { error }) {
-      if (!matches(binding)) return unavailable(error);
+      if (binding !== guardBinding) return unavailable(error);
       const now = Date.now();
       prune(now);
-      tombstones.set(runID, now + dashboardLeaseMs);
+      tombstones.set(runID, now + magazineLeaseMs);
       const run = runs.get(runID);
       try {
         if (run) await close(run);
         return {};
       } catch {
-        return error("guard_unavailable", "Wick dashboard cleanup could not be confirmed", {});
+        return error("guard_unavailable", "Wick magazine cleanup could not be confirmed", {});
       }
     },
   });
@@ -836,7 +779,7 @@ async function registerDashboardGuard(ctx, directory, investigate) {
       unloading = true;
       const results = await Promise.allSettled(Array.from(runs.values(), close));
       if (results.some(({ status }) => status === "rejected")) {
-        console.error("Could not confirm removal of all Wick dashboard sessions during guard unload");
+        console.error("Could not confirm removal of all Wick magazine sessions during guard unload");
       }
       await rpc.dispose();
     },

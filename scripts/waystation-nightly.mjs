@@ -1,8 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { openDashboardLock, recoverDashboardPublication, tryDashboardLock } from "../src/dashboard-store.mjs";
 import { checkStoreIntegrity } from "../src/doctor.mjs";
 import { requireLocalCommandConfig } from "../src/service-client.mjs";
 import { withStoreLock } from "../src/store-init.mjs";
@@ -57,14 +55,14 @@ function checkoutStore() {
 const durablePaths = [
   "data/epoch", "data/issued-ids.md", "data/workers.md",
   "data/creation-checkouts.json", "data/creation-checkouts-v2.json",
-  "data/projects", "data/issues", "data/knowledge", "data/proposals", "data/dashboard",
+  "data/projects", "data/issues", "data/knowledge", "data/proposals",
 ];
 
 function verifyGitEligibility(checkout) {
   // Tracked files remain eligible even if a later ignore rule matches them.
   // Use one read-only Git query for all ignored, untracked managed paths.
   const ignored = git(checkout, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...durablePaths]).stdout;
-  const runtimeTemp = /(?:^|\/)\.waystation-[^/]*\.tmp$|^data\/dashboard\/\.[^/]*\.tmp$/;
+  const runtimeTemp = /(?:^|\/)\.waystation-[^/]*\.tmp$/;
   if (ignored.split("\0").some((path) => path && !runtimeTemp.test(path))) {
     throw new NightlyFailure("Git ignores durable store records. Privately inspect ignored files under data/, fix the ignore rules, and retry. Do not force-add records.");
   }
@@ -80,40 +78,25 @@ function verifyStore(checkout, store) {
 }
 
 function commitData(checkout) {
-  git(checkout, ["add", "--all", "--", "data"]);
-  const changed = git(checkout, ["diff", "--cached", "--quiet", "--", "data"], [0, 1]).status === 1;
+  // Freeze the retired archive at HEAD, even if it has changes already staged.
+  const paths = ["data", ":(top,exclude,literal)data/dashboard"];
+  git(checkout, ["add", "--all", "--", ...paths]);
+  const changed = git(checkout, ["diff", "--cached", "--quiet", "--", ...paths], [0, 1]).status === 1;
   if (changed) {
-    git(checkout, ["commit", "--only", "-m", `waystation nightly ${new Date().toISOString()}`, "--", "data"]);
+    git(checkout, ["commit", "--only", "-m", `waystation nightly ${new Date().toISOString()}`, "--", ...paths]);
   }
   const tip = git(checkout, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.trim();
   console.log(changed ? `Committed data at ${tip}` : `No data changes; publishing ${tip}`);
   return tip;
 }
 
-async function snapshot(checkout, store) {
-  let waiting = false;
-  for (;;) {
-    const tip = during("Cannot lock or recover the store. Check the store lock and run waystation doctor privately.", () =>
-      withStoreLock(store, () => {
-        const lockDiagnostic = "Cannot lock dashboard publication. Check the dashboard lock and its permissions.";
-        const fd = during(lockDiagnostic, () => openDashboardLock(store));
-        try {
-          // The producer lease can survive between service calls that need the
-          // store lock. Probe without waiting and release the store lock on busy.
-          if (!during(lockDiagnostic, () => tryDashboardLock(store, fd))) return null;
-          during("Dashboard publication recovery failed. Keep the journal and inspect the local archive privately before retrying.",
-            () => recoverDashboardPublication(store));
-          verifyStore(checkout, store);
-          return commitData(checkout);
-        } finally {
-          closeSync(fd);
-        }
-      }));
-    if (tip) return tip;
-    if (!waiting) console.log("Waiting for the dashboard producer before committing data");
-    waiting = true;
-    await sleep(250);
-  }
+function snapshot(checkout, store) {
+  // Do not read private Dashboard runtime state or recover a publication.
+  return during("Cannot lock or recover the store. Check the store lock and run waystation doctor privately.", () =>
+    withStoreLock(store, () => {
+      verifyStore(checkout, store);
+      return commitData(checkout);
+    }));
 }
 
 try {
@@ -123,9 +106,9 @@ try {
   during("Nightly Git backups require local authority. Unset WAYSTATION_MODE and WAYSTATION_SOCKET and set an explicit WAYSTATION_STORE.",
     () => requireLocalCommandConfig("Nightly Git backups"));
   const { checkout, store } = during("Cannot access the store checkout. Verify the path and permissions in WAYSTATION_STORE.", checkoutStore);
-  const tip = await snapshot(checkout, store);
+  const tip = snapshot(checkout, store);
   // Push the captured commit, not a potentially newer HEAD, without holding
-  // either writer lock. Retry on the next run even if no data has changed.
+  // the store lock. Retry on the next run even if no data has changed.
   git(checkout, ["push", "origin", `${tip}:refs/heads/master`]);
   console.log(`Published ${tip} to origin/master`);
 } catch (error) {

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { registerWorkRpc } from "./work-rpc.mjs";
 import { registerWickGuard } from "./wick-guard.mjs";
 import { knowledgeGetInput, knowledgeToolDefinitions } from "./host-knowledge.mjs";
-import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceDashboardInvestigate, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceRefresh, serviceWork } from "./service-client.mjs";
+import { knowledgeHostCurrent, loadKnowledgeHost, requireServiceConfig, serviceConfigurationKey, serviceEnvironment, serviceIssue, serviceKnowledgeGet, serviceKnowledgeHost, serviceMagazineInvestigate, serviceRefresh, serviceWork } from "./service-client.mjs";
 import { repositoryForLocation } from "./github-repository.mjs";
 import { uuidPattern } from "./knowledge-transaction.mjs";
 
@@ -312,7 +312,7 @@ export default Plugin.define({
         execute: serviceSessionTool(ctx, options, "refresh"),
       });
     });
-    const wick = await registerWickGuard(ctx, async (directory, signal) => {
+    const guard = await registerWickGuard(ctx, async (directory, signal) => {
       const current = serviceEnvironment(options);
       requireServiceConfig(current);
       const key = serviceConfigurationKey(current);
@@ -325,13 +325,13 @@ export default Plugin.define({
       if (serviceConfigurationKey(serviceEnvironment(options)) !== key ||
           repositoryForLocation(directory) !== repository) return null;
       return work.project;
-    }, configured.dashboardDirectory, (input, signal) => {
+    }, configured.magazineDirectory, (input, signal) => {
       const current = serviceEnvironment(ctx.options ?? {});
       if (serviceConfigurationKey(current) !== hostConfigKey) throw new Error("Service configuration changed");
-      return serviceDashboardInvestigate(input, current, signal);
+      return serviceMagazineInvestigate(input, current, signal);
     });
     await ctx.session.hook("context", async (event) => {
-      if (wick?.isDashboard(event)) return;
+      if (guard?.isMagazine(event)) return;
       let state;
       try {
         const { project } = await sessionWork(ctx, options, event);
@@ -343,6 +343,6 @@ export default Plugin.define({
       if (index < 0) event.system.push({ type: "text", text });
       else event.system[index] = { type: "text", text };
     });
-    return wick?.dispose;
+    return guard?.dispose;
   },
 });

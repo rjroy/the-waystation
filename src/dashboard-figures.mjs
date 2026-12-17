@@ -85,7 +85,7 @@ function compileFigure(item, budget) {
 }
 
 // The publication validator supplies the native-node and evidence checks. The
-// local adapter can compile the geometry again after verifying the edition.
+// local adapter can compile the geometry again after verifying the page.
 export function inspectDashboardComposition(document, inspectNode) {
   exact(document, ["version", "children"]);
   if (document.version !== 2) invalid();
@@ -122,5 +122,5 @@ export function inspectDashboardComposition(document, inspectNode) {
 }
 
 export function compileDashboardFigures(document) {
-  return document?.version === 1 ? [] : inspectDashboardComposition(document);
+  return inspectDashboardComposition(document);
 }

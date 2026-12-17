@@ -12,6 +12,9 @@ export const appBins = {
 };
 const appExports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
 const layout = "layouts/waystation.json";
+export { layout as layoutPath };
+const wickIcon = "icons/book-open.svg";
+const legacyWickIcon = "mods/waystation-creations/icons/wick-dashboard.svg";
 const modAssets = {
   "waystation-activity": ["activity.js", "cached-icons.js", "icons/inbox.svg", "icons/play.svg"],
   "waystation-chrome": [
@@ -23,15 +26,15 @@ const modAssets = {
     "LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js", "menus.js",
     "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
     "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
-    "icons/wick-dashboard.svg",
+    wickIcon,
   ],
+  // Magazine still uses this mod ID in stored Herdr layouts.
   "wick-dashboard": [],
 };
 const modNames = Object.keys(modAssets);
-const herdrFiles = [
-  ...modNames.flatMap((mod) => ["mod.json", "main.js", ...modAssets[mod]].map((file) => `mods/${mod}/${file}`)),
-  layout,
-];
+export const managedMods = Object.freeze(modNames.flatMap((mod) =>
+  ["mod.json", "main.js", ...modAssets[mod]].map((file) => `mods/${mod}/${file}`)));
+const herdrFiles = [...managedMods, layout];
 const managedEnvironment = ["WAYSTATION_STORE", "WAYSTATION_SOCKET", "WAYSTATION_INGRESS"];
 const magazineEnvironment = "WAYSTATION_MAGAZINE_SOCKET";
 const unitToken = /^[A-Za-z0-9_./+,:@=-]+$/;
@@ -860,9 +863,12 @@ export function receiptMatchesHerdr(host, herdr) {
   if (!host.activation.herdr) return herdr === undefined;
   if (herdr?.home !== host.herdrHome || !Array.isArray(herdr.changes) || !Array.isArray(herdr.parents)) return false;
   const paths = herdrFiles.map((file) => join(host.herdrHome, file));
+  const legacyIconPath = join(host.herdrHome, legacyWickIcon);
+  const iconIndex = herdrFiles.indexOf(`mods/waystation-creations/${wickIcon}`);
   let previous = -1;
   for (const change of herdr.changes) {
-    const index = paths.indexOf(change?.path);
+    // Older receipts can still restore the former icon, in the same inventory slot.
+    const index = change?.path === legacyIconPath ? iconIndex : paths.indexOf(change?.path);
     if (index <= previous || change.kind !== "file" || change.before === undefined || !change.after) return false;
     previous = index;
   }

@@ -24,13 +24,9 @@ export function pressControls(dir) {
 export function pressRunner(dir) {
   const { controlled, record, wait } = pressControls(dir);
   const runner = async (turn) => {
-    if (!turn.assignment) {
-      await turn.onGuardBinding?.(binding);
-      record("dashboard", { runId: turn.runId });
-      return { version: 1, brief: { text: "Legacy Dashboard control", refs: ["alpha"] }, blocks: [] };
-    }
-    const { assignment: { kind, input }, authorization: { provider }, runId, investigate } = turn;
     try {
+      assert.ok(turn.assignment, "the press only dispatches commissioned Magazine assignments");
+      const { assignment: { kind, input }, authorization: { provider }, runId, investigate } = turn;
       await turn.onGuardBinding(binding);
       record("inference", { kind, runId, provider });
       const [first, second] = ["alpha", "beta"];
@@ -100,7 +96,7 @@ export function pressRunner(dir) {
     }
   };
   runner.requiresMagazineReservation = true;
-  runner.cancelDashboard = async ({ runId, binding: received }) => {
+  runner.cancelMagazine = async ({ runId, binding: received }) => {
     assert.equal(received, binding);
     record("guard-cleanup", { runId });
     if (controlled("lose-cleanup")) throw new Error("Fixture guard cleanup acknowledgement lost");

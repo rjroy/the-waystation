@@ -13,10 +13,10 @@ import { wickClient } from "./wick-cli.js";
 
 const BLOCK = "wick";
 const TITLE = "What's next?";
-const DASHBOARD_MOD = "wick-dashboard";
-const DASHBOARD_TITLE = "Wick Dashboard";
+const READER_MOD = "wick-dashboard"; // Keep the installed mod ID for restored tabs.
 const MAGAZINE_TITLE = "Wick Magazine";
 const READER_TAB_TITLE = "Wick";
+const LEGACY_READER_TAB_TITLE = "Wick Dashboard";
 const MAGAZINE_PROBE_WAIT = 1_500;
 const DEFAULT_HEIGHT = 132;
 const PREVIEW_HEIGHT = 42;
@@ -43,8 +43,8 @@ function readySpace() {
 }
 
 function wickTab(space) {
-  const dashboardTabs = new Set(panes().filter(pane => pane.mod === DASHBOARD_MOD).map(pane => pane.tab));
-  return space.tabs.find(tab => dashboardTabs.has(tab.id));
+  const readerTabs = new Set(panes().filter(pane => pane.mod === READER_MOD).map(pane => pane.tab));
+  return space.tabs.find(tab => readerTabs.has(tab.id));
 }
 
 function reportMagazineFailure(body) {
@@ -82,9 +82,9 @@ function activateMagazine(space, tab) {
   // The reader can mount during tab.new or wake during tab.select.
   setShared(`waystation.wick-destination.v1:${space.id}`, "magazine");
   if (tab) {
-    if (tab.name === DASHBOARD_TITLE) run("tab.rename", { id: tab.id, name: READER_TAB_TITLE });
+    if (tab.name === LEGACY_READER_TAB_TITLE) run("tab.rename", { id: tab.id, name: READER_TAB_TITLE });
     run("tab.select", { id: tab.id });
-  } else run("tab.new", { name: READER_TAB_TITLE, space: space.id, mod: DASHBOARD_MOD });
+  } else run("tab.new", { name: READER_TAB_TITLE, space: space.id, mod: READER_MOD });
 }
 
 function button(t, id, label, onClick) {
@@ -330,11 +330,9 @@ export class WickSidebar {
       space: space.id, tab: wickTab(space)?.id, nonce: randomUUID(), deadline: Date.now() + MAGAZINE_PROBE_WAIT,
       key: `waystation.wick-magazine-probe.v1:${space.id}`,
     };
-    this.magazineUnavailable = null;
     this.magazineProbe = probe;
     setShared(probe.key, { phase: "probe", nonce: probe.nonce, expiresAt: probe.deadline });
     this.checkMagazineProbe(probe, cx);
-    cx.notify();
     return true;
   }
 
@@ -344,14 +342,14 @@ export class WickSidebar {
     const tab = space && wickTab(space);
     const reply = shared(probe.key);
     if (!active() || space?.id !== probe.space || tab?.id !== probe.tab ||
-        reply?.nonce !== probe.nonce || reply.expiresAt !== probe.deadline || Date.now() >= probe.deadline) {
+        reply?.nonce !== probe.nonce || reply.expiresAt !== probe.deadline) {
       this.cancelMagazineProbe();
-      this.magazineUnavailable = probe.space;
-      cx.notify();
+    } else if (Date.now() >= probe.deadline) {
+      this.cancelMagazineProbe();
+      reportMagazineFailure("The native Wick reader did not respond. Make sure the Waystation mods are up to date.");
     } else if (reply.phase === "ready") {
       this.cancelMagazineProbe();
       activateMagazine(space, tab);
-      cx.notify();
     } else {
       probe.timer = cx.timer.after(25, cx => this.checkMagazineProbe(probe, cx));
     }
@@ -390,16 +388,12 @@ export class WickSidebar {
       .tooltip(enabled ? label : !scope ? "Recommendations aren’t enabled on this device." : "The layout leaves no room for recommendations.")
       .when(!narrow, el => el.child(sectionIcon("compass-star", t.ansi3)).child(sectionTitle(t, TITLE)))
       .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
-    const space = readySpace();
-    const magazineEnabled = window()?.platform === "linux" || space !== null;
+    const magazineEnabled = window()?.platform === "linux" || readySpace() !== null;
     const magazine = button(t, "wick-open-magazine", MAGAZINE_TITLE, cx => this.openMagazine(cx))
       .p(0).w(narrow ? 15 : 26).justify_center()
       .disabled(!magazineEnabled).tab_stop(magazineEnabled)
-      .tooltip(!magazineEnabled ? "Wick Magazine needs a ready space." :
-        this.magazineProbe ? "Checking the Wick reader…" :
-          space && this.magazineUnavailable === space.id ? "The native Wick reader needs a compatible reader and layout observer." :
-            MAGAZINE_TITLE)
-      .child("M");
+      .tooltip("Read Wick")
+      .child(sectionIcon("book-open", magazineEnabled ? t.foreground : t.muted, narrow ? 13 : 16));
     const panel = v_flex().size_full().min_h(0).bg(t.chrome)
       .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center()
         .child(header).child(magazine));

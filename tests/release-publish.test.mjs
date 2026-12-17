@@ -43,7 +43,7 @@ process.exit(99);\n`, 0o700);
     "waystation-creations": ["LICENSE", "PROVENANCE.md", "agents.js", "cached-icons.js", "creation-cli.js", "linked-projects.js",
       "menus.js", "observation-cli.js", "observation-sidebar.js", "observations.js", "project-icon.js", "sidebar.js", "spaces.js",
       "wick-cli.js", "wick-sidebar.js", "icons/cube.svg", "icons/binoculars.svg", "icons/compass-star.svg",
-      "icons/wick-dashboard.svg"],
+      "icons/book-open.svg"],
     "wick-dashboard": [],
   };
   for (const [mod, assets] of Object.entries(mods)) {

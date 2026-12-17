@@ -7,9 +7,9 @@ import { createServer } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { debuglog } from "node:util";
-import { windowsCache, windowsProfile } from "./dashboard-assets-windows.mjs";
+import { windowsCache } from "./dashboard-assets-windows.mjs";
 import { compileDashboardFigures } from "./dashboard-figures.mjs";
-import { parseServiceOrigin, serviceDashboard, serviceMagazine } from "./service-client.mjs";
+import { parseServiceOrigin, serviceMagazine } from "./service-client.mjs";
 
 const directoryName = "wick-assets";
 const assetName = /^[0-9a-f]{64}\.(?:svg|png)(?![\s\S])/;
@@ -21,7 +21,7 @@ const maxCacheBytes = 8 * 1024 * 1024;
 const maxCacheEntries = 256;
 const idleMs = 60 * 60_000;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-const debug = debuglog("waystation-dashboard-assets");
+const debug = debuglog("waystation-magazine-assets");
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const descriptorPath = (fd) => `/proc/self/fd/${fd}`;
 
@@ -206,8 +206,7 @@ function installBatch(directory, batch) {
 }
 
 function editionPrefix(env, editionId) {
-  // A close needs only the configured selector and ID, never a path or another
-  // authority lookup. The rest of the name also binds the two validated scopes.
+  // Preserve the existing cache keys for Magazine pages.
   const origin = parseServiceOrigin(env.WAYSTATION_URL).origin;
   return digest(JSON.stringify([origin, env.WAYSTATION_PROJECT ?? null, editionId])).slice(0, 32);
 }
@@ -216,13 +215,12 @@ function pagePrefix(env, { editionId, storyId, pageId, digest: pageDigest }) {
   return digest(JSON.stringify(["magazine", editionPrefix(env, editionId), storyId, pageId, pageDigest])).slice(0, 32);
 }
 
-function compileBatch(result, prefix) {
-  const { scope, edition } = result;
-  const figures = edition.document.version === 2 ? compileDashboardFigures(edition.document) : [];
+function compileBatch(page, prefix) {
+  const figures = compileDashboardFigures(page.document);
   if (figures.length > 16) throw unavailable();
   let size = 0;
-  const scopeKey = ({ project, projects }) => [project, [...projects].sort()];
-  const binding = [scopeKey(scope), scopeKey(edition.scope), compilerVersion];
+  const scopeKey = [page.scope.project, [...page.scope.projects].sort()];
+  const binding = [scopeKey, scopeKey, compilerVersion];
   return figures.map((svg, index) => {
     size += Buffer.byteLength(svg);
     if (size > maxBatchBytes) throw unavailable();
@@ -231,30 +229,12 @@ function compileBatch(result, prefix) {
   });
 }
 
-export async function dashboardGraphics(address, env, root) {
-  const { editionId } = address;
-  const magazine = Object.hasOwn(address, "pageId");
-  const prefix = magazine ? pagePrefix(env, address) : editionPrefix(env, editionId);
-  // A failed local profile check must not mask revocation of a magazine page.
-  if (!magazine) {
-    try {
-      // The Windows helper checks the actual directory once, under the cache lock.
-      if (process.platform === "win32") windowsProfile(root);
-      else closeSync(openAppRoot(root));
-    }
-    catch (error) {
-      debug("app root rejected (%s)", error.code ?? "unknown");
-      throw unavailable();
-    }
-  }
-  let result;
+export async function magazineGraphics(address, env, root) {
+  const prefix = pagePrefix(env, address);
+  let page;
   try {
-    // Even a warm cache must follow the exact same authorization and document
-    // validation path as a cold cache. Never use the latest-edition fallback.
-    if (magazine) {
-      const edition = await serviceMagazine("page", address, env);
-      result = { scope: edition.scope, edition };
-    } else result = await serviceDashboard("edition", { editionId }, env);
+    // Verify the exact page even on cache hits, before touching the local profile.
+    page = await serviceMagazine("page", address, env);
   } catch (error) {
     if (["edition_unavailable", "project_unregistered", "project_unavailable"].includes(error.code)) {
       try { await withCache(root, { prefix }); }
@@ -262,38 +242,38 @@ export async function dashboardGraphics(address, env, root) {
     }
     throw error;
   }
-  const batch = compileBatch(result, prefix);
-  const illustration = magazine ? result.edition.illustration : undefined;
+  const batch = compileBatch(page, prefix);
+  const { illustration, scope } = page;
   let raster;
   if (illustration) {
     // serviceMagazine already verified the exact page, its descriptor and PNG
     // bytes. Use the same authority/page ownership and release prefix as SVGs.
     const { digest: imageDigest } = illustration;
-    const { project, projects } = result.scope;
+    const { project, projects } = scope;
     const suffix = digest(JSON.stringify(["png", project, [...projects].sort(), imageDigest])).slice(0, 32);
     raster = {
       name: `${prefix}${suffix}.png`,
-      bytes: Buffer.from(result.edition.illustrationBytes, "base64"),
+      bytes: Buffer.from(page.illustrationBytes, "base64"),
     };
   }
   const files = raster ? [...batch, raster] : batch;
   await withCache(root, { files });
   debug("batch ready (%d figures, raster=%s)", batch.length, !!raster);
   const reply = {
-    scope: result.scope, ...address, releasable: true,
+    scope, ...address, releasable: true,
     assets: batch.map(({ name }, index) => ({ index, path: `${directoryName}/${name}` })),
   };
   if (raster) reply.illustration = { digest: illustration.digest, path: `${directoryName}/${raster.name}` };
   return reply;
 }
 
-export async function closeDashboardGraphics(address, env, root) {
-  const prefix = Object.hasOwn(address, "pageId") ? pagePrefix(env, address) : editionPrefix(env, address.editionId);
-  await withCache(root, { prefix });
+export async function releaseMagazineGraphics(address, env, root) {
+  // Release only the addressed page's cache entries, without an authority lookup.
+  await withCache(root, { prefix: pagePrefix(env, address) });
   return address;
 }
 
-export async function sweepDashboardGraphics({ startup }, root) {
+export async function sweepMagazineGraphics({ startup }, root) {
   await withCache(root, { startup });
   return {};
 }

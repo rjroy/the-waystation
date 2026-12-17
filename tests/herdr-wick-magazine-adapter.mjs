@@ -6,7 +6,7 @@
 // Use "raster" to load a real, test-owned PNG on the cover and beside the
 // existing diagram in the first story. No real art or external requests.
 // Other scenarios: "empty", "denied", "failed", "missing-graphics".
-// requests.ndjson records requests and separate fake-run events for comparison.
+// requests.ndjson records requests for comparison.
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, realpath, stat, writeFile } from "node:fs/promises";
@@ -25,8 +25,6 @@ if (scenario === "raster") {
 }
 const { manifest, pages } = bundle;
 const scope = magazineScope;
-const dashboardId = "77777777-7777-4777-8777-000000000001";
-const runId = "77777777-7777-4777-8777-000000000002";
 const availableScenarios = ["full", "raster", "empty", "denied", "failed", "missing-graphics"];
 const denied = () => ({ ok: false, error: { code: "edition_unavailable", message: "Fixture authorization denied" } });
 const ok = result => ({ ok: true, result });
@@ -96,21 +94,8 @@ async function respond(profile, { operation, project, params = {} }) {
       if (scenario === "missing-graphics") throw new Error("Fixture graphics unavailable");
       return graphics(profile, page);
     }
-    case "magazine.releaseGraphics":
-    case "dashboard.releaseGraphics": return ok({ editionId: params.editionId });
-    case "dashboard.sweepGraphics": return ok({});
-    case "dashboard.latest": return ok({
-      scope, run: null, outcome: null, available: true,
-      edition: {
-        id: dashboardId, scope, capturedAt: manifest.publishedAt, publishedAt: manifest.publishedAt,
-        document: { version: 1, brief: { text: "Live Dashboard fixture. Generation is enabled.", refs: ["alpha"] }, blocks: [] },
-        evidence: { projects: [{ project: "alpha" }], issues: [], series: [] },
-      },
-    });
-    case "dashboard.refresh":
-      await log({ event: "fake-run", trigger: params.trigger });
-      return ok({ scope, status: "started", run: { id: runId, deadline: Date.now() + 60_000 }, latestEditionId: dashboardId });
-    case "dashboard.wait": return ok({ scope, status: "failed" });
+    case "magazine.releaseGraphics": return ok({ editionId: params.editionId });
+    case "magazine.sweepGraphics": return ok({});
     case "projects.list": return ok({ projects: [] });
     case "creation.list": return ok({ checkouts: [] });
     case "observation.overview": return ok({ observations: [], total: 0 });

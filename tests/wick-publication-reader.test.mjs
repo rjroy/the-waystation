@@ -1,65 +1,55 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectDashboardEdition, validDashboardInput, validDashboardResult } from "../src/dashboard-client.mjs";
 import { validateDashboardDocument } from "../src/dashboard-document.mjs";
+import { validMagazineInput, validateMagazineResult } from "../src/magazine-document.mjs";
+import { magazineAddress, sealMagazinePage } from "./herdr-wick-magazine-fixtures.mjs";
 import {
   archiveSource, editionId, evidence, factText, figure, group, invalidPublications, line, notebook, page, prose, scope,
 } from "./herdr-wick-publication-fixtures.mjs";
 
 const validate = (document, captured = evidence) =>
   validateDashboardDocument(document, captured, { capturedProjects: scope.projects });
-const archived = (document, captured = evidence) => ({
-  scope,
-  edition: {
-    id: editionId, scope, capturedAt: 10, publishedAt: 20, document, evidence: captured,
-    schemaVersion: document.version, rendererVersion: document.version, promptVersion: document.version === 2 ? 3 : document.version,
-  },
+const pageResult = (document, captured = evidence) => sealMagazinePage({
+  editionId, storyId: "field-notes", pageId: "orchard", scope, document, evidence: captured,
 });
-const latest = ({ scope, edition }) => ({ scope, edition, run: null, outcome: null, available: false });
-const valid = (operation, input, response) => validDashboardResult(operation, input, response, "alpha", id => id);
-const params = { editionId };
+const validatePage = (result, address = magazineAddress(result)) =>
+  validateMagazineResult("page", address, result, scope.project);
 const withArchiveSource = { ...evidence, sources: { ...evidence.sources, ...archiveSource } };
 
-test("the client validates and projects committed V1 and V2 editions without changing their reading order", async t => {
-  const v1 = {
-    version: 1, brief: { text: factText, refs: ["source-archive"] },
-    blocks: [{ type: "text", text: "The previous survey followed a different route.", refs: [] }],
-  };
-  for (const document of [v1, notebook(), page(prose("imagination", "A nursery behind the wall.", []))]) {
-    await t.test(`V${document.version} ${document.children?.[0]?.type ?? "brief"}`, () => {
-      const reply = archived(document, document.version === 1 ? withArchiveSource : evidence);
-      assert.deepEqual(validateDashboardDocument(document, reply.edition.evidence), document);
-      assert.equal(valid("edition", params, reply), true);
-      assert.equal(valid("latest", {}, latest(reply)), true);
-      const projected = projectDashboardEdition({ ...reply.edition, unknownEnvelopeField: true });
-      assert.deepEqual(projected, reply.edition);
-    });
+test("the Magazine reader validates sealed V2 pages without changing their reading order", () => {
+  for (const document of [notebook(), page(prose("imagination", "A nursery behind the wall.", []))]) {
+    const reply = pageResult(document);
+    const expected = structuredClone(reply);
+    assert.doesNotThrow(() => validatePage(reply));
+    assert.deepEqual(reply, expected);
   }
 });
 
-test("the client accepts a V2 edition with prompt version 3 and rejects prompt version 2", () => {
-  const matching = archived(notebook());
-  const contradictory = { ...matching, edition: { ...matching.edition, promptVersion: 2 } };
-  for (const [operation, input, shape] of [
-    ["edition", params, reply => reply],
-    ["latest", {}, latest],
+test("the Magazine reader rejects a different page address, a mismatched seal or a non-V2 page", () => {
+  const matching = pageResult(notebook());
+  const address = magazineAddress(matching);
+  for (const other of [
+    { ...address, storyId: null },
+    { ...address, pageId: "another-page" },
+    { ...address, digest: "f".repeat(64) },
   ]) {
-    assert.equal(valid(operation, input, shape(matching)), true, `${operation}: matched V2 versions`);
-    assert.equal(valid(operation, input, shape(contradictory)), false, `${operation}: contradictory prompt version`);
+    assert.throws(() => validatePage(matching, other), /page identity/);
   }
+  const changed = { ...matching, document: page(prose("imagination", "A substituted page.", [])) };
+  assert.throws(() => validatePage(changed, address), /page digest mismatch/);
+  const v1 = pageResult({ version: 1, brief: { text: factText, refs: [] }, blocks: [] });
+  assert.throws(() => validatePage(v1), /page version/);
 });
 
-test("untrusted V2 records are declined by the document validator and exact-edition client", async t => {
+test("untrusted V2 records are declined by the document validator and exact-page reader", async t => {
   for (const [name, fixture] of invalidPublications) {
     await t.test(name, () => {
       const document = fixture();
       const captured = name === "prior-edition fact" ? withArchiveSource : evidence;
       assert.throws(() => validate(document, captured));
-      assert.equal(valid("edition", params, archived(document, captured)), false);
+      assert.throws(() => validatePage(pageResult(document, captured)));
     });
   }
-  const v1WithChildren = { version: 1, brief: { text: factText, refs: [] }, blocks: [], children: [] };
-  assert.throws(() => validate(v1WithChildren), "dual reading does not relax V1");
 });
 
 test("publication accepts exact tree/geometry budgets and rejects the next item", async t => {
@@ -99,11 +89,12 @@ test("publication accepts exact tree/geometry budgets and rejects the next item"
   }
 });
 
-test("the local graphics operation accepts only a committed edition ID", () => {
+test("the Magazine page request accepts only an exact address", () => {
+  const address = magazineAddress(pageResult(notebook()));
   for (const input of [
-    {}, { editionId: "https://fixture.invalid/x" }, { editionId: "../edition.json" },
-    { editionId, root: "/tmp" }, { editionId, path: "some.svg" }, { editionId, figures: [] },
-    { editionId, scope }, { editionId, url: "https://fixture.invalid" },
-  ]) assert.equal(validDashboardInput("graphics", input), false, JSON.stringify(input));
-  assert.equal(validDashboardInput("graphics", params), true);
+    {}, { editionId }, { ...address, editionId: "https://fixture.invalid/x" }, { ...address, pageId: "../edition.json" },
+    { ...address, root: "/tmp" }, { ...address, path: "some.svg" }, { ...address, figures: [] },
+    { ...address, scope }, { ...address, url: "https://fixture.invalid" },
+  ]) assert.equal(validMagazineInput("page", input), false, JSON.stringify(input));
+  assert.equal(validMagazineInput("page", address), true);
 });

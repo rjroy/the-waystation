@@ -4,8 +4,8 @@ import { magazineEvidenceAuthority } from "./magazine-investigation.mjs";
 // One serial, short-lived evidence authority per production job. Neither the
 // model capability nor the provider reservation crosses this boundary.
 if (parentPort && workerData?.magazineEvidence) {
-  const { store, scope, knowledge, dashboardDirectory, exactScope } = workerData;
-  const authority = magazineEvidenceAuthority(store, scope, knowledge, dashboardDirectory, { exactScope });
+  const { store, scope, knowledge, magazineDirectory, exactScope } = workerData;
+  const authority = magazineEvidenceAuthority(store, scope, knowledge, magazineDirectory, { exactScope });
   parentPort.on("message", ({ id, operation, args }) => {
     try {
       let value;
@@ -21,9 +21,9 @@ if (parentPort && workerData?.magazineEvidence) {
   });
 }
 
-export async function openMagazineEvidence({ store, scope, knowledge, dashboardDirectory, exactScope }) {
+export async function openMagazineEvidence({ store, scope, knowledge, magazineDirectory, exactScope }) {
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { magazineEvidence: true, store, scope, knowledge, dashboardDirectory, exactScope },
+    workerData: { magazineEvidence: true, store, scope, knowledge, magazineDirectory, exactScope },
   });
   const pending = new Map();
   let serial = 0, closed = false;

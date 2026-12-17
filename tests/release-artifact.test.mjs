@@ -39,9 +39,11 @@ const sectionIcons = [
   "herdr/mods/waystation-creations/icons/cube.svg",
   "herdr/mods/waystation-creations/icons/binoculars.svg",
   "herdr/mods/waystation-creations/icons/compass-star.svg",
-  "herdr/mods/waystation-creations/icons/wick-dashboard.svg",
+  "herdr/mods/waystation-creations/icons/book-open.svg",
 ];
-const dashboardFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
+const wickModFiles = ["mods/wick-dashboard/mod.json", "mods/wick-dashboard/main.js"];
+const wickIcon = "mods/waystation-creations/icons/book-open.svg";
+const oldWickIcon = "mods/waystation-creations/icons/wick-dashboard.svg";
 const oldHerdrMods = ["waystation-activity", "waystation-chrome", "waystation-creations"];
 const wickSidebar = "mods/waystation-creations/wick-sidebar.js";
 const herdrLayout = "layouts/waystation.json";
@@ -195,7 +197,7 @@ function uploadedPair(f, kind) {
   if (kind === "missing-font") unlinkSync(join(payload, font));
   if (kind === "missing-icon") unlinkSync(join(payload, sectionIcons[0]));
   if (kind === "missing-herdr-client") unlinkSync(join(app, herdrClient));
-  if (kind === "missing-dashboard") rmSync(join(payload, "herdr", dashboardFiles[0]), { force: true });
+  if (kind === "missing-wick-mod") unlinkSync(join(payload, "herdr", wickModFiles[0]));
   requireSuccess(run(f, "tar", ["--format=ustar", "-czf", archive, "-C", payload, ...roots]));
   write(checksum, `${hash(archive, "sha256", "hex")}  ${basename(archive)}\n`);
   return { archive, checksum };
@@ -218,7 +220,7 @@ test("the source package ships the nightly script and excludes the retired backu
   assert.ok(!pack.files.some(({ path }) => path === "bin/waystation-backup.mjs"));
 });
 
-test("build packages the versioned npm app, locked dependencies, and Wick Dashboard for clean and upgraded Herdr profiles", (t) => {
+test("build packages the versioned npm app, locked dependencies, and Wick Magazine for clean and upgraded Herdr profiles", (t) => {
   const f = fixture(t);
   const checkout = buildCheckout(f);
   const output = join(f.dir, "output");
@@ -250,7 +252,8 @@ test("build packages the versioned npm app, locked dependencies, and Wick Dashbo
     "herdr/mods/waystation-creations/agents.js", font, ...sectionIcons]) {
     assert.deepEqual(readFileSync(join(expanded, path)), readFileSync(join(checkout, path)), path);
   }
-  for (const path of dashboardFiles) {
+  assert.equal(existsSync(join(expanded, "herdr", oldWickIcon)), false, "the release must not ship the old Dashboard icon");
+  for (const path of wickModFiles) {
     const packaged = join(expanded, "herdr", path);
     assert.ok(existsSync(packaged), `the release archive must include ${path}`);
     assert.deepEqual(readFileSync(packaged), readFileSync(join(repo, "herdr", path)), path);
@@ -262,36 +265,39 @@ test("build packages the versioned npm app, locked dependencies, and Wick Dashbo
   assert.notEqual(packagedBottom.hidden, true);
   assert.equal(packagedBottom.children.length, 1);
   const [observer] = packagedBottom.children;
+  assert.equal(observer.id, "wick-dashboard-observer", "preserve the native Magazine fallback handshake ID");
   assert.equal(observer.type, "block");
   assert.notEqual(observer.hidden, true);
   assert.deepEqual(observer.content, { mod: "wick-dashboard", props: { observer: true } });
   requireSuccess(validate(f, archive, checksum, checkout));
 
-  function assertPlansDashboard(herdrHome) {
+  function assertPlansWick(herdrHome) {
     const { changes } = planHerdr({ artifact: expanded, herdrHome });
-    for (const path of dashboardFiles) {
+    for (const path of [...wickModFiles, wickIcon]) {
       const change = changes.find(entry => entry.path === join(herdrHome, path));
       assert.ok(change, `the Herdr installer must plan ${path} for ${basename(herdrHome)}`);
       assert.equal(change.before, null);
       assert.deepEqual(Buffer.from(change.after.bytes, "base64"), readFileSync(join(expanded, "herdr", path)));
     }
+    assert.ok(!changes.some(({ path }) => path === join(herdrHome, oldWickIcon)));
     return changes;
   }
   const fresh = join(f.dir, "fresh-profile");
-  const freshLayout = assertPlansDashboard(fresh).find(({ path }) => path === join(fresh, herdrLayout));
-  assert.ok(freshLayout, "a fresh profile must receive the layout with the observer");
+  const freshLayout = assertPlansWick(fresh).find(({ path }) => path === join(fresh, herdrLayout));
+  assert.ok(freshLayout, "a fresh profile must receive the packaged layout with the Wick observer");
   assert.deepEqual(workBottom(JSON.parse(Buffer.from(freshLayout.after.bytes, "base64"))), packagedBottom);
 
   const upgraded = join(f.dir, "three-mod-profile");
   for (const mod of oldHerdrMods) {
     cpSync(join(expanded, "herdr/mods", mod), join(upgraded, "mods", mod), { recursive: true });
   }
+  unlinkSync(join(upgraded, wickIcon));
+  write(join(upgraded, oldWickIcon), "<svg/>\n");
   const localLayout = structuredClone(packagedLayout);
   localLayout.title = "My local Waystation";
   localLayout.children.find(({ id }) => id === "work").children.unshift({
     id: "local-work-note", type: "block", content: { mod: "my-notes" },
   });
-  workBottom(localLayout).children = [];
   const localSettings = { layouts: { waystation: { space_marks: "letter" } } };
   const oldSidebar = "// Previously installed Wick sidebar\n";
   writeJson(join(upgraded, herdrLayout), localLayout);
@@ -299,22 +305,29 @@ test("build packages the versioned npm app, locked dependencies, and Wick Dashbo
   write(join(upgraded, wickSidebar), oldSidebar);
   const settingsBefore = readFileSync(join(upgraded, "settings.json"));
 
-  const changes = assertPlansDashboard(upgraded);
+  const upgradedLayout = join(upgraded, herdrLayout);
+  assert.ok(!assertPlansWick(upgraded).some(({ path }) => path === upgradedLayout),
+    "upgrade leaves a working Wick observer and local layout in place");
+  const layoutWithoutObserver = structuredClone(localLayout);
+  workBottom(layoutWithoutObserver).children = [];
+  writeJson(upgradedLayout, layoutWithoutObserver);
+
+  const changes = assertPlansWick(upgraded);
+  assert.ok(changes.some(({ path }) => path === upgradedLayout),
+    "upgrade fills the stock empty spacer with the Wick observer");
   const sidebar = changes.find(change => change.path === join(upgraded, wickSidebar));
-  assert.ok(sidebar, "upgrade also replaces the old sidebar that did not open the dashboard");
+  assert.ok(sidebar, "upgrade replaces the old Wick sidebar");
   assert.equal(Buffer.from(sidebar.before.bytes, "base64").toString("utf8"), oldSidebar);
   assert.deepEqual(Buffer.from(sidebar.after.bytes, "base64"), readFileSync(join(expanded, "herdr", wickSidebar)));
   for (const change of changes) write(change.path, Buffer.from(change.after.bytes, "base64"));
-  const expectedLayout = structuredClone(localLayout);
-  workBottom(expectedLayout).children = [observer];
-  assert.deepEqual(json(join(upgraded, herdrLayout)), expectedLayout);
+  assert.deepEqual(json(upgradedLayout), localLayout);
   assert.deepEqual(readFileSync(join(upgraded, "settings.json")), settingsBefore);
   assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, []);
 
   workBottom(localLayout).children = [{
     id: "local-footer", type: "block", content: { mod: "my-notes", props: { text: "Keep me" } },
   }];
-  writeJson(join(upgraded, herdrLayout), localLayout);
+  writeJson(upgradedLayout, localLayout);
   assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, [],
     "an occupied work-bottom spacer must be left alone");
 });
@@ -333,11 +346,11 @@ test("validate rejects an otherwise stageable upload without the Herdr client", 
   assert.match(result.output, /waystation-herdr\.mjs/);
 });
 
-test("validate rejects an otherwise stageable upload without the Wick Dashboard manifest", (t) => {
+test("validate rejects an otherwise stageable upload without the Wick mod manifest", (t) => {
   const f = fixture(t);
-  const { archive, checksum } = uploadedPair(f, "missing-dashboard");
+  const { archive, checksum } = uploadedPair(f, "missing-wick-mod");
   const result = validate(f, archive, checksum);
-  assert.notEqual(result.status, 0, "a release without the dashboard manifest must not be stageable");
+  assert.notEqual(result.status, 0, "a release without the Wick mod manifest must not be stageable");
   assert.match(result.output, /wick-dashboard\/mod\.json/);
 });
 

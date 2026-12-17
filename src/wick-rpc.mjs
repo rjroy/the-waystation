@@ -11,10 +11,8 @@ const model = shape({ providerID: key, id: key, variant: key }, ["providerID", "
 const capabilityLength = 43;
 // OpenCode 2.5.1 disables JSON Schema patterns. Validate the alphabet at both runtime boundaries.
 const evidenceToken = { type: "string", minLength: capabilityLength, maxLength: capabilityLength };
-export const validDashboardEvidenceToken = (value) =>
+export const validMagazineEvidenceToken = (value) =>
   typeof value === "string" && value.length === capabilityLength && !/[^A-Za-z0-9_-]/.test(value);
-export const dashboardSnapshotHeading = "\nWaystation evidence snapshot:\n";
-export const dashboardPublicationSnapshotBytes = 32 * 1024;
 
 export const wickRpc = Rpc.define({
   id: "waystation-wick",
@@ -29,22 +27,21 @@ export const wickRpc = Rpc.define({
   events: {},
 });
 
-export const dashboardRpc = Rpc.define({
-  id: "waystation-wick-dashboard",
+export const magazineRpc = Rpc.define({
+  id: "waystation-wick-magazine",
   methods: {
     identity: { input: shape({}), output: shape({ binding: key }), errors: unavailable },
     open: {
       input: shape({
         runID: key, deadline: { type: "integer", minimum: 1 }, model, binding: key, evidenceToken,
-        publicationVersion: { type: "integer", enum: [1, 2] },
         assignment: { type: "string", enum: magazineKinds },
         provider: shape({ endpoint: { type: "string", maxLength: 512 }, model: key, revision: key }),
         promptDigest: { type: "string", minLength: 64, maxLength: 64 },
-      }, ["runID", "deadline", "model"]),
+      }),
       output: session,
       errors: unavailable,
     },
-    cancel: { input: shape({ runID: key, binding: key }, ["runID"]), output: shape({}), errors: unavailable },
+    cancel: { input: shape({ runID: key, binding: key }), output: shape({}), errors: unavailable },
   },
   events: {},
 });
