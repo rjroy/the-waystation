@@ -262,6 +262,23 @@ test("runtime deployment pins retain a visible absolute release argument despite
   assertShow();
 });
 
+test("runtime deployment pins retain a release referenced only by a symlinked process argument", async (t) => {
+  const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
+    nightlyLoaded: false,
+    procArgs(release) {
+      const script = join(release, "app/bin/waystation-service.mjs");
+      const link = join(dirname(release), "service-alias.mjs");
+      mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+      writeFileSync(script, "", { mode: 0o600 });
+      symlinkSync(script, link);
+      return ["/usr/bin/node", link];
+    },
+  });
+  const pins = await runtime.deploymentPins([oldRelease]);
+  assert.ok(pins.some((pin) => pin === oldRelease || pin.startsWith(`${oldRelease}/`)));
+  assertShow();
+});
+
 for (const [description, procArgs, diagnostic] of [
   ["an undecodable command line", Buffer.from([0xff, 0]), /command line/i],
   ["a relative Waystation launch with inaccessible proc links",

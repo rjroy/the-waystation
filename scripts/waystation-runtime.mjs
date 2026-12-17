@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readlinkSync } from "node:fs";
-import { lstat, readFile, readdir, readlink } from "node:fs/promises";
+import { lstat, readFile, readdir, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -62,6 +62,15 @@ function unrelatedProtectedProcess([command, ...args]) {
     (command === "(sd-pam)" || /^sshd(?:-session)?: [\w.-]+@(?:notty|pts\/\d+)$/.test(command));
 }
 
+function launchArgumentPath(arg, cwd) {
+  if (arg.startsWith("/")) return arg;
+  if (!cwd || !arg || arg.startsWith("-") || /^[^/]*[:=]/.test(arg)) return undefined;
+  // Don't look up plain argv words, but Node can launch a bare script filename.
+  if (!arg.includes("/") && !/\.[cm]?js$/.test(arg)) return undefined;
+  // Let realpath resolve symlinks before interpreting any ".." components.
+  return `${cwd}/${arg}`;
+}
+
 async function runningDeploymentPin(directories, procRoot, readProcLink) {
   const references = (text) => directories.find((directory) => text.includes(directory));
   for (const pid of await readdir(procRoot)) {
@@ -98,6 +107,18 @@ async function runningDeploymentPin(directories, procRoot, readProcLink) {
       }
       const paths = references(files.join("\0"));
       if (paths) return paths;
+      for (const arg of args) {
+        const path = launchArgumentPath(arg, cwd);
+        if (!path || path === exe) continue;
+        try {
+          const pin = references(await realpath(path));
+          if (pin) return pin;
+        } catch (error) {
+          if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) continue;
+          if (unrelated && (error.code === "EACCES" || error.code === "EPERM")) continue;
+          fail("runtime_pin_unavailable", "/proc/<pid>/cmdline", "Cannot resolve a process launch path.");
+        }
+      }
       for (const entry of ["environ", "maps"]) {
         const text = await probe(entry, () => readFile(`${proc}/${entry}`, {
           encoding: "utf8", signal: AbortSignal.timeout(2_000),

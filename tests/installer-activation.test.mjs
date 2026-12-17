@@ -1094,10 +1094,14 @@ function priorUpgradeReceipt(path) {
   return { ...data, checksum: hash(data) };
 }
 
-function rotationFixture(t, { unmanagedClient } = {}) {
+function rotationFixture(t, { unmanagedClient, switchClientAfterA = false } = {}) {
   const f = fixture(t, "object");
   const root = join(f.env.HOME, ".local/lib/waystation-service");
   const baseline = JSON.parse(readFileSync(f.config, "utf8"));
+  if (switchClientAfterA) {
+    baseline.openCodeConfig = join(dirname(f.openCodeConfig), "old-profile.jsonc");
+    renameSync(f.openCodeConfig, baseline.openCodeConfig);
+  }
   function prepare(releaseName, transactionName, appDir, host = baseline) {
     const artifact = join(root, releaseName);
     const transaction = join(root, transactionName);
@@ -1121,9 +1125,13 @@ function rotationFixture(t, { unmanagedClient } = {}) {
   }
   const a = prepare(`a1b2c3d-${nextVersion}-a1b2c3d4e5f6`, "a1b2c3d-transaction.ABcdexFg", f.appDir);
   apply(a);
-  const b = prepare("ws-2ft-BCdEfGhI", "ws-2ft-transaction.BCdEfGhI", a.nextAppDir);
-  apply(b);
   const host = { ...baseline };
+  if (switchClientAfterA) {
+    host.openCodeConfig = join(dirname(a.openCodeConfig), "new-profile.jsonc");
+    write(host.openCodeConfig, readFileSync(a.openCodeConfig));
+  }
+  const b = prepare("ws-2ft-BCdEfGhI", "ws-2ft-transaction.BCdEfGhI", a.nextAppDir, host);
+  apply(b);
   if (unmanagedClient) {
     delete host.waystationService;
     host.openCodeConfig = join(dirname(baseline.openCodeConfig), "site-profile.jsonc");
@@ -1261,6 +1269,18 @@ for (const locator of ["absolute instruction", "relative plugin"]) {
     assert.deepEqual(preserved.map(snapshot), before);
   });
 }
+
+test("rotation keeps A when its recorded OpenCode profile differs from B and C", (t) => {
+  const { a, b, c } = rotationFixture(t, { switchClientAfterA: true });
+  assert.notEqual(a.openCodeConfig, b.openCodeConfig);
+  assert.equal(b.openCodeConfig, c.openCodeConfig);
+  const preserved = [a.artifact, a.transaction, a.openCodeConfig];
+  const before = preserved.map(snapshot);
+
+  appliedRotation(c);
+
+  assert.deepEqual(preserved.map(snapshot), before);
+});
 
 for (const reason of ["nightly pin", "unavailable pin data", "missing A receipt", "extra backup", "ambiguous B receipt"]) {
   test(`a successful C apply does not retire A with ${reason}`, (t) => {
