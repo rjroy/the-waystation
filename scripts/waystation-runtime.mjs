@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readlinkSync } from "node:fs";
-import { readFile, readdir, readlink } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { lstat, readFile, readdir, readlink, realpath } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { cleanAbsolute, inspectPath, PlanError } from "./waystation-install.mjs";
@@ -46,12 +46,99 @@ function runSystemctl(_executable, argv) {
   });
 }
 
-async function readProcArgs(pid) {
-  const bytes = await readFile(`/proc/${pid}/cmdline`, { signal: AbortSignal.timeout(2_000) });
+async function readProcArgs(pid, procRoot = "/proc") {
+  const bytes = await readFile(`${procRoot}/${pid}/cmdline`, { signal: AbortSignal.timeout(2_000) });
   if (bytes.length === 0) return [];
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   if (!text.endsWith("\0")) throw new Error("Incomplete process command line.");
   return text.slice(0, -1).split("\0");
+}
+
+function unrelatedProtectedProcess([command, ...args]) {
+  if (command === "/usr/lib/systemd/systemd") return args.length === 1 && args[0] === "--user";
+  if (command === "/opt/1Password/1Password-BrowserSupport") return true;
+  // The privilege-separated SSH and PAM helpers replace argv with a process title.
+  return args.every((arg) => arg === "") &&
+    (command === "(sd-pam)" || /^sshd(?:-session)?: [\w.-]+@(?:notty|pts\/\d+)$/.test(command));
+}
+
+function launchArgumentPath(arg, cwd, nodeScript) {
+  if (arg.startsWith("/")) return arg;
+  if (!cwd || !arg || arg.startsWith("-")) return undefined;
+  if (!nodeScript && (/^[^/]*[:=]/.test(arg) || (!arg.includes("/") && !/\.[cm]?js$/.test(arg)))) return undefined;
+  // Let realpath resolve symlinks before interpreting any ".." components.
+  return `${cwd}/${arg}`;
+}
+
+async function runningDeploymentPin(directories, procRoot, readProcLink) {
+  const references = (text) => directories.find((directory) => text.includes(directory));
+  for (const pid of await readdir(procRoot)) {
+    if (!/^[1-9]\d*$/.test(pid)) continue;
+    const proc = `${procRoot}/${pid}`;
+    try {
+      if ((await lstat(proc)).uid !== process.geteuid()) continue;
+      async function commandLine() {
+        try { return await readProcArgs(pid, procRoot); } catch (error) {
+          if (error.code === "ENOENT") return [];
+          fail("runtime_pin_unavailable", "/proc/<pid>/cmdline", "Cannot inspect a process command line.");
+        }
+      }
+      const args = await commandLine();
+      if (!args.length) continue; // Kernel thread or exited process.
+      const direct = references(args.join("\0"));
+      if (direct) return direct;
+      const unrelated = unrelatedProtectedProcess(args);
+      async function probe(entry, read, diagnostic, descriptor = false) {
+        try { return await read(); } catch (error) {
+          if (error.code === "ENOENT") {
+            if (descriptor || !(await commandLine()).length) return undefined;
+          }
+          if (unrelated && (error.code === "EACCES" || error.code === "EPERM")) return undefined;
+          fail("runtime_pin_unavailable", `/proc/<pid>/${entry}`, diagnostic);
+        }
+      }
+      const cwd = await probe("cwd", () => readProcLink(`${proc}/cwd`),
+        "Cannot inspect a process working directory for relative launch paths.");
+      const exe = await probe("exe", () => readProcLink(`${proc}/exe`), "Cannot inspect a process executable.");
+      const files = [cwd, exe];
+      if (cwd) for (const arg of args) {
+        if (arg.startsWith(".") || arg.includes("/")) files.push(resolve(cwd, arg));
+      }
+      const paths = references(files.join("\0"));
+      if (paths) return paths;
+      // Allow one Node script candidate without treating every bare argument as a path.
+      const nodeScriptIndex = exe && (exe === process.execPath || ["node", "nodejs"].includes(basename(exe)))
+        ? args.findIndex((arg, index) => index > 0 && (arg === "-" || !arg.startsWith("-"))) : -1;
+      for (const [index, arg] of args.entries()) {
+        const path = launchArgumentPath(arg, cwd, index === nodeScriptIndex);
+        if (!path || path === exe) continue;
+        try {
+          const pin = references(await realpath(path));
+          if (pin) return pin;
+        } catch (error) {
+          if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) continue;
+          if (unrelated && (error.code === "EACCES" || error.code === "EPERM")) continue;
+          fail("runtime_pin_unavailable", "/proc/<pid>/cmdline", "Cannot resolve a process launch path.");
+        }
+      }
+      for (const entry of ["environ", "maps"]) {
+        const text = await probe(entry, () => readFile(`${proc}/${entry}`, {
+          encoding: "utf8", signal: AbortSignal.timeout(2_000),
+        }), "Cannot inspect a process environment or mapped files.");
+        const pin = references(text ?? "");
+        if (pin) return pin;
+      }
+      const unreadableFds = "Cannot inspect a process's open files.";
+      const fds = await probe("fd", () => readdir(`${proc}/fd`), unreadableFds);
+      for (const fd of fds ?? []) {
+        const target = await probe("fd", () => readProcLink(`${proc}/fd/${fd}`), unreadableFds, true);
+        const pin = references(target ?? "");
+        if (pin) return pin;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
 }
 
 async function readProcSocketProof(pid) {
@@ -250,6 +337,8 @@ export function createUserServiceRuntime({
   readProcessArgs = readProcArgs,
   readSocketProof = readProcSocketProof,
   readSocketPeer = readLinuxSocketPeer,
+  procRoot = "/proc",
+  readProcLink = readlink,
   readinessAttempts = defaultReadinessAttempts,
   waitForReadinessRetry = () => delay(readinessDelayMs),
 } = {}) {
@@ -430,8 +519,43 @@ export function createUserServiceRuntime({
     await inspectAbsentUserUnit({ unit, unitSource });
   }
 
+  async function deploymentPins(directories) {
+    const nightly = "waystation-backup.service";
+    const hooks = ["ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"];
+    const fields = ["LoadState", "NeedDaemonReload", "WorkingDirectory", "ExecStart", ...hooks];
+    const { stdout } = await systemctl(nightly, ["show", "--all", `--property=${fields.join(",")}`, "--", nightly]);
+    const values = new Map();
+    const unavailable = () => fail("runtime_pin_unavailable", nightly, "Cannot determine the effective nightly deployment pin.");
+    for (const line of stdout.trimEnd().split("\n")) {
+      const index = line.indexOf("=");
+      const field = line.slice(0, index);
+      if (index < 0 || !fields.includes(field) || values.has(field)) unavailable();
+      values.set(field, line.slice(index + 1));
+    }
+    const pins = [];
+    if (values.get("LoadState") !== "not-found") {
+      if (values.get("LoadState") !== "loaded" || values.get("NeedDaemonReload") !== "no" ||
+          hooks.some((field) => (values.get(field) ?? "") !== "")) unavailable();
+      // Recognize the documented plain-Node cutover, not arbitrary wrappers or shell commands.
+      const command = /^\{ path=([^ ;]+) ; argv\[\]=([^ ;]+) ([^ ;]+) ; [^{}]*\}$/.exec(values.get("ExecStart") ?? "");
+      if (!command || command[1] !== command[2] || !cleanAbsolute(command[1]) ||
+          !["node", "nodejs"].includes(basename(command[1])) || !cleanAbsolute(command[3]) ||
+          basename(command[3]) !== "waystation-nightly.mjs") unavailable();
+      pins.push(command[1], command[3]);
+      const workingDirectory = values.get("WorkingDirectory");
+      if (workingDirectory !== "") {
+        const cwd = workingDirectory?.replace(/^!(?=\/)/, "");
+        if (!cleanAbsolute(cwd)) unavailable();
+        pins.push(cwd);
+      }
+    }
+    const running = await runningDeploymentPin(directories, procRoot, readProcLink);
+    if (running) pins.push(running);
+    return pins;
+  }
+
   return {
-    inspectUserUnit, activateUserUnit, verifyUserUnit,
+    inspectUserUnit, activateUserUnit, verifyUserUnit, deploymentPins,
     inspectAbsentUserUnit, startFreshUserUnit, stopFreshUserUnit, reloadAfterFreshRemoval,
   };
 }

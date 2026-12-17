@@ -1,9 +1,14 @@
 import {
   closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lchownSync, linkSync, lstatSync,
-  mkdirSync, mkdtempSync, openSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync,
+  unlinkSync, writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { basename, dirname, join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import jsonc from "jsonc-parser";
 import { ArtifactError, inventoryArtifact } from "./waystation-artifact.mjs";
 import {
   activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectMagazineSocket, inspectPath, inspectPlan, linkState,
@@ -403,14 +408,15 @@ async function underLock(unitSource, operation, { create = true } = {}) {
 
 function verifyArtifact({ directory, digest }) {
   inspectPath(directory, "directory", { code: drift });
-  let actual;
+  let inventory;
   try {
-    actual = inventoryArtifact(directory, { exactRoot: true }).digest;
+    inventory = inventoryArtifact(directory, { exactRoot: true });
   } catch (error) {
     if (!(error instanceof ArtifactError)) throw error;
     fail(drift, directory, "Cannot verify the approved staged artifact.");
   }
-  if (actual !== digest) fail(drift, directory, "The staged artifact changed since it was approved.");
+  if (inventory.digest !== digest) fail(drift, directory, "The staged artifact changed since it was approved.");
+  return inventory.entries;
 }
 
 function verifyPreviousApplication({ directory, digest }) {
@@ -601,6 +607,367 @@ async function repeatUpgrade(artifact, config, receipt, approve) {
   }, { create: false });
 }
 
+const transactionName = /^(ws-[a-z0-9]+|[a-f0-9]{7})-transaction\.([a-zA-Z0-9]{8})$/;
+const releaseName = /^(?:[a-f0-9]{7})-\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.]+)*-([a-f0-9]{12})$/;
+const transactionFiles = new Set([
+  "host.json", "receipt.json", "activation.digest", "plan.json", "preapply-plan.json",
+  "apply.json", "verify.json", "build.json", "smoke.json", "stage.json",
+  "checksum.log", "source-verification.log", "commands.log", "acceptance.log", "daily-cli.stderr",
+  "opencode-live-plugin-list.log", "opencode-managed-plugin-list.log", "opencode-managed-status.log",
+  "opencode-plugin-list.log", "opencode-standalone-plugin-list.log",
+]);
+
+function releaseId(root, path) {
+  if (dirname(path) !== root) return null;
+  const name = basename(path);
+  const issue = /^(ws-[a-z0-9]+)-([a-zA-Z0-9]{8})$/.exec(name);
+  if (issue) return { prefix: issue[1], suffix: issue[2] };
+  const commit = releaseName.exec(name);
+  return commit?.[1].startsWith(name.slice(0, 7)) ? { prefix: name.slice(0, 7) } : null;
+}
+
+function paired(id, directory) {
+  const name = transactionName.exec(basename(directory));
+  return name?.[1] === id.prefix && (id.suffix === undefined || name[2] === id.suffix);
+}
+
+function retentionCheck(ok, message) {
+  if (!ok) fail("retention_blocked", null, message);
+}
+
+function privateDirectory(path) {
+  const stat = inspectPath(path, "directory", { code: invalidReceipt });
+  retentionCheck(stat.uid === process.geteuid() && (stat.mode & 0o7077) === 0,
+    "Expected private release and transaction directories.");
+  return stat;
+}
+
+function ownedRetirementEntry(path, dev) {
+  const stat = lstatSync(path);
+  retentionCheck(stat.dev === dev && stat.uid === process.geteuid() &&
+    (stat.isSymbolicLink() || (stat.mode & 0o7022) === 0) && (!stat.isFile() || stat.nlink === 1),
+    "Retirement tree contains an unsafe filesystem entry.");
+  return stat;
+}
+
+function verifyTransactionArchive(directory, archive, artifact) {
+  const name = basename(archive);
+  const checksum = `${archive}.sha256`;
+  const line = /^([a-f0-9]{64}) [ *]([^\n]+)\n$/.exec(fileState(checksum, invalidReceipt).text);
+  retentionCheck(line?.[2] === name && name === `the-waystation-${artifact.version}.tar.gz`,
+    "Transaction archive checksum or version does not match its release.");
+  const [, sha256] = line;
+  // Historical build and smoke records bind the compressed bytes to the logical
+  // payload digest. Their paths can predate copying the archive into this transaction.
+  for (const [filename, status] of [["build.json", "built"], ["smoke.json", "smoked"]]) {
+    const record = JSON.parse(fileState(join(directory, filename), invalidReceipt).text);
+    retentionCheck(record?.status === status && record.sha256 === sha256 &&
+      typeof record.archive === "string" && basename(record.archive) === name &&
+      typeof record.checksum === "string" && basename(record.checksum) === basename(checksum) &&
+      record.artifact?.digest === artifact.digest && record.artifact?.version === artifact.version,
+      "Transaction archive is not tied to the applied artifact by its build and smoke records.");
+  }
+  const fd = openSync(archive, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    const limit = 512 * 1024 * 1024;
+    retentionCheck(before.isFile() && before.size <= limit, "Transaction archive cannot be safely checked.");
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let size = 0;
+    for (let count; (count = readSync(fd, buffer, 0, buffer.length, null)) !== 0;) {
+      size += count;
+      retentionCheck(size <= limit, "Transaction archive exceeds the release size limit.");
+      hash.update(buffer.subarray(0, count));
+    }
+    const after = fstatSync(fd);
+    retentionCheck(size === before.size && before.ctimeMs === after.ctimeMs && hash.digest("hex") === sha256,
+      "Transaction archive bytes do not match the recorded release checksum.");
+  } finally { closeSync(fd); }
+}
+
+function dedicatedTransaction(directory, dev, artifact) {
+  const archiveName = /^the-waystation-\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.]+)*\.tar\.gz$/;
+  function checkFiles(folder, names, allowMetadata) {
+    const archiveFiles = [];
+    for (const name of names) {
+      const entry = ownedRetirementEntry(join(folder, name), dev);
+      retentionCheck(entry.isFile(), "Transaction contains an unrecognized backup or entry type.");
+      if (allowMetadata && transactionFiles.has(name)) continue;
+      retentionCheck(archiveName.test(name.replace(/\.sha256$/, "")),
+        "Transaction contains an unrecognized backup file.");
+      archiveFiles.push(name);
+    }
+    if (!allowMetadata || archiveFiles.length) {
+      archiveFiles.sort();
+      retentionCheck(archiveFiles.length === 2 && archiveFiles[1] === `${archiveFiles[0]}.sha256`,
+        "Transaction archive and checksum are not a complete pair.");
+      verifyTransactionArchive(directory, join(folder, archiveFiles[0]), artifact);
+    }
+    return archiveFiles.length !== 0;
+  }
+  const names = readdirSync(directory);
+  const inlineArchive = checkFiles(directory, names.filter((name) => name !== "artifact"), true);
+  if (names.includes("artifact")) {
+    const folder = join(directory, "artifact");
+    retentionCheck(!inlineArchive && ownedRetirementEntry(folder, dev).isDirectory(),
+      "Transaction contains an unrecognized artifact directory.");
+    checkFiles(folder, readdirSync(folder), false);
+  }
+}
+
+function readRotationReceipts(root) {
+  const receipts = [];
+  for (const name of readdirSync(root).sort()) {
+    const match = transactionName.exec(name);
+    if (!match) continue;
+    const directory = join(root, name);
+    let journal;
+    try { journal = readJournal(join(directory, "receipt.json")); } catch {
+      // Only an unreadable receipt in the expected family can shadow this chain.
+    }
+    receipts.push({ directory, prefix: match[1], journal });
+  }
+  return receipts;
+}
+
+async function priorRotationReceipt(root, receipts, newer) {
+  const app = newer.previousApp.directory;
+  const release = dirname(app);
+  const id = releaseId(root, release);
+  retentionCheck(basename(app) === "app" && id, "Predecessor is outside the recognized release layout.");
+  const candidates = receipts.filter(({ journal }) => journal?.record.transaction.artifact?.directory === release);
+  retentionCheck(candidates.length === 1 && !receipts.some(({ prefix, journal }) => prefix === id.prefix && !journal),
+    "Predecessor receipt is missing, invalid or ambiguous.");
+  const [{ directory, journal }] = candidates;
+  const { phase, transaction } = journal.record;
+  retentionCheck(paired(id, directory) && phase === "applied" && !isFresh(transaction) &&
+    transaction.config === join(directory, "host.json") &&
+    transaction.unit === newer.unit && fingerprint(transaction.registration) === fingerprint(newer.registration) &&
+    fingerprint(transaction.readiness.after) === fingerprint(newer.readiness.before),
+    "Predecessor receipt is not an applied upgrade of the same service.");
+  const { text, uid, mode } = fileState(join(directory, "activation.digest"), invalidReceipt);
+  retentionCheck(uid === process.geteuid() && (mode & 0o022) === 0 && text.trim() === transaction.digest,
+    "Predecessor approval file is missing or changed.");
+  requireApproval(transaction, transaction.digest, journal.path);
+  await authorize(transaction, transaction.config, journal.path);
+  return { directory, journal };
+}
+
+function referencesRetirement(text, paths) {
+  // Also catch serialized absolute paths and file URLs, without parsing or logging their contents.
+  return paths.some((path) => [path, JSON.stringify(path).slice(1, -1), path.split("/").map(encodeURIComponent).join("/")]
+    .some((name) => text.includes(name)));
+}
+
+function transactionReferencesRetirement(transaction, paths) {
+  return referencesRetirement(JSON.stringify(transaction), paths) ||
+    (transaction.herdr?.changes ?? []).some(({ before, after }) => [before, after].some((image) =>
+      typeof image?.bytes === "string" && referencesRetirement(Buffer.from(image.bytes, "base64").toString("utf8"), paths)));
+}
+
+function liveRetirementReferences(host, home, root, paths) {
+  const segments = paths.map((path) => {
+    const name = basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[/\\s"'\\x60])${name}(?=$|[/\\s"'\\x60:;,])`);
+  });
+  const mentionsRetirement = (text) => referencesRetirement(text, paths) ||
+    segments.some((segment) => segment.test(text));
+
+  function locatorPinsRetirement(locator, config) {
+    let local = locator.trim().replace(/^(?:\$HOME|\$\{HOME\}|~)(?=\/)/, () => home);
+    if (local.startsWith("file:")) {
+      try { local = fileURLToPath(new URL(local, pathToFileURL(config))); } catch { return false; }
+    }
+    if (!isAbsolute(local) && !local.startsWith("./") && !local.startsWith("../")) return false;
+    const path = resolve(dirname(config), local);
+    if (mentionsRetirement(path)) return true;
+    try { return referencesRetirement(realpathSync(path), paths); } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+      throw error;
+    }
+  }
+
+  function openCodePinsRetirement(text, config, resolvedConfig = config) {
+    if (mentionsRetirement(text)) return true;
+    let pinned = false;
+    jsonc.visit(text, {
+      onLiteralValue(locator) {
+        if (!pinned && typeof locator === "string") {
+          pinned = mentionsRetirement(locator) || locatorPinsRetirement(locator, config) ||
+            (resolvedConfig !== config && locatorPinsRetirement(locator, resolvedConfig));
+        }
+      },
+    });
+    return pinned;
+  }
+
+  const daily = join(home, ".local/lib/wick-daily/app");
+  const dailyEntry = lstatSync(daily, { throwIfNoEntry: false });
+  if (dailyEntry) {
+    retentionCheck(dailyEntry.isSymbolicLink() && !referencesRetirement(realpathSync(daily), paths),
+      "The Wick daily app link pins this release or cannot be identified.");
+  }
+
+  function checkFile(path, kind) {
+    const configuredPath = path;
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return;
+    if (entry.isSymbolicLink()) {
+      const raw = readlinkSync(path);
+      retentionCheck(!mentionsRetirement(resolve(dirname(path), raw)),
+        "A local launcher or client link pins the retirement pair.");
+      let target;
+      try { target = realpathSync(path); } catch (error) {
+        if (error.code === "ENOENT") return;
+        throw error;
+      }
+      retentionCheck(!referencesRetirement(target, paths), "A local launcher or client link pins the retirement pair.");
+      if (!kind) return;
+      path = target;
+    }
+    if (kind === "launcher") {
+      const entry = inspectPath(path, "file", { code: drift });
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        retentionCheck(stat.isFile() && stat.dev === entry.dev && stat.ino === entry.ino,
+          "A local launcher changed during inspection.");
+        const header = Buffer.alloc(4);
+        if (readSync(fd, header, 0, header.length, 0) === 4 && header.equals(Buffer.from("\x7fELF"))) return;
+        retentionCheck(stat.size <= 1024 * 1024, "A local launcher is too large to inspect as a wrapper.");
+      } finally { closeSync(fd); }
+    }
+    const { text } = fileState(path, drift);
+    retentionCheck(!(kind === "opencode" ? openCodePinsRetirement(text, configuredPath, path) : mentionsRetirement(text)),
+      "A local launcher or client file references the retirement pair.");
+  }
+  function directoryEntries(path) {
+    return inspectPath(path, "directory", { code: drift, optional: true }) ? readdirSync(path) : [];
+  }
+  const bin = dirname(host.activation.cli);
+  for (const name of directoryEntries(bin)) {
+    const path = join(bin, name);
+    if (/^(?:waystation|wick)(?:-|$)/.test(name)) checkFile(path, "launcher");
+    else if (lstatSync(path).isSymbolicLink()) checkFile(path);
+  }
+  checkFile(host.activation.cli, "launcher");
+  if (host.activation.backupCli) checkFile(host.activation.backupCli, "launcher");
+  for (const name of directoryEntries(root)) {
+    if (lstatSync(join(root, name)).isSymbolicLink()) checkFile(join(root, name));
+  }
+  const configDirs = new Set([dirname(host.openCodeConfig), join(home, ".config/opencode")]);
+  if (process.env.XDG_CONFIG_HOME) {
+    retentionCheck(cleanAbsolute(process.env.XDG_CONFIG_HOME), "OpenCode configuration root is not absolute.");
+    configDirs.add(join(process.env.XDG_CONFIG_HOME, "opencode"));
+  }
+  if (process.env.OPENCODE_CONFIG_DIR) configDirs.add(process.env.OPENCODE_CONFIG_DIR);
+  checkFile(host.openCodeConfig, "opencode");
+  for (const directory of configDirs) {
+    retentionCheck(cleanAbsolute(directory), "OpenCode configuration root is not absolute.");
+    for (const file of ["opencode.json", "opencode.jsonc"]) checkFile(join(directory, file), "opencode");
+  }
+  if (process.env.OPENCODE_CONFIG) {
+    retentionCheck(cleanAbsolute(process.env.OPENCODE_CONFIG), "OpenCode configuration override is not absolute.");
+    checkFile(process.env.OPENCODE_CONFIG, "opencode");
+  }
+  retentionCheck(!openCodePinsRetirement(process.env.OPENCODE_CONFIG_CONTENT ?? "", process.env.OPENCODE_CONFIG ?? host.openCodeConfig),
+    "The OpenCode configuration override references the retirement pair.");
+  const layouts = join(host.herdrHome, "layouts");
+  for (const name of directoryEntries(layouts)) {
+    if (name.endsWith(".json")) checkFile(join(layouts, name), "client");
+  }
+}
+
+async function rotatePredecessor(transaction, journal, runtime) {
+  const home = homedir();
+  const root = join(home, ".local/lib/waystation-service");
+  const release = transaction.artifact.directory;
+  const directory = dirname(journal.path);
+  const id = releaseId(root, release);
+  if (!id || dirname(directory) !== root || !paired(id, directory) ||
+      journal.path !== join(directory, "receipt.json") || transaction.config !== join(directory, "host.json")) return;
+  let retiredNames;
+  let removing = false;
+  try {
+    const { dev } = privateDirectory(root);
+    privateDirectory(directory);
+    privateDirectory(release);
+    const receipts = readRotationReceipts(root);
+    retentionCheck(receipts.filter(({ journal }) => journal?.record.transaction.artifact?.directory === release).length === 1 &&
+      !receipts.some(({ prefix, journal }) => prefix === id.prefix && !journal),
+      "The current release does not have a unique, readable receipt.");
+    const b = await priorRotationReceipt(root, receipts, transaction);
+    const a = await priorRotationReceipt(root, receipts, b.journal.record.transaction);
+    const oldRelease = a.journal.record.transaction.artifact.directory;
+    const paths = [oldRelease, a.directory];
+    retiredNames = paths.map((path) => basename(path)).join(" and ");
+    retentionCheck(new Set([directory, b.directory, a.directory]).size === 3, "The predecessor chain is cyclic.");
+    const { host, state } = hostSettings(transaction.config);
+    const predecessors = [a, b].map(({ journal }) => hostSettings(journal.record.transaction.config).host);
+    retentionCheck(predecessors.every((prior) => prior.openCodeConfig === host.openCodeConfig),
+      "A predecessor recorded a different OpenCode profile path.");
+    retentionCheck(predecessors.every((prior) => prior.activation.cli === host.activation.cli),
+      "A predecessor recorded a different managed CLI path.");
+    retentionCheck(!referencesRetirement(state.text, paths) && !transactionReferencesRetirement(transaction, paths) &&
+      ![host.herdrHome, host.service.store, host.service.runtimeDir]
+        .some((path) => paths.some((old) => overlaps(path, old))),
+      "Current deployment or rollback refers to the retirement pair.");
+    retentionCheck(!receipts.some(({ journal: other, directory }) => other &&
+      ![a.directory, b.directory, dirname(journal.path)].includes(directory) &&
+      transactionReferencesRetirement(other.record.transaction, paths)),
+    "Another recorded transaction refers to the retirement pair.");
+    retentionCheck(typeof runtime.deploymentPins === "function", "Deployment pin discovery is unavailable.");
+    let pins;
+    try { pins = await runtime.deploymentPins(paths); } catch (error) {
+      const detail = error instanceof PlanError && error.code === "runtime_pin_unavailable" &&
+        /^\/proc\/<pid>\/(?:cmdline|cwd|exe|environ|maps|fd)$/.test(error.path) ? ` (${error.path})` : "";
+      retentionCheck(false, `Could not inspect the effective nightly unit or running processes${detail}.`);
+    }
+    retentionCheck(Array.isArray(pins) && pins.every(cleanAbsolute), "Deployment pin discovery returned invalid paths.");
+    retentionCheck(!pins.some((pin) => referencesRetirement(pin, paths) ||
+      referencesRetirement(realpathSync(pin), paths)), "The nightly job or a running process pins the retirement pair.");
+    liveRetirementReferences(host, home, root, paths);
+
+    // Recheck the evidence after awaited probes, before crossing the deletion boundary.
+    terminalState(transaction, journal, "after");
+    const receiptSet = (entries) => fingerprint(entries.map(({ directory, journal }) => [directory, journal?.record.checksum]));
+    retentionCheck(receiptSet(receipts) === receiptSet(readRotationReceipts(root)),
+      "The deployment receipts changed during pin discovery.");
+    for (const predecessor of [b, a]) {
+      const record = predecessor.journal.record.transaction;
+      assertContext(record);
+      expectState(predecessor.journal.path, fileState(predecessor.journal.path, invalidReceipt), predecessor.journal.state);
+      privateDirectory(predecessor.directory);
+      privateDirectory(record.artifact.directory);
+    }
+    verifyPreviousApplication(transaction.previousApp);
+    verifyArtifact(b.journal.record.transaction.artifact);
+    verifyPreviousApplication(b.journal.record.transaction.previousApp);
+    const entries = verifyArtifact(a.journal.record.transaction.artifact);
+    const mounts = readFileSync("/proc/self/mountinfo", "utf8").trimEnd().split("\n")
+      .map((line) => line.split(" ")[4].replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8))));
+    retentionCheck(!mounts.some((mount) => paths.some((path) => mount === path || mount.startsWith(`${path}/`))),
+      "Retirement pair contains a mount point.");
+    for (const path of [...paths, ...[...entries.keys()].map((name) => join(oldRelease, name))]) {
+      ownedRetirementEntry(path, dev);
+    }
+    dedicatedTransaction(a.directory, dev, a.journal.record.transaction.artifact);
+    retentionCheck(!lstatSync(join(root, `.${basename(oldRelease)}.stage-lock`), { throwIfNoEntry: false }),
+      "The retired release still has a staging lock.");
+    removing = true;
+    rmSync(oldRelease, { recursive: true });
+    rmSync(a.directory, { recursive: true });
+    syncDirectory(root);
+    console.error(`Waystation rollback rotation: retired ${retiredNames}.`);
+  } catch (error) {
+    const reason = removing ? "Removal may be incomplete; inspect the named pair before the next upgrade."
+      : error instanceof PlanError && error.code === "retention_blocked" ? error.message
+        : "Could not verify receipt, release or pin data; inspect the private deployment before the next upgrade.";
+    console.error(`Waystation rollback rotation: ${removing ? "incomplete" : "kept prior rollback"}${retiredNames ? ` (${retiredNames})` : ""}. ${reason}`);
+  }
+}
+
 export async function applyUpgrade({ artifact, config, receipt, approve }, runtime) {
   if (![artifact, config, receipt].every(cleanAbsolute)) {
     fail(invalidReceipt, null, "Expected absolute artifact, config and receipt paths.");
@@ -666,7 +1033,6 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
         terminalState(transaction, journal, "after");
       }
       mark(journal, "applied");
-      return { status: "applied", receipt };
     } catch (error) {
       const cause = failureDetail("Activation", error);
       try {
@@ -678,6 +1044,8 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       }
       fail("activation_failed", transaction.unit, "Activation failed and the previous state was restored." + cause);
     }
+    if (!fresh && managedRuntime(runtime)) await rotatePredecessor(transaction, journal, runtime);
+    return { status: "applied", receipt };
   });
 }
 

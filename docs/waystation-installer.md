@@ -120,6 +120,14 @@ In a private OpenCode v2.5.1 rehearsal, replacing the watched config switched be
 
 Repeating an approved, completed apply with the same receipt is a no-op if the release and installed files still match. To check whether the service is currently ready, run `verify`. For a later upgrade, make a new host settings file with the then-current `appDir` and use a new receipt. Keep the earlier host settings file unchanged for recovery.
 
+### Previous rollback retention
+
+For recognized private deployment pairs in `~/.local/lib/waystation-service`, a new checked upgrade keeps one rollback. If C replaces B and the applied receipts uniquely show that B replaced A, apply can retire just A and its dedicated transaction directory. This happens under the upgrade lock after C's applied receipt is durable. C can still roll back to B; the older B-to-A rollback is no longer available. Keep anything needed for longer-term recovery separately, outside the dedicated transaction directory.
+
+Changing the recorded OpenCode profile or managed CLI path also keeps the older pair, because the previous path may still point to it.
+
+The installer leaves the pair in place when it cannot validate the chain, finds an extra backup in the transaction, or finds a reference from the nightly job, the Wick daily app link, a sibling launcher in the configured CLI directory, installed client settings, a running process, or C's rollback. A retained release archive is eligible only if its bytes match the checksum and its build and smoke records tie that checksum to the applied payload digest. Rotation reports its result on stderr without changing the successful apply result. If it reports incomplete removal, inspect the named pair before upgrading again. There is no scheduled cleanup or general sweep, and `verify`, repeated `apply`, and `rollback` do not retire older pairs.
+
 ## Roll back
 
 **After dashboard migration, run installer rollback only if the target release supports the migrated `data/dashboard/` archive.** Installer rollback changes application files and the running service, not the store or its tracking policy. Do not allow a legacy service to write to the local archive. If the previous release is incompatible, stop and follow the [coordinated dashboard rollback procedure](waystation-dashboard-migration.md#coordinated-rollback) instead.
