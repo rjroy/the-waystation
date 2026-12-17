@@ -1094,7 +1094,7 @@ function priorUpgradeReceipt(path) {
   return { ...data, checksum: hash(data) };
 }
 
-function rotationFixture(t, { unmanagedClient, switchClientAfterA = false } = {}) {
+function rotationFixture(t, { unmanagedClient, switchClientAfterA = false, moveCliAfterA = false } = {}) {
   const f = fixture(t, "object");
   const root = join(f.env.HOME, ".local/lib/waystation-service");
   const baseline = JSON.parse(readFileSync(f.config, "utf8"));
@@ -1112,7 +1112,7 @@ function rotationFixture(t, { unmanagedClient, switchClientAfterA = false } = {}
     writeHerdrPayload(join(artifact, "herdr"));
     writeJson(config, { ...host, appDir });
     const next = { ...f, artifact, appDir, config, receipt, nextAppDir, transaction,
-      openCodeConfig: host.openCodeConfig };
+      openCodeConfig: host.openCodeConfig, cli: host.activation.cli };
     const approve = approvedDigest(next);
     write(join(transaction, "activation.digest"), `${approve}\n`);
     writeJson(join(transaction, "plan.json"), { activation: { digest: approve } });
@@ -1129,6 +1129,13 @@ function rotationFixture(t, { unmanagedClient, switchClientAfterA = false } = {}
   if (switchClientAfterA) {
     host.openCodeConfig = join(dirname(a.openCodeConfig), "new-profile.jsonc");
     write(host.openCodeConfig, readFileSync(a.openCodeConfig));
+  }
+  if (moveCliAfterA) {
+    const bin = join(dirname(dirname(a.cli)), "alternate-bin");
+    const cli = join(bin, basename(a.cli));
+    mkdirSync(bin, { mode: 0o700 });
+    symlinkSync(join(a.nextAppDir, "bin/waystation.mjs"), cli);
+    host.activation = { ...host.activation, cli };
   }
   const b = prepare("ws-2ft-BCdEfGhI", "ws-2ft-transaction.BCdEfGhI", a.nextAppDir, host);
   apply(b);
@@ -1280,6 +1287,20 @@ test("rotation keeps A when its recorded OpenCode profile differs from B and C",
   appliedRotation(c);
 
   assert.deepEqual(preserved.map(snapshot), before);
+});
+
+test("rotation keeps A when its old CLI still points to A outside the current CLI directory", (t) => {
+  const { a, b, c } = rotationFixture(t, { moveCliAfterA: true });
+  assert.notEqual(dirname(a.cli), dirname(b.cli));
+  assert.equal(b.cli, c.cli);
+  const preserved = [a.artifact, a.transaction, a.cli];
+  const before = preserved.map(snapshot);
+
+  appliedRotation(c);
+
+  assert.deepEqual(preserved.map(snapshot), before);
+  assert.equal(realpathSync(a.cli), join(a.nextAppDir, "bin/waystation.mjs"));
+  assert.equal(realpathSync(c.cli), join(c.nextAppDir, "bin/waystation.mjs"));
 });
 
 for (const reason of ["nightly pin", "unavailable pin data", "missing A receipt", "extra backup", "ambiguous B receipt"]) {

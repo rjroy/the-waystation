@@ -904,9 +904,11 @@ async function rotatePredecessor(transaction, journal, runtime) {
     retiredNames = paths.map((path) => basename(path)).join(" and ");
     retentionCheck(new Set([directory, b.directory, a.directory]).size === 3, "The predecessor chain is cyclic.");
     const { host, state } = hostSettings(transaction.config);
-    retentionCheck([a, b].every(({ journal }) =>
-      hostSettings(journal.record.transaction.config).host.openCodeConfig === host.openCodeConfig),
+    const predecessors = [a, b].map(({ journal }) => hostSettings(journal.record.transaction.config).host);
+    retentionCheck(predecessors.every((prior) => prior.openCodeConfig === host.openCodeConfig),
       "A predecessor recorded a different OpenCode profile path.");
+    retentionCheck(predecessors.every((prior) => prior.activation.cli === host.activation.cli),
+      "A predecessor recorded a different managed CLI path.");
     retentionCheck(!referencesRetirement(state.text, paths) && !transactionReferencesRetirement(transaction, paths) &&
       ![host.herdrHome, host.service.store, host.service.runtimeDir]
         .some((path) => paths.some((old) => overlaps(path, old))),

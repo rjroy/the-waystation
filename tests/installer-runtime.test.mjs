@@ -176,7 +176,7 @@ function deploymentPinFixture(t, {
   const cwd = typeof workingDirectory === "function" ? workingDirectory(oldRelease) : workingDirectory;
   mkdirSync(procRoot, { mode: 0o700 });
   if (procArgs) {
-    const args = typeof procArgs === "function" ? procArgs(oldRelease) : procArgs;
+    const args = typeof procArgs === "function" ? procArgs(oldRelease, directory) : procArgs;
     const fd = join(proc, "fd");
     mkdirSync(fd, { recursive: true, mode: 0o700 });
     writeFileSync(join(proc, "cmdline"), Buffer.isBuffer(args) ? args : `${args.join("\0")}\0`);
@@ -272,6 +272,19 @@ test("runtime deployment pins retain a release referenced only by a symlinked pr
       writeFileSync(script, "", { mode: 0o600 });
       symlinkSync(script, link);
       return ["/usr/bin/node", link];
+    },
+  });
+  const pins = await runtime.deploymentPins([oldRelease]);
+  assert.ok(pins.some((pin) => pin === oldRelease || pin.startsWith(`${oldRelease}/`)));
+  assertShow();
+});
+
+test("runtime deployment pins resolve a bare extensionless Node script from the process working directory", async (t) => {
+  const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
+    nightlyLoaded: false,
+    procArgs(release, cwd) {
+      symlinkSync(join(release, "app/bin/waystation-service.mjs"), join(cwd, "service"));
+      return [process.execPath, "service"];
     },
   });
   const pins = await runtime.deploymentPins([oldRelease]);

@@ -62,11 +62,10 @@ function unrelatedProtectedProcess([command, ...args]) {
     (command === "(sd-pam)" || /^sshd(?:-session)?: [\w.-]+@(?:notty|pts\/\d+)$/.test(command));
 }
 
-function launchArgumentPath(arg, cwd) {
+function launchArgumentPath(arg, cwd, nodeScript) {
   if (arg.startsWith("/")) return arg;
-  if (!cwd || !arg || arg.startsWith("-") || /^[^/]*[:=]/.test(arg)) return undefined;
-  // Don't look up plain argv words, but Node can launch a bare script filename.
-  if (!arg.includes("/") && !/\.[cm]?js$/.test(arg)) return undefined;
+  if (!cwd || !arg || arg.startsWith("-")) return undefined;
+  if (!nodeScript && (/^[^/]*[:=]/.test(arg) || (!arg.includes("/") && !/\.[cm]?js$/.test(arg)))) return undefined;
   // Let realpath resolve symlinks before interpreting any ".." components.
   return `${cwd}/${arg}`;
 }
@@ -107,8 +106,11 @@ async function runningDeploymentPin(directories, procRoot, readProcLink) {
       }
       const paths = references(files.join("\0"));
       if (paths) return paths;
-      for (const arg of args) {
-        const path = launchArgumentPath(arg, cwd);
+      // Allow one Node script candidate without treating every bare argument as a path.
+      const nodeScriptIndex = exe && (exe === process.execPath || ["node", "nodejs"].includes(basename(exe)))
+        ? args.findIndex((arg, index) => index > 0 && (arg === "-" || !arg.startsWith("-"))) : -1;
+      for (const [index, arg] of args.entries()) {
+        const path = launchArgumentPath(arg, cwd, index === nodeScriptIndex);
         if (!path || path === exe) continue;
         try {
           const pin = references(await realpath(path));
