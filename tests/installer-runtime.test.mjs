@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -157,6 +158,122 @@ function fixture(t, { registered = true } = {}) {
   }
 
   return { directory, unit, unitSource, node, entrypoint, oldEntrypoint, socket, listen, fakeRuntime };
+}
+
+function deploymentPinFixture(t, {
+  procArgs, inaccessibleLinks = false, nightlyLoaded = true, hook, workingDirectory = "",
+} = {}) {
+  const { directory, node } = fixture(t, { registered: false });
+  const procRoot = join(directory, "proc");
+  const proc = join(procRoot, String(mainPid));
+  const oldRelease = join(directory, "releases", "old");
+  const nightly = join(directory, "releases/nightly/app/scripts/waystation-nightly.mjs");
+  const backup = "waystation-backup.service";
+  const hookFields = ["ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"];
+  const fields = ["LoadState", "NeedDaemonReload", "WorkingDirectory", "ExecStart", ...hookFields];
+  const expected = ["systemctl", "--user", "show", "--all", `--property=${fields.join(",")}`, "--", backup];
+  const calls = [];
+  const cwd = typeof workingDirectory === "function" ? workingDirectory(oldRelease) : workingDirectory;
+  mkdirSync(procRoot, { mode: 0o700 });
+  if (procArgs) {
+    const args = typeof procArgs === "function" ? procArgs(oldRelease) : procArgs;
+    const fd = join(proc, "fd");
+    mkdirSync(fd, { recursive: true, mode: 0o700 });
+    writeFileSync(join(proc, "cmdline"), Buffer.isBuffer(args) ? args : `${args.join("\0")}\0`);
+    writeFileSync(join(proc, "environ"), "");
+    writeFileSync(join(proc, "maps"), "");
+    symlinkSync(directory, join(proc, "cwd"));
+    symlinkSync(node, join(proc, "exe"));
+  }
+  mkdirSync(dirname(nightly), { recursive: true, mode: 0o700 });
+  writeFileSync(nightly, "", { mode: 0o600, flag: "wx" });
+  const runtime = createUserServiceRuntime({
+    procRoot,
+    async readProcLink(path, options) {
+      assert.ok(path.startsWith(`${procRoot}/`), "process inspection must stay in the fixture");
+      if (inaccessibleLinks && [join(proc, "cwd"), join(proc, "exe")].includes(path)) {
+        throw Object.assign(new Error("fixture: permission denied reading process link"), { code: "EACCES" });
+      }
+      return readlink(path, options);
+    },
+    async runFile(executable, argv) {
+      const call = [executable, ...argv];
+      calls.push(call);
+      assert.deepEqual(call, expected);
+      // systemctl show --all does not print empty Exec* arrays for a loaded unit.
+      const lines = nightlyLoaded ? [
+        "LoadState=loaded",
+        `ExecStart={ path=${node} ; argv[]=${node} ${nightly} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`,
+        `WorkingDirectory=${cwd}`,
+        "NeedDaemonReload=no",
+        ...(hook ? [`${hook}={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`] : []),
+      ] : ["LoadState=not-found"];
+      return { stdout: `${lines.join("\n")}\n`, stderr: "" };
+    },
+  });
+  return { runtime, oldRelease, node, nightly, assertShow: () => assert.deepEqual(calls, [expected]) };
+}
+
+test("runtime deployment pins accept omitted empty nightly hooks in real systemctl output", async (t) => {
+  const { runtime, oldRelease, node, nightly, assertShow } = deploymentPinFixture(t);
+  assert.deepEqual(await runtime.deploymentPins([oldRelease]), [node, nightly]);
+  assertShow();
+});
+
+test("runtime deployment pins normalize a single systemd WorkingDirectory bang", async (t) => {
+  const home = deploymentPinFixture(t, { workingDirectory: "!/home/operator" });
+  assert.deepEqual(await home.runtime.deploymentPins([home.oldRelease]), [home.node, home.nightly, "/home/operator"]);
+  home.assertShow();
+
+  const inside = deploymentPinFixture(t, { workingDirectory: (release) => `!${join(release, "app")}` });
+  assert.deepEqual(await inside.runtime.deploymentPins([inside.oldRelease]),
+    [inside.node, inside.nightly, join(inside.oldRelease, "app")]);
+  inside.assertShow();
+
+  const malformed = deploymentPinFixture(t, { workingDirectory: "!!/home/operator" });
+  await assert.rejects(malformed.runtime.deploymentPins([malformed.oldRelease]), { code: "runtime_pin_unavailable" });
+  malformed.assertShow();
+});
+
+for (const hook of ["ExecCondition", "ExecStartPre"]) {
+  test(`runtime deployment pins reject a populated nightly ${hook}`, async (t) => {
+    const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, { hook });
+    await assert.rejects(runtime.deploymentPins([oldRelease]), { code: "runtime_pin_unavailable" });
+    assertShow();
+  });
+}
+
+test("runtime deployment pins do not block on an unrelated absolute command with inaccessible proc links", async (t) => {
+  const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
+    nightlyLoaded: false, procArgs: ["/usr/lib/systemd/systemd", "--user"], inaccessibleLinks: true,
+  });
+  assert.deepEqual(await runtime.deploymentPins([oldRelease]), []);
+  assertShow();
+});
+
+test("runtime deployment pins retain a visible absolute release argument despite inaccessible proc links", async (t) => {
+  const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
+    nightlyLoaded: false, procArgs: (release) => ["/usr/bin/node", `${release}/app/bin/waystation-service.mjs`],
+    inaccessibleLinks: true,
+  });
+  const pins = await runtime.deploymentPins([oldRelease]);
+  assert.ok(pins.some((pin) => pin === oldRelease || pin.startsWith(`${oldRelease}/`)),
+    "a directly visible argument remains a pin even when cwd/exe cannot be read");
+  assertShow();
+});
+
+for (const [description, procArgs, diagnostic] of [
+  ["an undecodable command line", Buffer.from([0xff, 0]), /command line/i],
+  ["a relative Waystation launch with inaccessible proc links",
+    ["/usr/bin/node", "./app/bin/waystation-service.mjs"], /relative|working directory|cwd/i],
+]) {
+  test(`runtime deployment pins fail closed for ${description}`, async (t) => {
+    const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
+      nightlyLoaded: false, procArgs, inaccessibleLinks: true,
+    });
+    await assert.rejects(runtime.deploymentPins([oldRelease]), { code: "runtime_pin_unavailable", message: diagnostic });
+    assertShow();
+  });
 }
 
 test("runtime inspects the effective unit without mutating the user manager", async (t) => {

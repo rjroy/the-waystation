@@ -5,7 +5,7 @@ import {
   chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import jsonc from "jsonc-parser";
@@ -374,6 +374,7 @@ const restartEdit = "// User edit while the injected runtime was restarting\n";
 function lifecycleDriver(f, command, {
   approve, failRestart = false, editDuringRestart = false, pauseAtRestart = false, failReadiness = false,
   publicCommand = false, failPreflight = false, activationFailures = [], editDuringVerify = false,
+  deploymentPins = [], failDeploymentPins = false,
 } = {}) {
   assert.ok(lstatSync(lifecycleModule, { throwIfNoEntry: false })?.isFile(),
     "Missing installer upgrade transaction boundary: scripts/waystation-lifecycle.mjs");
@@ -383,19 +384,23 @@ function lifecycleDriver(f, command, {
   if (command === "apply") argv.push("--artifact", f.artifact);
   const observesHerdr = f.herdrActivation !== undefined;
   return `
+    import { spawnSync } from "node:child_process";
     import { createHash } from "node:crypto";
     import { appendFileSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
     import { join } from "node:path";
     import { applyUpgrade, rollbackUpgrade } from ${JSON.stringify(lifecycleModule.href)};
-    import { PlanError, runInstaller } from ${JSON.stringify(pathToFileURL(installer).href)};
+    import { PlanError, runInstaller, serviceUpgradeLock } from ${JSON.stringify(pathToFileURL(installer).href)};
     ${snapshot.toString()}
     ${snapshotToken.toString()}
     const herdrUnchanged = () =>
       snapshotToken(${JSON.stringify(f.herdrHome)}) === ${JSON.stringify(f.herdrActivation?.beforeToken)};
     const operations = [];
+    const rotation = ${JSON.stringify(f.rotation ?? null)};
+    const rotationChecks = [];
     let restarts = 0;
     let readinessChecks = 0;
     let activations = 0;
+    let activated = false;
     const activationFailures = ${JSON.stringify(activationFailures)};
     const runtime = {
       ${publicCommand ? `
@@ -418,6 +423,20 @@ function lifecycleDriver(f, command, {
           throw new PlanError(code, ${JSON.stringify(`/fixture/${authSecret}`)},
             ${JSON.stringify(`fixture: unverified service argv contains ${unitSecret}`)});
         }
+        activated = true;
+      },
+      async deploymentPins() {
+        if (rotation !== null) {
+          const lock = serviceUpgradeLock(${JSON.stringify(f.service.unitSource)});
+          const { status } = spawnSync("flock", ["-n", "-E", "73", lock, "/usr/bin/true"]);
+          rotationChecks.push({
+            activated, lockStatus: status,
+            phase: JSON.parse(readFileSync(${JSON.stringify(f.receipt)}, "utf8")).phase,
+            oldPairPresent: rotation.every((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
+          });
+        }
+        if (${failDeploymentPins}) throw new Error("fixture: nightly deployment pin unavailable");
+        return ${JSON.stringify(deploymentPins)};
       },
       ` : ""}
       reloadUserManager() { operations.push(["reload"]); },
@@ -449,9 +468,12 @@ function lifecycleDriver(f, command, {
       const run = ${command === "apply" ? "applyUpgrade" : "rollbackUpgrade"};
       const result = ${publicCommand ? `await runInstaller(${JSON.stringify(argv)}, { createRuntime: () => runtime })`
         : `await run(${JSON.stringify(args)}, runtime)`};
-      console.log(JSON.stringify({ result, operations }));
+      console.log(JSON.stringify({ result, operations, ...(rotation === null ? {} : { rotationChecks }) }));
     } catch (error) {
-      console.log(JSON.stringify({ error: { code: error.code, path: error.path, message: error.message }, operations }));
+      console.log(JSON.stringify({
+        error: { code: error.code, path: error.path, message: error.message }, operations,
+        ...(rotation === null ? {} : { rotationChecks }),
+      }));
       process.exitCode = 1;
     }
   `;
@@ -1070,6 +1092,206 @@ function priorUpgradeReceipt(path) {
   const transaction = { config, configHash, registration, unit, artifact, previousApp, changes, readiness, digest };
   const data = { format: 2, phase, transaction, images: changes.map(({ before, after }) => [hash(before), hash(after)]) };
   return { ...data, checksum: hash(data) };
+}
+
+function rotationFixture(t, { unmanagedClient } = {}) {
+  const f = fixture(t, "object");
+  const root = join(f.env.HOME, ".local/lib/waystation-service");
+  const baseline = JSON.parse(readFileSync(f.config, "utf8"));
+  function prepare(releaseName, transactionName, appDir, host = baseline) {
+    const artifact = join(root, releaseName);
+    const transaction = join(root, transactionName);
+    const config = join(transaction, "host.json");
+    const receipt = join(transaction, "receipt.json");
+    const nextAppDir = join(artifact, "app");
+    writeApp(nextAppDir, nextVersion, join(f.dir, "unexpected-command"));
+    writeHerdrPayload(join(artifact, "herdr"));
+    writeJson(config, { ...host, appDir });
+    const next = { ...f, artifact, appDir, config, receipt, nextAppDir, transaction,
+      openCodeConfig: host.openCodeConfig };
+    const approve = approvedDigest(next);
+    write(join(transaction, "activation.digest"), `${approve}\n`);
+    writeJson(join(transaction, "plan.json"), { activation: { digest: approve } });
+    return { ...next, approve };
+  }
+  function apply(next) {
+    const applied = publicCommand(next, "apply", { approve: next.approve });
+    assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+    assert.equal(applied.body.result.status, "applied");
+  }
+  const a = prepare(`a1b2c3d-${nextVersion}-a1b2c3d4e5f6`, "a1b2c3d-transaction.ABcdexFg", f.appDir);
+  apply(a);
+  const b = prepare("ws-2ft-BCdEfGhI", "ws-2ft-transaction.BCdEfGhI", a.nextAppDir);
+  apply(b);
+  const host = { ...baseline };
+  if (unmanagedClient) {
+    delete host.waystationService;
+    host.openCodeConfig = join(dirname(baseline.openCodeConfig), "site-profile.jsonc");
+    writeJson(host.openCodeConfig, unmanagedClient === "relative plugin" ? {
+      plugins: [relative(dirname(host.openCodeConfig), join(a.nextAppDir, "src/server.mjs"))],
+    } : {
+      plugins: ["fixture-unrelated-plugin"],
+      instructions: [join(a.nextAppDir, "package.json")],
+    });
+  }
+  const c = prepare("ws-7w6-3JK8M2NP", "ws-7w6-transaction.3JK8M2NP", b.nextAppDir, host);
+  return { root, a, b, c: { ...c, rotation: [a.artifact, a.transaction] } };
+}
+
+function appliedRotation(f, options = {}) {
+  const applied = publicCommand(f, "apply", { approve: f.approve, ...options });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.equal(applied.body.result.status, "applied");
+  return applied.body;
+}
+
+test("a verified B-to-C apply retires only A and its ordinary transaction under the upgrade lock", (t) => {
+  const { root, a, b, c } = rotationFixture(t);
+  const unknown = join(root, "agent-final-backup-20300102T030405Z-1234567");
+  write(join(unknown, "keep"), "operator backup\n");
+  const unrelatedRelease = join(root, `f6e5d4c-${nextVersion}-f6e5d4c3b2a1`);
+  writeApp(join(unrelatedRelease, "app"), nextVersion, join(c.dir, "unexpected-command"));
+  writeHerdrPayload(join(unrelatedRelease, "herdr"));
+  const preserved = [unknown, unrelatedRelease, a.appDir, b.artifact, b.transaction, c.artifact, c.config]
+    .map((path) => [path, snapshot(path)]);
+
+  const { rotationChecks } = appliedRotation(c);
+  assert.deepEqual(rotationChecks, [
+    { activated: true, lockStatus: 73, phase: "applied", oldPairPresent: true },
+  ], "retention pin discovery runs under the existing lock after checked activation and the durable receipt");
+  for (const path of [a.artifact, a.transaction]) {
+    assert.equal(lstatSync(path, { throwIfNoEntry: false }), undefined, `retire ${path}`);
+  }
+  for (const [path, before] of preserved) assert.deepEqual(snapshot(path), before, `keep ${path}`);
+  const receipt = JSON.parse(readFileSync(c.receipt, "utf8"));
+  assert.equal(receipt.phase, "applied");
+  assert.equal(receipt.transaction.previousApp.directory, b.nextAppDir);
+
+  const rolledBack = publicCommand(c, "rollback", { approve: c.approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.equal(rolledBack.body.result.status, "rolled_back");
+  assert.equal(readlinkSync(c.cli), join(b.nextAppDir, "bin/waystation.mjs"));
+});
+
+test("failed activation of C leaves A and its transaction untouched", (t) => {
+  const { a, b, c } = rotationFixture(t);
+  const before = [snapshot(a.artifact), snapshot(a.transaction)];
+  const applied = publicCommand(c, "apply", {
+    approve: c.approve, activationFailures: ["runtime_service_unverified"],
+  });
+  assert.equal(applied.status, 1);
+  assert.equal(applied.body.error.code, "activation_failed");
+  assert.deepEqual(applied.body.rotationChecks, [], "no cleanup probe on failed activation");
+  assert.deepEqual([snapshot(a.artifact), snapshot(a.transaction)], before);
+  assert.equal(readlinkSync(c.cli), join(b.nextAppDir, "bin/waystation.mjs"));
+});
+
+test("a Wick daily pin retains A, and verify and repeated apply do not retire A after unpinning", (t) => {
+  const { a, c } = rotationFixture(t);
+  const dailyApp = join(c.env.HOME, ".local/lib/wick-daily/app");
+  mkdirSync(dirname(dailyApp), { mode: 0o700 });
+  symlinkSync(a.nextAppDir, dailyApp);
+  const before = [snapshot(a.artifact), snapshot(a.transaction), snapshot(dailyApp)];
+  appliedRotation(c);
+  assert.deepEqual([snapshot(a.artifact), snapshot(a.transaction), snapshot(dailyApp)], before);
+
+  unlinkSync(dailyApp);
+  const unpinned = snapshot(c.dir);
+  for (const [command, expected] of [["verify", "verified"], ["apply", "unchanged"]]) {
+    const checked = publicCommand(c, command, { approve: c.approve });
+    assert.equal(checked.status, 0, JSON.stringify(checked.body.error));
+    assert.equal(checked.body.result.status, expected);
+    assert.deepEqual(checked.body.rotationChecks, [], `${command} is not a retention trigger`);
+    assert.deepEqual(snapshot(c.dir), unpinned);
+  }
+});
+
+test("rotation keeps A when its transaction contains an unrelated archive and checksum", (t) => {
+  const { a, c } = rotationFixture(t);
+  const archiveName = `the-waystation-${nextVersion}.tar.gz`;
+  const archive = join(a.transaction, archiveName);
+  const foreign = join(c.dir, "other-checkout");
+  writeApp(join(foreign, "app"), nextVersion, join(c.dir, "other-checkout-marker"));
+  writeHerdrPayload(join(foreign, "herdr"));
+  const packed = spawnSync("/usr/bin/tar", [
+    "--use-compress-program=/usr/bin/gzip", "-cf", archive, "-C", foreign, "app", "herdr",
+  ], { env: c.env, encoding: "utf8", timeout: 5000 });
+  assert.ifError(packed.error);
+  assert.equal(packed.status, 0, packed.stderr);
+  chmodSync(archive, 0o600);
+  const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
+  write(`${archive}.sha256`, `${sha}  ${archiveName}\n`);
+  const before = [snapshot(a.artifact), snapshot(a.transaction)];
+
+  appliedRotation(c);
+
+  assert.deepEqual([snapshot(a.artifact), snapshot(a.transaction)], before);
+});
+
+for (const locator of ["absolute path", "literal $HOME path"]) {
+  test(`rotation keeps A when a symlinked Waystation launcher outside the release uses a ${locator}`, (t) => {
+    const { a, c } = rotationFixture(t);
+    const wrapper = join(c.env.HOME, "operator-tools/run-retained-waystation");
+    const link = join(dirname(c.cli), "waystation-extra");
+    const entrypoint = join(a.nextAppDir, "bin/waystation.mjs");
+    const reference = locator === "literal $HOME path"
+      ? `$HOME/${relative(c.env.HOME, entrypoint)}` : entrypoint;
+    write(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${reference}" "$@"\n`, 0o700);
+    symlinkSync(wrapper, link);
+    const preserved = [a.artifact, a.transaction, wrapper, link];
+    const before = preserved.map(snapshot);
+
+    appliedRotation(c);
+
+    assert.deepEqual(preserved.map(snapshot), before);
+  });
+}
+
+for (const locator of ["absolute instruction", "relative plugin"]) {
+  test(`rotation keeps A when the unmanaged custom OpenCode config uses a ${locator} locator`, (t) => {
+    const { a, c } = rotationFixture(t, { unmanagedClient: locator });
+    const preserved = [a.artifact, a.transaction, c.openCodeConfig];
+    const before = preserved.map(snapshot);
+
+    appliedRotation(c);
+
+    const { transaction } = JSON.parse(readFileSync(c.receipt, "utf8"));
+    assert.ok(!transaction.changes.some(({ path }) => path === c.openCodeConfig),
+      "the explicit OpenCode file must be unmanaged by C");
+    assert.deepEqual(preserved.map(snapshot), before);
+  });
+}
+
+for (const reason of ["nightly pin", "unavailable pin data", "missing A receipt", "extra backup", "ambiguous B receipt"]) {
+  test(`a successful C apply does not retire A with ${reason}`, (t) => {
+    const { root, a, b, c } = rotationFixture(t);
+    const preserved = [a.artifact, a.transaction, b.transaction];
+    let options;
+    if (reason === "nightly pin") {
+      options = { deploymentPins: [join(a.nextAppDir, "scripts/waystation-nightly.mjs")] };
+    } else if (reason === "unavailable pin data") {
+      options = { failDeploymentPins: true };
+    } else if (reason === "missing A receipt") {
+      unlinkSync(a.receipt);
+    } else if (reason === "extra backup") {
+      write(join(a.transaction, "dashboard-pre-migration-checkout", "keep"), "operator backup\n");
+    } else {
+      const duplicate = join(root, "ws-2ft-transaction.JkLMn4PQ");
+      const config = join(duplicate, "host.json");
+      const receipt = join(duplicate, "receipt.json");
+      write(config, readFileSync(b.config));
+      const record = JSON.parse(readFileSync(b.receipt, "utf8"));
+      record.transaction.config = config;
+      writeJson(receipt, record);
+      const revised = priorUpgradeReceipt(receipt);
+      writeJson(receipt, revised);
+      write(join(duplicate, "activation.digest"), `${revised.transaction.digest}\n`);
+      preserved.push(duplicate);
+    }
+    const before = preserved.map(snapshot);
+    appliedRotation(c, options);
+    assert.deepEqual(preserved.map(snapshot), before);
+  });
 }
 
 test("public upgrade commands dispatch to approved service targets and verify without writes", (t) => {
