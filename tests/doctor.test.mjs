@@ -66,6 +66,8 @@ function fixture(t) {
   success(run("git", ["init", "-q", "--bare", remote]));
   const git = (...args) => success(run("git", ["-C", checkout, ...args]));
   const admin = (...args) => success(run(process.execPath, [cli, ...args]));
+  // Keep background maintenance from setup commits out of the doctor snapshots.
+  git("config", "--local", "maintenance.auto", "false");
   git("config", "user.name", "Doctor Test");
   git("config", "user.email", "doctor@example.invalid");
   git("remote", "add", "origin", remote);

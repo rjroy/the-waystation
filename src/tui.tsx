@@ -13,7 +13,7 @@ const refreshMs = 5_000;
 const requestTimeoutMs = 8_000;
 type Scope = { key: string; sessionID: string; location: { directory: string } };
 type Row = { id: string; name: string; priority: "P1" | "P2" | "P3" | "P4" | null; blocked: boolean };
-type Work = { project: string | null; inProgress: Row[]; ready: Row[] };
+type Work = { project: string | null; projectName?: string; inProgress: Row[]; ready: Row[] };
 type Issue = Row & { status: "open" | "in-progress"; description: string; notes: string };
 type ReadState<T> =
   | { kind: "loading" }
@@ -90,6 +90,11 @@ function projectWork(context: Context, scope: Accessor<Scope | undefined>) {
     context.client.rpc(workRpc).work({ sessionID: selected.sessionID }, { location: selected.location, signal }) as Promise<Work>, refreshMs);
 }
 
+function projectLabel(work: Work | undefined) {
+  if (!work || work.project === null) return undefined;
+  return work.projectName ?? work.project;
+}
+
 function oneLine(value: string) {
   return value.replace(/\s+/g, " ").trim();
 }
@@ -116,7 +121,7 @@ function Sidebar(props: { context: Context; sessionID: string; open: () => void 
         {(current) => (
           <box flexDirection="column">
             <text fg={context.theme.text.muted} wrapMode="none">
-              {current().project ?? "No linked Waystation project"}
+              {projectLabel(current()) ?? "No linked Waystation project"}
             </text>
             <text fg={context.theme.text.base}>
               In progress {current().inProgress.length}    Ready {current().ready.length}
@@ -279,8 +284,8 @@ function WorkPanel(props: { context: Context; panel: PanelInput }) {
     <box flexDirection="column" paddingX={2} paddingY={1} minHeight={0} flexGrow={1} gap={1}>
       <box flexDirection="column" flexShrink={0}>
         <text fg={context.theme.text.base} attributes={TextAttributes.BOLD}>Project work</text>
-        <Show when={work.value()?.project}>
-          {(project) => <text fg={context.theme.text.muted} wrapMode="none">{project()}  ·  Read only</text>}
+        <Show when={projectLabel(work.value())}>
+          {(label) => <text fg={context.theme.text.muted} wrapMode="none">{label()}  ·  Read only</text>}
         </Show>
       </box>
       <scrollbox flexGrow={1} minHeight={0} focusable={false} ref={(value) => { scroll = value; }}>

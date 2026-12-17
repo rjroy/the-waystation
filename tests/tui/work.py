@@ -41,6 +41,11 @@ def open_list(terminal, title, final_row):
     return terminal.wait("work-list", final_row)
 
 
+def wait_project_sidebar(terminal, label):
+    line = re.compile(rf"(?:^| {{2,}}){re.escape(label)} *$", re.MULTILINE)
+    terminal.wait("project-sidebar", predicate=lambda frame: bool(line.search(frame)))
+
+
 def assert_alpha_frame(frame, expected_ready, blocked):
     _, progress_end = rows(frame, "In progress", IN_PROGRESS)
     ready_start, _ = rows(frame, "Ready", expected_ready)
@@ -94,15 +99,20 @@ def blocker_refresh(host, terminal, beta_id, initial_frame):
     (host.fixture / "blocker-refresh.json").write_text(json.dumps(trace, indent=2) + "\n")
 
 
-def alpha_work(host, session_id, beta_id):
+def alpha_work(host, session_id, beta_id, alpha_label):
     before = store_bytes(host)
     with host.terminal(session_id, width=132, height=42) as terminal:
-        frame = open_list(terminal, "Linked Alpha session", "alpha-010")
+        terminal.wait("session-ready", "Linked Alpha session")
+        wait_project_sidebar(terminal, alpha_label)
+        terminal.slash("waystation-work")
+        frame = terminal.wait("work-list", "alpha-010")
+        assert re.search(rf"\b{re.escape(alpha_label)} +· +Read only", frame), frame
         assert_alpha_frame(frame, READY, blocked=True)
         assert store_bytes(host) == before, "opening the work list changed the fixture store"
 
         # Enter on the first Ready issue, not an already in-progress one. A
         # claim-on-selection bug would change the Ready issue's stored bytes.
+        # Opening this detail also fails if the display name replaces the project ID.
         terminal.key("Down", "Down", "Enter")
         detail = terminal.wait("read-only-details", "Notes for alpha-080.")
         for marker in ("alpha-080", "Still the description.", "Second note line."):
@@ -159,14 +169,25 @@ def other_projects(host, beta_id):
 
     empty_title = "Empty session"
     empty_id = host.session(host.fixture / "empty", empty_title)
-    with host.terminal(empty_id, width=70) as terminal:
+    with host.terminal(empty_id) as terminal:
         terminal.wait("session-ready", empty_title)
+        wait_project_sidebar(terminal, "empty")
         terminal.slash("waystation-work")
         frame = terminal.wait("empty-work-list", predicate=lambda frame: bool(
             re.search(r"No issues in progress", frame, re.IGNORECASE) and
             re.search(r"No ready issues", frame, re.IGNORECASE)
         ))
+        assert re.search(r"\bempty +· +Read only", frame), frame
         assert "alpha-" not in frame and "beta-" not in frame, frame
+
+    unlinked_title = "Unlinked session"
+    unlinked_id = host.session(host.fixture / "unlinked", unlinked_title)
+    with host.terminal(unlinked_id) as terminal:
+        terminal.wait("session-ready", unlinked_title)
+        terminal.wait("unlinked-project-sidebar", "No linked Waystation project")
+        terminal.slash("waystation-work")
+        frame = terminal.wait("unlinked-work-list", "No linked Waystation project for this session.")
+        assert "Read only" not in frame, frame
 
 
 def assert_rpc(host, alpha_id, beta_id):
@@ -188,10 +209,10 @@ def assert_rpc(host, alpha_id, beta_id):
     assert status >= 400 or (isinstance(error, dict) and isinstance(error.get("type"), str)), (status, payload)
 
 
-def work(host):
+def work(host, alpha_label):
     alpha_id = host.session(host.fixture / "alpha-linked", "Linked Alpha session")
     beta_id = host.session(host.fixture / "beta", "Beta session")
-    alpha_work(host, alpha_id, beta_id)
+    alpha_work(host, alpha_id, beta_id, alpha_label)
     detail_scroll_survives_poll(host, alpha_id)
     before = store_bytes(host)
     other_projects(host, beta_id)
