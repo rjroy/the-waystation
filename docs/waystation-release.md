@@ -1,9 +1,12 @@
 # Waystation CI and releases
 
 The release workflow publishes two GitHub Release assets: `the-waystation-<version>.tar.gz`
-and `the-waystation-<version>.tar.gz.sha256`. It does not publish to npm,
-deploy to gsai or any other host, or modify a live service, store, OpenCode
-installation, or Herdr profile. Deployment is a separate operator decision.
+and `the-waystation-<version>.tar.gz.sha256`. The archive is the standalone
+Waystation artifact: daemon and CLI, OpenCode plugin for the TUI, Herdr layout
+and mods, and Wick Daily. There is no second Wick Daily artifact or installer.
+The workflow does not publish to npm, deploy to any host, or change a live
+service, store, OpenCode installation, Herdr profile, or Wick Daily timer.
+Deployment is a separate operator decision.
 See the [standalone installer runbook](waystation-installer.md).
 
 ## Run the CI gates locally
@@ -28,22 +31,27 @@ node scripts/waystation-release.mjs smoke --archive "$archive" --checksum "$arch
 
 The build uses the package's npm file selection and lockfile and bundles the
 Herdr payload. The staged application includes the [nightly Git script](waystation-nightly.md)
-under `app/scripts/`. Packaging does not run the script or activate a timer.
+under `app/scripts/` and [Wick Daily](../wick-daily/README.md) under
+`app/wick-daily/`, with the editorial documents and production dependencies in
+the same `app/`. No credentials, source approvals, or saved editions belong in
+the artifact. Packaging does not run the nightly script, run Wick Daily, or
+activate a timer.
 npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
 checksum, validates and stages the artifact through the installer, and
-checks the staged candidate in scratch space. It plans HTTPS settings for
-OpenCode and the packaged Herdr adapter without contacting that origin, and
-probes the staged daemon over its private Unix socket. It does not activate the
-candidate or verify deployed HTTPS ingress. Keep the archive and checksum
-together.
+checks the staged candidate in scratch space. The fresh-install plan covers
+OpenCode and Herdr HTTPS settings and the Wick Daily unit and reader targets
+with `scheduled: false`. Smoke probes the staged daemon over its private Unix
+socket; it does not apply the plan, contact the configured HTTPS origin,
+start Wick Daily, or exercise a live user manager. Keep the archive and
+checksum together.
 
 The focused test runner uses disposable stores, private Unix sockets and
 loopback HTTPS fixtures, doubles for host-management commands and GitHub
 publication, and the Herdr mod fixture with `--experimental-vm-modules`.
 Its explicit test list covers
 installation and activation logic, artifact build and validation, release
-publishing, service operations, and Herdr. It creates `/tmp/opencode` with
+publishing, service operations, Herdr, and Wick Daily fixtures. It creates `/tmp/opencode` with
 private permissions if absent and leaves an existing safe directory
 unchanged. The tests need no registry access after setup and do not need
 GitHub credentials, a real OpenCode or Herdr process, or a running user

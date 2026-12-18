@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import jsonc from "jsonc-parser";
+import { assertWickInstalled, assertWickRemoved, wickPaths, writeWickPayload } from "./installer-wick-fixtures.mjs";
 
 const installer = new URL("../scripts/waystation-install.mjs", import.meta.url);
 const unitName = "waystation-service.service";
@@ -66,7 +67,9 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
 }
 
-function fixture(t, { existingConfig = false, herdr = false, backup = false, waystationService = desktopClient } = {}) {
+function fixture(t, {
+  existingConfig = false, herdr = false, backup = false, wickDaily = false, waystationService = desktopClient,
+} = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-fresh-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
@@ -85,7 +88,7 @@ function fixture(t, { existingConfig = false, herdr = false, backup = false, way
     unit: join(configHome, "systemd/user", unitName),
     unitSource: join(home, ".dotfiles/services", unitName),
     node: process.execPath, runtimeDir,
-    store: join(home, ".local/share/waystation/checkout/data"),
+    store: join(home, wickDaily ? "custom-authority/data" : ".local/share/waystation/checkout/data"),
     socket: join(runtimeDir, "waystation/service.sock"), ingress: "local",
   };
   const wants = join(dirname(service.unit), "default.target.wants", unitName);
@@ -96,9 +99,11 @@ function fixture(t, { existingConfig = false, herdr = false, backup = false, way
   mkdirSync(dirname(service.socket), { recursive: true, mode: 0o700 });
   symlinkSync("/usr/bin/flock", join(binPath, "flock"));
   writeArtifact(artifact, marker);
+  if (wickDaily) writeWickPayload(write, app, marker);
   write(config, JSON.stringify({
     appDir: null, openCodeConfig, herdrHome,
-    activation: { cli, ...(herdr ? { herdr } : {}), ...(backup ? { backupCli } : {}) }, service,
+    activation: { cli, ...(herdr ? { herdr } : {}), ...(backup ? { backupCli } : {}),
+      ...(wickDaily ? { wickDaily } : {}) }, service,
     ...(waystationService === null ? {} : { waystationService }),
   }));
   if (existingConfig) write(openCodeConfig, originalJsonc);
@@ -149,7 +154,9 @@ function plan(f) {
   return body.activation;
 }
 
-function command(f, name, approve, { managerDrift = false, readinessFailure = false, crash = false } = {}) {
+function command(f, name, approve, {
+  managerDrift = false, readinessFailure = false, crash = false, unsafeWick = false,
+} = {}) {
   const argv = [name, "--config", f.config, "--receipt", f.receipt, "--approve", approve];
   if (name === "apply") argv.push("--artifact", f.artifact);
   return run(f, ["--input-type=module", "-"], `
@@ -168,6 +175,12 @@ function command(f, name, approve, { managerDrift = false, readinessFailure = fa
         assert.equal(absent(unit), true);
         assert.equal(absent(source), !target.allowExistingSource);
         if (${managerDrift}) throw Object.assign(new Error("fixture: manager drift"), { code: "runtime_unit_drift", path: unit });
+      },
+      async inspectWickDaily(target) {
+        calls.push(["inspect-wick-daily", target]);
+        assert.deepEqual(target, ${JSON.stringify({ servicePath: wickPaths(f).unit, timerPath: wickPaths(f).timer })});
+        if (${unsafeWick}) throw Object.assign(new Error("fixture: Wick timer active"),
+          { code: "runtime_unit_drift", path: target.timerPath });
       },
       async startFreshUserUnit(target) {
         calls.push(["start", target, absent(layout)]);
@@ -276,6 +289,83 @@ for (const existingConfig of [false, true]) {
     }
   });
 }
+
+test("fresh Wick Daily is installed and removed by the approved Waystation lifecycle without scheduling", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const activation = plan(f);
+  const { unit, timer, reader } = wickPaths(f);
+  for (const path of [unit, timer, join(reader, "mod.json")]) {
+    assert.ok(JSON.stringify(activation).includes(path), `preview must identify ${path}`);
+  }
+  const approve = activation.digest;
+  const applied = command(f, "apply", approve);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.ok(applied.body.calls.some(([op]) => op === "inspect-wick-daily"));
+  assert.deepEqual(applied.body.calls.filter(([op]) => op === "start"), [["start", expectedTarget(f), true]]);
+  assertWickInstalled(f, f.app);
+  assertUnmanaged(f);
+  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).phase, "applied");
+
+  const installed = snapshot(f.dir);
+  const verified = command(f, "verify", approve);
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(snapshot(f.dir), installed, "verify must not write");
+
+  const rolledBack = command(f, "rollback", approve);
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.deepEqual(rolledBack.body.calls.filter(([op]) => op === "stop"), [["stop", expectedTarget(f)]]);
+  assertWickRemoved(f);
+  assertRemoved(f);
+});
+
+test("fresh Wick Daily refuses an earlier approval and a foreign timer without writes", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const optedIn = readFileSync(f.config);
+  const baseline = JSON.parse(optedIn);
+  delete baseline.activation.wickDaily;
+  write(f.config, JSON.stringify(baseline));
+  const { digest: unapproved } = plan(f);
+  write(f.config, optedIn);
+  const { digest: approve } = plan(f);
+  assert.notEqual(approve, unapproved, "approval must bind the Wick Daily opt-in");
+  const absent = snapshot(f.dir);
+  const stale = command(f, "apply", unapproved);
+  assert.equal(stale.status, 1);
+  assert.equal(stale.body.error.code, "approval_drift");
+  assert.deepEqual(stale.body.calls, []);
+  assert.deepEqual(snapshot(f.dir), absent, "unapproved Wick Daily must not change the host");
+
+  const { timer } = wickPaths(f);
+  write(timer, "[Timer]\nOnCalendar=daily\n");
+  const collided = snapshot(f.dir);
+  const preview = run(f, [fileURLToPath(installer), "plan", "--config", f.config, "--artifact", f.artifact]);
+  assert.equal(preview.status, 1);
+  assert.ok(preview.body.errors?.some(({ code, path }) => code === "target_drift" && path === timer),
+    JSON.stringify(preview.body.errors));
+  assert.equal(command(f, "apply", approve).status, 1);
+  assert.deepEqual(snapshot(f.dir), collided, "neither preview nor apply may replace the foreign timer");
+});
+
+test("fresh Wick Daily refuses an active timer before writes and compensates a Waystation readiness failure", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const { digest } = plan(f);
+  const before = snapshot(f.dir);
+  const blocked = command(f, "apply", digest, { unsafeWick: true });
+  assert.equal(blocked.status, 1);
+  assert.deepEqual(blocked.body.error, { code: "runtime_unit_drift", path: wickPaths(f).timer });
+  assert.ok(blocked.body.calls.some(([op]) => op === "inspect-wick-daily"));
+  assert.ok(!blocked.body.calls.some(([op]) => op === "start"));
+  assert.deepEqual(snapshot(f.dir), before, "unsafe manager state must block before writes");
+
+  const failed = command(f, "apply", digest, { readinessFailure: true });
+  assert.equal(failed.status, 1);
+  assert.equal(failed.body.error.code, "activation_failed");
+  assertWickRemoved(f);
+  assertRemoved(f);
+  assert.equal(lstatSync(f.openCodeConfig, { throwIfNoEntry: false }), undefined);
+  assert.equal(lstatSync(join(f.herdrHome, "layouts/waystation.json"), { throwIfNoEntry: false }), undefined);
+});
 
 test("fresh install tolerates an absent legacy backup target without creating a launcher", (t) => {
   const f = fixture(t, { backup: true, waystationService: null });

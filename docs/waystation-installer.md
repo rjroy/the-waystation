@@ -1,6 +1,8 @@
 # Standalone Waystation installer
 
-Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. This is separate from the [OpenCode package installer](ai-install.md). The script does not require Ansible or CI and does not download packages, initialize a store, install credentials, or provision or change HTTPS ingress.
+Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. The standalone release includes the daemon and CLI, the OpenCode plugin for the TUI, the Herdr layout and mods, and the optional Wick Daily scheduled service and reader. Herdr and OpenCode use the same Waystation daemon. The installer manages these components together from one artifact. External dotfiles or Ansible automation should invoke this installer rather than copy files, install packages, or maintain a parallel deployment. The script does not require that automation or CI and does not download packages, initialize a store, install credentials, or provision or change HTTPS ingress.
+
+For a client that already has an approved Waystation HTTPS origin and needs only the OpenCode plugin, use the [OpenCode client setup](ai-install.md). That path does not install the standalone deployment.
 
 ## Prepare the payload
 
@@ -10,11 +12,11 @@ The release directory has exactly two entries:
 
 ```text
 <artifact>/
-  app/       Expanded npm package, with its production node_modules
+  app/       Expanded npm package with production node_modules and wick-daily/
   herdr/     layouts/waystation.json and the version's four Waystation mods
 ```
 
-Take both trees from the same release. Include the packaged CLI executables, including `app/bin/waystation-herdr.mjs`, and preserve their executable bits. Dependency symlinks must be relative and resolve inside `app/`; the installer rejects symlinks in the Herdr payload. Do not include environment files, credentials, stores, or host configuration.
+Take both trees from the same release. Include the packaged CLI executables, including `app/bin/waystation-herdr.mjs`, and preserve their executable bits. Wick Daily runs from the staged `app/wick-daily/`, alongside the package's editorial documents, Waystation modules, and dependencies. Dependency symlinks must be relative and resolve inside `app/`; the installer rejects symlinks in the Herdr payload. Do not include environment files, credentials, stores, Wick Daily source approvals or editions, or host configuration.
 
 ```sh
 node scripts/waystation-install.mjs stage \
@@ -49,7 +51,8 @@ For an upgrade, `appDir` is the **currently installed** application, not the can
   },
   "activation": {
     "cli": "/home/operator/.local/bin/waystation",
-    "herdr": true
+    "herdr": true,
+    "wickDaily": true
   }
 }
 ```
@@ -64,15 +67,29 @@ If the host runs `waystation-backup.timer`, complete the [nightly cutover](wayst
 
 Set `activation.herdr` to `true` to update the managed Waystation Herdr files. The installer replaces legacy service props in the layout’s `spaces` block with `waystationService: { command, args, url, project? }`. It sets `command` to the absolute Node executable and `args` to a single absolute path to the new release’s `app/bin/waystation-herdr.mjs`. It leaves the selected layout, session state, unrelated mods, and unrelated user properties alone. It does not enable Wick in the daemon or grant direct store access. See the [Herdr documentation](../herdr/README.md#configure-the-waystation-service).
 
+Set `activation.wickDaily` to `true` to include Wick Daily in the same deployment. This requires `activation.herdr: true`. The installer renders `wick-daily.service` and `wick-daily.timer` beside `service.unit` and manages the reader at `herdrHome/mods/wick-reader/`. The editor runs from the staged `app/wick-daily/` against the configured authority store. Use absolute staged app and store paths that can appear literally in a systemd unit, without spaces or systemd specifiers. Keep `activation.wickDaily` set on upgrades of a managed Wick Daily installation; omitting it does not uninstall the component. See [Wick Daily preparation and recovery](../wick-daily/README.md) for the tools, source policy, credentials, and archive that stay outside the installer transaction.
+
+On first opt-in, the unit and reader files must be absent. On upgrade, an existing installation must be complete and match the current release. The installer rejects edited or foreign units, drop-ins, and enablement links. [Pause Wick Daily](../wick-daily/README.md#pause-for-maintenance) before applying, verifying, or rolling back a transaction that manages it: both units must be inactive, with no queued jobs, and the timer must be disabled, not just stopped. The installer does not pause or resume the schedule for you. Before migrating an older installation, account for its units and reader separately; a conflict is not permission to overwrite it.
+
 ### Fresh install
 
 Use the same host settings shape with `"appDir": null` and an absolute `"node"` path in `service`, for example `"/usr/bin/node"`. Set `"ingress": "local"` and use the user manager's runtime directory, normally `/run/user/<uid>`. Put the socket one directory below it, for example `/run/user/1000/waystation/service.sock`. Prepare the private authority store separately before applying. If it does not exist, follow the [store runbook](ai-install.md#3-initialize-once-and-register-projects) using `node "$release/app/bin/waystation.mjs"` as your CLI. The installer never replaces or initializes the store.
 
 The CLI link, socket, unit registration and unit source must not exist. Omit `activation.backupCli` on fresh hosts. A legacy setting pointing to an absent path is accepted but no launcher is created. The registration, source, CLI and OpenCode config parents must already exist and be controlled by the deployment user. Provision `default.target.wants/` as a sibling of the unit in the user unit directory. The installer adds only the managed Waystation link there so the service starts with that user manager. It does not enable linger.
 
-For a fresh daemon and CLI only, omit `waystationService` and leave Herdr activation off. To configure clients as well, start with no existing Waystation entry and supply `waystationService`. The installer adds an HTTPS OpenCode entry, creating the selected configuration file if absent, and configures Herdr if requested. A fresh install still starts a local-ingress daemon; the presence of client configuration does not make that daemon reachable over HTTPS. Ingress preparation is a separate operation, as described in the [service pilot](waystation-service-pilot.md).
+For a fresh daemon and CLI only, omit `waystationService` and leave Herdr and Wick Daily activation off. For the full standalone configuration, start with no existing Waystation entry, supply `waystationService`, and set `activation.herdr` and `activation.wickDaily` to `true`. The installer adds an HTTPS OpenCode entry, creating the selected configuration file if absent, and installs the selected Herdr and Wick Daily components. A fresh install still starts a local-ingress daemon; the presence of client configuration does not make that daemon reachable over HTTPS. Ingress preparation is a separate operation, as described in the [service pilot](waystation-service-pilot.md).
 
 Treat disagreement with this baseline as drift, not permission to overwrite an existing installation. For a later upgrade, use the staged release's `app/` as the current `appDir` and omit the fresh-only `service.node` field.
+
+### Recover on a fresh host without an agent
+
+Run this checklist as the deployment user. A personal dotfiles checkout, Ansible, and an AI agent are not required.
+
+1. **Prepare the host and release.** Provision Linux with a systemd user manager and the [installer prerequisites](#prepare-the-payload). For Wick Daily, also provision its [pinned tools](../wick-daily/README.md#prepare-the-host-and-private-inputs). Verify the trusted release archive against its matching checksum, extract it privately, and follow [`stage`](#prepare-the-payload). Keep host settings private and adapt their absolute paths to the new host using [Fresh install](#fresh-install) with `appDir: null`. Do not reuse a receipt from another host as approval.
+2. **Restore data separately.** Restore the Waystation authority store from the chosen private backup at `service.store`. Check its permissions, registered project paths, and [store health](waystation-doctor.md) before applying. If restoring Wick Daily, restore the owner-approved `sources.json`, dated HTML archive with its relative `latest.html` link, and the dated `.attempt` reservations and recovery workspaces. Check their ownership and modes, open a saved issue offline, and recheck source windows against the restored checkouts. If the latest reservation state is uncertain, leave the schedule disabled until you can rule out a second assignment for the same date.
+3. **Restore access deliberately.** Re-establish the intended HTTPS ingress, certificate, and client access policy using the [service pilot](waystation-service-pilot.md); a client URL does not create ingress. Verify the replacement host's HTTPS origin before admitting clients. Restore any protected knowledge host credential via the [operator guide](waystation-protected-knowledge.md), and sign the Wick Daily service user into Codex with ChatGPT if using Wick Daily. Keep credentials out of the artifact, settings examples, and logs.
+4. **Install and verify.** Follow [`plan`, `apply`, and `verify`](#activate-and-verify) with the new settings, approval digest, and private receipt. Check daemon readiness through `verify`. From the intended clients, confirm trusted HTTPS access, [OpenCode plugin loading](ai-install.md#5-verify-and-hand-off), and [Herdr connectivity](../herdr/README.md#configure-the-waystation-service). If installed, check Wick Daily's reader against the restored archive without starting the editor.
+5. **Check backups and approve scheduling.** Confirm the intended backup job targets the restored store; use the [nightly backup runbook](waystation-nightly.md) to check its status and inspect the latest remote snapshot. Separately check that you can read the private Wick Daily backup and that it covers policy, editions, reservations, and any recovery workspaces you need. The installer does not verify those backups. Leave the timer disabled until verification is complete, reservation state is known, and the operator explicitly approves [starting or scheduling Wick Daily](../wick-daily/README.md#authorized-first-run-and-schedule).
 
 ### Optional local Magazine publishing
 
@@ -97,7 +114,7 @@ Use absolute paths in `host.json`. Inspect the staged release and host settings 
 node scripts/waystation-install.mjs plan --artifact "$release" --config "$host"
 ```
 
-Review the targets, current and next release, daemon ingress, and any HTTPS client configuration changes. `plan` does not write anything. It checks the supplied paths and unit files; apply also checks the effective user manager before publishing. Save the `activation.digest` separately from the transaction receipt. If an activation digest is missing, the reported plan is inspection-only.
+Review the targets, current and next release, daemon ingress, and client changes. For Wick Daily, the plan lists `activation.wickDaily.servicePath`, `timerPath`, and `readerPaths`, with `scheduled: false`. `plan` does not write anything. It checks the supplied paths and unit files; apply also checks the effective user manager before publishing. Save the `activation.digest` separately from the transaction receipt. If an activation digest is missing, the reported plan is inspection-only.
 
 Use a new receipt path in an existing private directory (mode `0700`), separate from the artifact and managed configuration:
 
@@ -108,9 +125,9 @@ node scripts/waystation-install.mjs verify \
   --config "$host" --receipt "$receipt" --approve "$digest"
 ```
 
-Commands return JSON and exit nonzero on rejection. Keep the receipt private: it contains the before and after contents needed to restore managed files, which can include sensitive configuration. Keep the original host settings, receipt, digest, and release directories to verify, repeat, or roll back the same transaction.
+Commands return JSON and exit nonzero on rejection. Keep the receipt private: it contains the before and after contents needed to restore managed files, which can include sensitive configuration. Keep the original host settings, receipt, digest, and release directories to verify, repeat, or roll back the same transaction. Record the trusted installer checkout and exact revision used for the plan and apply, and retain that checkout alongside the release and receipt for recovery. The installer renders and reconstructs Wick Daily units from templates in its own checkout. A later checkout with different templates may reject the original approval, even if the staged release is unchanged.
 
-Apply reloads unit definitions in the user manager and starts or restarts only the Waystation unit. It verifies the Waystation main process and checks Unix-socket peer credentials before publishing Herdr changes. This checks private daemon readiness, not HTTPS ingress or application connectivity. The installer does not restart Herdr or OpenCode. For client acceptance, verify trusted HTTPS access from the intended client and check plugin loading from a registered project using the [OpenCode verification steps](ai-install.md#5-verify-and-hand-off). Do not interrupt running sessions.
+Apply reloads unit definitions in the user manager and starts or restarts only the Waystation daemon. It verifies the Waystation main process and checks Unix-socket peer credentials before publishing Herdr changes. This checks private daemon readiness, not HTTPS ingress, application connectivity, or a Wick Daily run. The installer does not restart Herdr or OpenCode, start the Wick Daily editor, or enable the timer. For client acceptance, verify trusted HTTPS access from the intended client and check plugin loading from a registered project using the [OpenCode verification steps](ai-install.md#5-verify-and-hand-off). Do not interrupt running sessions.
 
 In a private OpenCode v2.5.1 rehearsal, replacing the watched config switched between two staged builds and back without changing the server PID or session ID. This verified plugin and tool registration, not continuity of an in-progress model response.
 
@@ -122,7 +139,7 @@ For recognized private deployment pairs in `~/.local/lib/waystation-service`, a 
 
 Changing the recorded OpenCode profile or managed CLI path also keeps the older pair, because the previous path may still point to it.
 
-The installer leaves the pair in place when it cannot validate the chain, finds an extra backup in the transaction, or finds a reference from the nightly job, the Wick daily app link, a sibling launcher in the configured CLI directory, installed client settings, a running process, or C's rollback. A retained release archive is eligible only if its bytes match the checksum and its build and smoke records tie that checksum to the applied payload digest. Rotation reports its result on stderr without changing the successful apply result. If it reports incomplete removal, inspect the named pair before upgrading again. There is no scheduled cleanup or general sweep, and `verify`, repeated `apply`, and `rollback` do not retire older pairs.
+The installer leaves the pair in place when it cannot validate the chain, finds an extra backup in the transaction, or finds a retained reference. These include legacy Wick Daily links, the effective Wick Daily or nightly units, local launchers and client settings, running processes, and C's rollback. The runtime resolves effective systemd working directories and editor paths when checking retirement pins; if it cannot determine a pin safely, it keeps the pair. A retained release archive is eligible only if its bytes match the checksum and its build and smoke records tie that checksum to the applied payload digest. Rotation reports its result on stderr without changing the successful apply result. If it reports incomplete removal, inspect the named pair before upgrading again. There is no scheduled cleanup or general sweep, and `verify`, repeated `apply`, and `rollback` do not retire older pairs.
 
 ## Roll back
 
@@ -131,7 +148,7 @@ node scripts/waystation-install.mjs rollback \
   --config "$host" --receipt "$receipt" --approve "$digest"
 ```
 
-Use the original approval digest. For upgrades, retain the previous app at its original path. Rollback restores the approved previous files and service. For a fresh install, rollback stops the installed unit and removes its managed files and links, restoring any pre-existing managed file contents. It leaves stores, credentials, staged releases, and directories intact. It refuses conflicting edits. On a recovery-required error, keep the receipt and releases, stop other configuration writers, and inspect the error before retrying rollback.
+Use the original approval digest. For upgrades, retain the previous app at its original path. Pause Wick Daily first if installed. Rollback restores the approved previous files and service without starting Wick Daily or re-enabling its timer. For a fresh install, rollback stops the installed daemon and removes the transaction's managed files and links, restoring any pre-existing managed file contents. It leaves stores, credentials, private Wick Daily policy and data, staged releases, and directories intact. It refuses conflicting edits. On a recovery-required error, keep the receipt and releases, stop other configuration writers, and inspect the error before retrying rollback.
 
 If the upgrade retired a configured backup launcher, retain its previous package and any package directory alias unchanged. Rollback restores the exact old link text, including a relative target. It does not restore or reactivate the old timer command. Verification and rollback refuse drift at the launcher path or in its retained target.
 

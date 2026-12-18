@@ -1,6 +1,6 @@
-# Daily Wick
+# Wick Daily
 
-Daily Wick produces an illustrated HTML magazine. In Herdr, open the palette
+Wick Daily is The Waystation's scheduled illustrated HTML magazine. In Herdr, open the palette
 and choose **Wick: Read magazine**. **Read latest** opens the current issue in
 your default browser; **Archive** opens the local editions folder. You can also
 open `~/.local/share/wick/latest.html` or any dated HTML file under
@@ -53,27 +53,28 @@ to the illustration tool. This is an instruction to the agent, not a meter
 on Codex's internal requests. The owner must confirm paid usage and credit
 overages are off; login status cannot verify billing.
 
-## Optional Linux setup
+## Prepare the host and private inputs
 
-Use these steps only for an authorized rollout on a Linux host with a systemd
-user manager. Run as the service owner without `sudo`. You do not need a
-dotfiles checkout or a source checkout to install Daily Wick. The
-`waystation-service.service` user unit must already be active with an
-initialized store and registered source projects. Daily Wick does not start
-Waystation, start generation, or enable the timer during setup.
+Install Wick Daily through the [standalone Waystation installer](../docs/waystation-installer.md),
+with `activation.herdr: true` and `activation.wickDaily: true` in the host
+settings. One release supplies the Waystation daemon, OpenCode plugin, Herdr
+layout and mods, and Wick Daily. In the same transaction, the installer
+registers the Wick Daily units beside `waystation-service.service` and
+installs the reader in the managed Herdr profile. The units use
+`app/wick-daily/` in the staged release. Do not install a separate Wick
+package, link the units by hand, or copy the reader from another deployment.
+The installer neither generates an issue nor enables the timer.
 
-If replacing an older install, inspect its units and drop-ins, pause its
-schedule, and let any active run finish or stop it deliberately. Keep the old
-reader and recovery files until the offline archive works. Do not leave two
-production paths active.
+On the Linux service host, prepare these inputs as the Waystation service
+owner, without `sudo`. Keep them outside the staged release and out of source
+control.
 
-1. Provision the pinned tools. Install mise for your user and put
+1. Provision the pinned tools. Install mise for the service user and put
    `node@26.14.0` and `npm:playwright@1.64.1` in the standard mise paths:
 
    ```sh
    mise install node@26.14.0
    mise exec node@26.14.0 -- mise install npm:playwright@1.64.1
-   node="$HOME/.local/share/mise/installs/node/26.14.0/bin/node"
    ```
 
    The launcher and wrapper use `~/.local/share/mise/installs/` regardless
@@ -92,48 +93,7 @@ production paths active.
    Codex profile. Do not inspect, print, or copy the credentials. Preflight
    checks the ChatGPT login inside isolation.
 
-2. Install a trusted `the-waystation` npm tarball that includes Daily Wick
-   into its own versioned directory. Use the `.tgz` produced by `npm pack`
-   from a reviewed Waystation source revision, not the daemon release
-   `.tar.gz`. Verify the tarball against its trusted source before installing.
-   Set `wick_tarball` to its absolute path and `release_id` to a new directory
-   name containing the reviewed version, such as `1.2.0-reviewed`. npm
-   resolves and installs production dependencies in this directory without
-   running lifecycle scripts. It may need registry access.
-
-   ```sh
-   base="$HOME/.local/share/waystation"
-   release="$base/wick-releases/${release_id:?set the reviewed release ID}"
-   package_root="$release/node_modules/the-waystation"
-   package_link="$base/wick-package"
-   wick="$package_link/wick-daily"
-
-   (
-     set -eu
-     install -d -m 0700 "$base/wick-releases"
-     mkdir -m 0700 "$release"
-     PATH="$(dirname "$node"):$PATH" npm install --prefix "$release" \
-       --omit=dev --ignore-scripts --no-audit --no-fund \
-       "${wick_tarball:?set the absolute path to the trusted npm tarball}"
-     test -d "$package_root/docs"
-     test -d "$package_root/src"
-     test -x "$package_root/wick-daily/preview"
-     ln -sT "$package_root" "$package_link"
-   )
-   ```
-
-   The unit uses `%h/.local/share/waystation/wick-package`, where `%h` is
-   the service user's home. Link to the package root, not to `wick-daily/`
-   or to the version directory. Leave the package in its npm installation
-   so it can find sibling dependencies. Keep this installation separate
-   from daemon-managed releases so daemon upgrades cannot retire it.
-   The final link command is for an absent target. Stop if setup reports an
-   error. On upgrade, keep the old alias while staging the new version:
-   omit the final link command and switch the reviewed alias only after the
-   old schedule is paused and no run is active. Keep the prior version until
-   the new install is verified.
-
-3. Create the private state and library paths:
+2. Create the private state and library paths, or restore them from a private backup:
 
    ```sh
    state="$HOME/.local/state/wick-daily"
@@ -149,9 +109,10 @@ production paths active.
    regular files with no other hard links. `latest.html` must be an
    owner-controlled relative symlink to the newest edition
    (`editions/YYYY-MM-DD.html`). Check that the saved issues open offline
-   with their artwork intact.
+   with their artwork intact. Preserve existing `YYYY-MM-DD.attempt`
+   reservations and private workspaces when restoring state.
 
-4. Install the owner-approved policy at
+3. Install the owner-approved policy at
    `~/.local/state/wick-daily/sources.json` (mode `0600`). The JSON contains
    `project` (a registered slug, or `null` for portfolio scope) and `sources`
    (1 to 64 windows). Each window has a checkout-relative `path` and inclusive
@@ -161,65 +122,16 @@ production paths active.
    ranges and their future contents for disclosure to ChatGPT before approving
    them. Back up the policy privately, never in source control.
 
-5. Link the user units and, if you use Herdr, install the reader mod. The
-   link commands are for absent targets. On upgrade, review existing targets
-   before replacing anything and skip links that are already correct. Leave
-   the timer disabled.
+   The managed service uses the same private store as the daemon. When
+   restoring onto a different host, check that its registered projects still
+   resolve to the intended checkouts before using the restored policy.
 
-   ```sh
-   units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-   mkdir -p "$units"
-   ln -sT "$wick/wick-daily.service" "$units/wick-daily.service"
-   ln -sT "$wick/wick-daily.timer" "$units/wick-daily.timer"
-   systemctl --user daemon-reload
-   systemctl --user is-active waystation-service.service
-   systemctl --user cat wick-daily.service wick-daily.timer
-   ```
-
-   For the optional reader, install into the profile of the Herdr instance
-   on the host with the local library. This does not make the archive
-   available to another host.
-
-   ```sh
-   mod="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}/mods/wick-reader"
-   mkdir -p "$mod"
-   install -m 0644 "$wick/wick-reader/main.js" "$wick/wick-reader/mod.json" "$mod/"
-   ```
-
-6. Check the configured paths before preflight. The supplied unit uses
-   `~/.local/share/waystation/checkout/data` for `WAYSTATION_STORE` and
-   `~/.local/share/waystation/wick-neutral` for
-   `WAYSTATION_MAGAZINE_DIRECTORY`. The latter is an evidence exclusion
-   path, not the HTML library. Keep it outside registered source checkouts.
-   If the authority uses a different store, or you need a different exclusion
-   path, use `systemctl --user edit wick-daily.service` and set the relevant
-   absolute paths under `[Service]`, for example:
-
-   ```ini
-   [Service]
-   Environment="WAYSTATION_STORE=/absolute/path/to/authority/data"
-   Environment="WAYSTATION_MAGAZINE_DIRECTORY=/absolute/path/to/excluded-directory"
-   ```
-
-   State, library, Codex login, and mise paths still resolve under the
-   service user's home. The store and exclusion overrides do not move them.
-
-7. Run preflight before spending the day's attempt. `--check` checks inputs
-   and the isolated login without reserving a date, assigning an editor, or
-   publishing. It is not a live browser or generation test. If the archive
-   already has an issue, preflight needs a Pacific date later than that issue.
-   Set the shell variables below to the same paths used by the effective unit.
-
-   ```sh
-   store="$HOME/.local/share/waystation/checkout/data"
-   exclusion="$HOME/.local/share/waystation/wick-neutral"
-   systemd-run --user --wait --collect --pipe \
-     -p RuntimeDirectory=wick-daily-check -p RuntimeDirectoryMode=0700 \
-     --setenv="HOME=$HOME" --setenv=PATH=/usr/bin:/bin \
-     --setenv="WAYSTATION_STORE=$store" \
-     --setenv="WAYSTATION_MAGAZINE_DIRECTORY=$exclusion" \
-     "$node" "$wick/editor.mjs" --check
-   ```
+Use the installer's [plan, apply, and verify steps](../docs/waystation-installer.md#activate-and-verify)
+to review and install the units. Keep the timer disabled through verification.
+Do not edit managed units or add timer drop-ins; the installer treats those
+as deployment conflicts. The Herdr reader
+opens files on the host with the local library; it does not serve the archive
+to other hosts.
 
 ### Source fixture tests
 
@@ -240,6 +152,13 @@ first synthetic issue. No fixture calls Codex or publishes to the live library.
 
 ## Authorized first run and schedule
 
+Verify the Waystation deployment through the installer first. Check the
+managed units with `systemctl --user cat wick-daily.service wick-daily.timer`.
+Confirm the source policy and the paid-usage settings before authorizing a
+run. The editor's `--check` mode checks inputs and isolated login on a date
+later than the archive head, if any. It does not reserve a date, test the
+browser, generate an issue, or publish.
+
 With explicit authorization to generate **and publish**, supervise one real
 run on an unused Pacific date later than the archive head, if any. Starting
 the service may publish immediately after validation; it is not draft-only.
@@ -253,7 +172,7 @@ generation.
 ```sh
 systemctl --user start wick-daily.service
 journalctl --user -u wick-daily.service -n 50
-readlink "$library/latest.html"
+readlink "$HOME/.local/share/wick/latest.html"
 ```
 
 Enable the timer only after successful verification and separate schedule
@@ -264,33 +183,32 @@ systemctl --user enable --now wick-daily.timer
 systemctl --user list-timers --all wick-daily.timer
 ```
 
-## Schedule, logs, and recovery
+## Pause for maintenance
 
-By default the timer runs at **05:00 Pacific** (`America/Los_Angeles`, including
+The timer runs at **05:00 Pacific** (`America/Los_Angeles`, including
 daylight saving). `Persistent=true` can trigger a catch-up immediately when
 the user manager or timer comes back. A catch-up uses today's Pacific date, not a
 backfill of missed editions. An existing date reservation prevents another
-assignment. To pause, run `systemctl --user disable --now wick-daily.timer`.
-This does not stop an active editor; if needed, stop `wick-daily.service`
-separately. To remove Daily Wick, pause it, remove only its own unit links and
-Herdr mod, and reload the user manager. Keep private data and Waystation
-intact.
+assignment. Before applying, verifying, or rolling back a managed deployment,
+disable and stop the timer and inspect both units:
 
-To change the time, keep the timer disabled and use
-`systemctl --user edit wick-daily.timer`. Clear the inherited trigger before
-adding the new one so the timer does not run twice. For example:
-
-```ini
-[Timer]
-OnCalendar=
-OnCalendar=*-*-* 07:30:00 America/Los_Angeles
+```sh
+systemctl --user disable --now wick-daily.timer
+systemctl --user show --all \
+  --property=ActiveState,SubState,UnitFileState,Job,NeedDaemonReload,DropInPaths \
+  wick-daily.service wick-daily.timer
 ```
 
-Use `systemd-analyze calendar '*-*-* 07:30:00 America/Los_Angeles'` to check
-the expression without starting the timer. Add `Persistent=false` under
-`[Timer]` if you want to skip catch-up after downtime. The override changes
-the trigger, not the Pacific edition date. Enabling the timer still requires
-schedule approval.
+Disabling the timer does not stop an active editor. Wait for it to finish,
+or stop `wick-daily.service` deliberately and keep its private workspace and
+reservation. Before continuing, both units must show `inactive` and `dead`
+with no queued job, no pending daemon reload, and no drop-ins. The installed
+timer must show `disabled` and the service `static`. If the service is
+`failed`, inspect its journal before clearing the failure with
+`systemctl --user reset-failed wick-daily.service`. Leave the timer disabled
+until verification is complete and the schedule is approved again.
+
+## Logs and recovery
 
 For a hold, failure, or interruption, start with the user journal command
 above. Any last good edition stays available. After reservation,

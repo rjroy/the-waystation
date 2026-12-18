@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { readlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -13,6 +13,7 @@ const { createUserServiceRuntime } = await import(runtimeModule).catch((error) =
   return {
     createUserServiceRuntime: () => ({
       inspectUserUnit: missing,
+      inspectWickDaily: missing,
       activateUserUnit: missing,
       verifyUserUnit: missing,
     }),
@@ -20,6 +21,11 @@ const { createUserServiceRuntime } = await import(runtimeModule).catch((error) =
 });
 
 const unitName = "waystation-service.service";
+const wickService = "wick-daily.service";
+const wickTimer = "wick-daily.timer";
+const wickShowFields = ["Id", "Names", "LoadState", "FragmentPath", "DropInPaths", "ActiveState", "SubState",
+  "Job", "UnitFileState", "NeedDaemonReload"];
+const wickIncomingActivation = ["WantedBy", "RequiredBy", "BoundBy", "UpheldBy", "OnFailureOf", "OnSuccessOf"];
 const mainPid = 4242;
 const show = [
   "systemctl", "--user", "show", "--all",
@@ -90,7 +96,7 @@ function fixture(t, { registered = true } = {}) {
     chmodSync(path, mode);
   }
 
-  function managerRecord(fields, fresh) {
+  function managerRecord(fields, fresh, requested) {
     const properties = {
       Id: unitName,
       LoadState: "loaded",
@@ -102,13 +108,17 @@ function fixture(t, { registered = true } = {}) {
       ...(fresh ? { Names: unitName, Job: "" } : {}),
       ...fields,
     };
-    return `${Object.entries(properties).filter(([, value]) => value !== undefined)
+    return `${Object.entries(properties).filter(([key, value]) =>
+      value !== undefined && (!requested || requested.includes(key)))
       .map(([key, value]) => `${key}=${value}`).join("\n")}\n`;
   }
 
   function fakeRuntime(records, args = [node, entrypoint], {
     readinessAttempts = 1,
     onRetry,
+    dependencyAfterReload,
+    wickUnits,
+    wickTriggeredBy = {},
     socketProof = {
       unixTable: unixTable(listenerRecord(listeningInode, socket)),
       processSocketInodes: [listeningInode],
@@ -122,6 +132,28 @@ function fixture(t, { registered = true } = {}) {
         const call = [executable, ...argv];
         calls.push(call);
         if (call[2] === "show") {
+          const name = call.at(-1);
+          if (wickUnits?.has(name)) {
+            assertReadOnlyShow(call, name);
+            const required = [...wickShowFields, ...wickIncomingActivation,
+              ...(name === wickService ? ["MainPID"] : [])];
+            const record = wickManagerRecord(name, wickUnits.get(name), {
+              ...Object.fromEntries(wickIncomingActivation.map((field) => [field, ""])),
+              Triggers: name === wickTimer ? wickService : "",
+              TriggeredBy: wickTriggeredBy[name] ?? (name === wickService ? wickTimer : ""),
+            });
+            const requested = new Set(call[4].slice("--property=".length).split(","));
+            for (const field of required) assert.ok(requested.has(field), `missing ${field} for ${name}`);
+            for (const field of requested) assert.ok(Object.hasOwn(record, field), `unexpected ${field} for ${name}`);
+            return showProperties(call, record);
+          }
+          if (dependencyAfterReload) {
+            assertReadOnlyShow(call, unitName);
+            const reloaded = calls.some(([, , verb]) => verb === "daemon-reload");
+            const started = calls.some(([, , verb]) => ["start", "restart"].includes(verb));
+            const fields = { Wants: "", Requires: "", ...(reloaded && !started ? dependencyAfterReload : {}) };
+            return { stdout: managerRecord(fields, true, call[4].slice("--property=".length).split(",")), stderr: "" };
+          }
           const fresh = call[4] === freshShow[4];
           assert.deepEqual(call, fresh ? freshShow : show);
           assert.ok(pendingRecords.length, "unexpected systemctl show");
@@ -154,14 +186,111 @@ function fixture(t, { registered = true } = {}) {
       assert.deepEqual(calls, expected);
       assert.equal(pendingRecords.length, 0, "unconsumed systemctl show records");
     }
-    return { runtime, assertCalls };
+    return { runtime, assertCalls, calls };
   }
 
   return { directory, unit, unitSource, node, entrypoint, oldEntrypoint, socket, listen, fakeRuntime };
 }
 
+function wickManagerRecord(unit, path, fields = {}) {
+  return {
+    Id: unit,
+    Names: unit,
+    LoadState: path ? "loaded" : "not-found",
+    ActiveState: "inactive",
+    SubState: "dead",
+    UnitFileState: path ? (unit === wickTimer ? "disabled" : "static") : "",
+    FragmentPath: path ?? "",
+    DropInPaths: "",
+    Job: "",
+    NeedDaemonReload: "no",
+    TriggeredBy: "",
+    ...(unit === wickService ? { MainPID: 0 } : {}),
+    ...fields,
+  };
+}
+
+function installDormantWickUnits(unit) {
+  const wickUnits = new Map([
+    [wickService, join(dirname(unit), wickService)],
+    [wickTimer, join(dirname(unit), wickTimer)],
+  ]);
+  writeFileSync(wickUnits.get(wickService), "[Service]\nType=oneshot\nExecStart=/usr/bin/true\n", { mode: 0o600 });
+  writeFileSync(wickUnits.get(wickTimer),
+    `[Timer]\nOnCalendar=daily\nUnit=${wickService}\n\n[Install]\nWantedBy=timers.target\n`, { mode: 0o600 });
+  return wickUnits;
+}
+
+function assertReadOnlyShow(call, unit) {
+  assert.deepEqual(call.slice(0, 4), ["systemctl", "--user", "show", "--all"]);
+  assert.match(call[4], /^--property=[A-Za-z,]+$/);
+  assert.deepEqual(call.slice(5), ["--", unit]);
+}
+
+function showProperties(call, record) {
+  const fields = call[4].slice("--property=".length).split(",");
+  const lines = fields.filter((field) => record[field] !== undefined)
+    .map((field) => `${field}=${record[field]}`);
+  return { stdout: `${lines.join("\n")}\n`, stderr: "" };
+}
+
+function wickDailyFixture(t, {
+  installed = true, serviceInstalled = installed, timerInstalled = installed, serviceFields, timerFields,
+} = {}) {
+  const { directory, node } = fixture(t, { registered: false });
+  const config = join(directory, "config/systemd/user");
+  const servicePath = join(config, wickService);
+  const timerPath = join(config, wickTimer);
+  const cwd = join(directory, "releases/old/app/wick-daily");
+  const serviceText = `[Service]\nType=oneshot\nWorkingDirectory=${cwd}\nExecStart=${node} editor.mjs\n`;
+  const timerText = "[Timer]\nOnCalendar=daily\n\n[Install]\nWantedBy=timers.target\n";
+  const files = [[servicePath, serviceText, serviceInstalled], [timerPath, timerText, timerInstalled]];
+  for (const [path, text, present] of files) {
+    if (present) writeFileSync(path, text, { mode: 0o600 });
+  }
+
+  const records = new Map([
+    [wickService, wickManagerRecord(wickService, serviceInstalled ? servicePath : undefined, {
+      WorkingDirectory: serviceInstalled ? cwd : "",
+      ExecStart: serviceInstalled ? systemdExecStart(node, "editor.mjs") : undefined,
+      TriggeredBy: serviceInstalled && timerInstalled ? wickTimer : "",
+      ...serviceFields,
+    })],
+    [wickTimer, wickManagerRecord(wickTimer, timerInstalled ? timerPath : undefined, timerFields)],
+  ]);
+  const calls = [];
+  const runtime = createUserServiceRuntime({
+    async runFile(executable, argv) {
+      const call = [executable, ...argv];
+      calls.push(call);
+      const unit = call.at(-1);
+      assert.ok(records.has(unit), "unexpected systemctl unit");
+      assertReadOnlyShow(call, unit);
+      return showProperties(call, records.get(unit));
+    },
+  });
+  function assertReadOnly(...inspectedUnits) {
+    for (const call of calls) {
+      assert.ok(records.has(call.at(-1)), "unexpected systemctl unit");
+      assertReadOnlyShow(call, call.at(-1));
+    }
+    const queried = calls.map((call) => call.at(-1));
+    for (const unit of inspectedUnits) assert.ok(queried.includes(unit), `expected to inspect ${unit}`);
+    for (const [path, text, present] of files) {
+      if (present) assert.equal(readFileSync(path, "utf8"), text);
+      else assert.equal(existsSync(path), false);
+    }
+  }
+  return { runtime, target: { servicePath, timerPath }, assertReadOnly, directory };
+}
+
+function systemdExecStart(node, script) {
+  return `{ path=${node} ; argv[]=${node} ${script} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`;
+}
+
 function deploymentPinFixture(t, {
-  procArgs, inaccessibleLinks = false, nightlyLoaded = true, hook, workingDirectory = "",
+  procArgs, inaccessibleLinks = false, nightlyLoaded = true, hook, workingDirectory = "", wickLoaded = false,
+  wickWorkingDirectoryBang = false, wickTimerPinsOldRelease = false,
 } = {}) {
   const { directory, node } = fixture(t, { registered: false });
   const procRoot = join(directory, "proc");
@@ -172,6 +301,10 @@ function deploymentPinFixture(t, {
   const hookFields = ["ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"];
   const fields = ["LoadState", "NeedDaemonReload", "WorkingDirectory", "ExecStart", ...hookFields];
   const expected = ["systemctl", "--user", "show", "--all", `--property=${fields.join(",")}`, "--", backup];
+  const wickPath = join(directory, "config/systemd/user", wickService);
+  const timerFragment = wickTimerPinsOldRelease ? join(oldRelease, "app/systemd/user", wickTimer) : undefined;
+  const wickCwd = join(oldRelease, "app/wick-daily");
+  const wickWorkingDirectory = wickWorkingDirectoryBang ? `!${wickCwd}` : wickCwd;
   const calls = [];
   const cwd = typeof workingDirectory === "function" ? workingDirectory(oldRelease) : workingDirectory;
   mkdirSync(procRoot, { mode: 0o700 });
@@ -187,6 +320,16 @@ function deploymentPinFixture(t, {
   }
   mkdirSync(dirname(nightly), { recursive: true, mode: 0o700 });
   writeFileSync(nightly, "", { mode: 0o600, flag: "wx" });
+  if (wickLoaded) {
+    mkdirSync(wickCwd, { recursive: true, mode: 0o700 });
+    writeFileSync(join(wickCwd, "editor.mjs"), "", { mode: 0o600 });
+    writeFileSync(wickPath, `[Service]\nType=oneshot\nWorkingDirectory=${wickWorkingDirectory}\nExecStart=${node} editor.mjs\n`,
+      { mode: 0o600 });
+  }
+  if (timerFragment) {
+    mkdirSync(dirname(timerFragment), { recursive: true, mode: 0o700 });
+    writeFileSync(timerFragment, "[Timer]\nOnCalendar=daily\n", { mode: 0o600 });
+  }
   const runtime = createUserServiceRuntime({
     procRoot,
     async readProcLink(path, options) {
@@ -199,11 +342,22 @@ function deploymentPinFixture(t, {
     async runFile(executable, argv) {
       const call = [executable, ...argv];
       calls.push(call);
+      if (call.at(-1) === wickTimer) {
+        assertReadOnlyShow(call, wickTimer);
+        return showProperties(call, wickManagerRecord(wickTimer, timerFragment));
+      }
+      if (call.at(-1) === wickService) {
+        assertReadOnlyShow(call, wickService);
+        return showProperties(call, wickManagerRecord(wickService, wickLoaded ? wickPath : undefined, {
+          WorkingDirectory: wickLoaded ? wickWorkingDirectory : "",
+          ExecStart: wickLoaded ? systemdExecStart(node, "editor.mjs") : undefined,
+        }));
+      }
       assert.deepEqual(call, expected);
       // systemctl show --all does not print empty Exec* arrays for a loaded unit.
       const lines = nightlyLoaded ? [
         "LoadState=loaded",
-        `ExecStart={ path=${node} ; argv[]=${node} ${nightly} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`,
+        `ExecStart=${systemdExecStart(node, nightly)}`,
         `WorkingDirectory=${cwd}`,
         "NeedDaemonReload=no",
         ...(hook ? [`${hook}={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`] : []),
@@ -211,12 +365,40 @@ function deploymentPinFixture(t, {
       return { stdout: `${lines.join("\n")}\n`, stderr: "" };
     },
   });
-  return { runtime, oldRelease, node, nightly, assertShow: () => assert.deepEqual(calls, [expected]) };
+  function assertShow() {
+    const wickCalls = calls.filter((call) => [wickService, wickTimer].includes(call.at(-1)));
+    assert.deepEqual(calls.filter((call) => !wickCalls.includes(call)), [expected]);
+    for (const call of wickCalls) assertReadOnlyShow(call, call.at(-1));
+    if (wickLoaded) assert.equal(wickCalls.filter((call) => call.at(-1) === wickService).length, 1);
+    if (timerFragment) assert.equal(wickCalls.filter((call) => call.at(-1) === wickTimer).length, 1);
+  }
+  return { runtime, oldRelease, node, nightly, timerFragment, assertShow };
 }
 
 test("runtime deployment pins accept omitted empty nightly hooks in real systemctl output", async (t) => {
   const { runtime, oldRelease, node, nightly, assertShow } = deploymentPinFixture(t);
   assert.deepEqual(await runtime.deploymentPins([oldRelease]), [node, nightly]);
+  assertShow();
+});
+
+test("runtime deployment pins retain an app used by the dormant Wick Daily service", async (t) => {
+  for (const [name, wickWorkingDirectoryBang] of [["absolute WorkingDirectory", false], ["! prefix", true]]) {
+    await t.test(name, async (subtest) => {
+      const { runtime, oldRelease, assertShow } = deploymentPinFixture(subtest, {
+        nightlyLoaded: false, wickLoaded: true, wickWorkingDirectoryBang,
+      });
+      const pins = await runtime.deploymentPins([oldRelease]);
+      assert.ok(pins.some((pin) => pin === oldRelease || pin.startsWith(`${oldRelease}/`)));
+      assertShow();
+    });
+  }
+});
+
+test("runtime deployment pins keep the effective Wick Daily timer fragment from another unit root", async (t) => {
+  const { runtime, oldRelease, timerFragment, assertShow } = deploymentPinFixture(t, {
+    nightlyLoaded: false, wickTimerPinsOldRelease: true,
+  });
+  assert.ok((await runtime.deploymentPins([oldRelease])).includes(timerFragment));
   assertShow();
 });
 
@@ -305,6 +487,69 @@ for (const [description, procArgs, diagnostic] of [
     assertShow();
   });
 }
+
+test("runtime inspects absent or dormant Wick Daily units without mutating them", async (t) => {
+  for (const [name, installed] of [["both absent", false], ["static service and disabled timer", true]]) {
+    await t.test(name, async (subtest) => {
+      const { runtime, target, assertReadOnly } = wickDailyFixture(subtest, { installed });
+      assert.equal(await runtime.inspectWickDaily(target), undefined);
+      assertReadOnly(wickService, wickTimer);
+    });
+  }
+});
+
+test("runtime Wick Daily preflight rejects a dangling runtime timer enable link", async (t) => {
+  const { runtime, target, directory, assertReadOnly } = wickDailyFixture(t, { installed: false });
+  const runtimeDir = join(directory, "run");
+  const wants = join(runtimeDir, "systemd/user/timers.target.wants");
+  const link = join(wants, wickTimer);
+  mkdirSync(wants, { recursive: true, mode: 0o700 });
+  assert.equal(await runtime.inspectWickDaily(target, { runtimeDir }), undefined);
+
+  symlinkSync(target.timerPath, link);
+  await assert.rejects(() => runtime.inspectWickDaily(target, { runtimeDir }), { code: "runtime_unit_drift" });
+  assert.equal(await readlink(link), target.timerPath);
+  assertReadOnly(wickService, wickTimer);
+});
+
+const allowPendingReload = { allowPendingReload: true };
+
+test("runtime Wick Daily inspection can resume interrupted unit writes without reloading", async (t) => {
+  for (const [name, options] of [
+    ["loaded static service with a pending reload", { serviceFields: { NeedDaemonReload: "yes" } }],
+    ["static service installed before the timer", { timerInstalled: false }],
+  ]) {
+    await t.test(name, async (subtest) => {
+      const { runtime, target, assertReadOnly } = wickDailyFixture(subtest, options);
+      assert.equal(await runtime.inspectWickDaily(target, allowPendingReload), undefined);
+      assertReadOnly(wickService, wickTimer);
+    });
+  }
+});
+
+test("runtime Wick Daily inspection rejects unsafe manager state without mutating units", async (t) => {
+  for (const [name, unit, fields, options] of [
+    ["active service", wickService, { ActiveState: "active", SubState: "running", MainPID: mainPid },
+      allowPendingReload],
+    ["active timer", wickTimer, { ActiveState: "active", SubState: "waiting" }],
+    ["enabled timer", wickTimer, { UnitFileState: "enabled" }, allowPendingReload],
+    ["queued service job", wickService, { Job: "57" }, allowPendingReload],
+    ["effective timer drop-in", wickTimer, { DropInPaths: "/fixture/foreign/wick-daily.timer.d/override.conf" }],
+    ["foreign service fragment", wickService, { FragmentPath: "/fixture/foreign/wick-daily.service" },
+      allowPendingReload],
+    ["aliased service identity", wickService, { Names: `${wickService} other.service` }],
+    ["incomplete timer record", wickTimer, { UnitFileState: undefined }],
+    ["manager needs a reload", wickService, { NeedDaemonReload: "yes" }],
+  ]) {
+    await t.test(options ? `${name} during interrupted writes` : name, async (subtest) => {
+      const record = options ? { NeedDaemonReload: "yes", ...fields } : fields;
+      const { runtime, target, assertReadOnly } = wickDailyFixture(subtest,
+        unit === wickService ? { serviceFields: record } : { timerFields: record });
+      await assert.rejects(() => options ? runtime.inspectWickDaily(target, options) : runtime.inspectWickDaily(target));
+      assertReadOnly(unit);
+    });
+  }
+});
 
 test("runtime inspects the effective unit without mutating the user manager", async (t) => {
   const { unit, unitSource, fakeRuntime } = fixture(t);
@@ -491,6 +736,93 @@ test("runtime rejects a non-Waystation unit before executing systemctl", async (
     }), { code: "runtime_unit_unsupported" });
 
     assertCalls([]);
+  }
+});
+
+test("Wick Daily activation checks effective daemon dependencies after reload before starting the daemon", async (t) => {
+  for (const [method, property, dependency, state] of [
+    ["activateUserUnit", "Wants", wickService, {}],
+    ["activateUserUnit", "Requires", wickTimer, {}],
+    ["startFreshUserUnit", "Wants", wickTimer, stopped],
+  ]) {
+    await t.test(`${method}: ${property}=${dependency}`, async (subtest) => {
+      const { unit, unitSource, node, entrypoint, socket, fakeRuntime } = fixture(subtest);
+      const { runtime, calls } = fakeRuntime([], undefined, {
+        dependencyAfterReload: { ...state, [property]: `network.target ${dependency}` },
+      });
+      await assert.rejects(() => runtime[method]({ unit, unitSource, node, entrypoint, socket }, { wickDaily: true }),
+        { code: "runtime_unit_drift" });
+
+      const reloadIndex = calls.findIndex(([, , verb]) => verb === "daemon-reload");
+      assert.notEqual(reloadIndex, -1);
+      assert.deepEqual(calls[reloadIndex], reload);
+      assert.ok(calls.slice(reloadIndex + 1).some(([, , verb, , properties]) =>
+        verb === "show" && properties.slice("--property=".length).split(",").includes(property)),
+      `expected to inspect ${property} after reload`);
+      assert.ok(calls.every(([, , verb]) => ["show", "daemon-reload"].includes(verb)),
+        "must not start or restart the daemon");
+    });
+  }
+});
+
+test("Wick Daily opt-in activation starts only the daemon when the installed Wick units are dormant", async (t) => {
+  for (const [method, command, state] of [
+    ["activateUserUnit", restart, {}],
+    ["startFreshUserUnit", start, stopped],
+  ]) {
+    await t.test(method, async (subtest) => {
+      const { unit, unitSource, node, entrypoint, socket, listen, fakeRuntime } = fixture(subtest);
+      const { runtime, calls } = fakeRuntime([], undefined, {
+        wickUnits: installDormantWickUnits(unit),
+        dependencyAfterReload: { ...state, Wants: "network.target", Requires: "dbus.socket" },
+      });
+      await listen();
+
+      await runtime[method]({ unit, unitSource, node, entrypoint, socket }, { wickDaily: true });
+
+      assert.deepEqual(calls.filter(([executable, , verb]) => executable === "systemctl" && verb !== "show"),
+        [reload, command]);
+      const reloadIndex = calls.findIndex(([, , verb]) => verb === reload[2]);
+      const startIndex = calls.findIndex(([, , verb]) => verb === command[2]);
+      const beforeStart = calls.slice(reloadIndex + 1, startIndex);
+      for (const name of [wickService, wickTimer]) {
+        assert.ok(beforeStart.some((call) =>
+          call.at(-1) === name && call[4].slice("--property=".length).split(",").includes("TriggeredBy")),
+        `expected to inspect ${name} TriggeredBy before starting the daemon`);
+      }
+      const daemonFields = beforeStart.filter((call) => call.at(-1) === unitName)
+        .flatMap((call) => call[4].slice("--property=".length).split(","));
+      assert.ok(daemonFields.includes("Wants") && daemonFields.includes("Requires"));
+    });
+  }
+});
+
+test("Wick Daily opt-in fresh start blocks foreign effective triggers before starting the daemon", async (t) => {
+  for (const [name, triggeredUnit, foreignTrigger, triggeredBy] of [
+    ["service triggered by the managed timer and legacy.timer", wickService, "legacy.timer",
+      `${wickTimer} legacy.timer`],
+    ["timer triggered by legacy.path", wickTimer, "legacy.path", "legacy.path"],
+  ]) {
+    await t.test(name, async (subtest) => {
+      const { unit, unitSource, node, entrypoint, socket, fakeRuntime } = fixture(subtest);
+      const { runtime, calls } = fakeRuntime([], undefined, {
+        wickUnits: installDormantWickUnits(unit),
+        wickTriggeredBy: { [triggeredUnit]: triggeredBy },
+        dependencyAfterReload: { ...stopped, Wants: foreignTrigger },
+      });
+
+      await assert.rejects(
+        () => runtime.startFreshUserUnit({ unit, unitSource, node, entrypoint, socket }, { wickDaily: true }),
+        { code: "runtime_unit_drift" },
+      );
+
+      assert.deepEqual(calls.filter(([executable, , verb]) => executable === "systemctl" && verb !== "show"),
+        [reload]);
+      const reloadIndex = calls.findIndex(([, , verb]) => verb === reload[2]);
+      assert.ok(calls.slice(reloadIndex + 1).some((call) =>
+        call.at(-1) === triggeredUnit && call[4].slice("--property=".length).split(",").includes("TriggeredBy")),
+      `expected to inspect ${triggeredUnit} TriggeredBy after reload`);
+    });
   }
 });
 

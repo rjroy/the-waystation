@@ -10,10 +10,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath, pathToFileURL } from "node:url";
 import jsonc from "jsonc-parser";
 import { ArtifactError, inventoryArtifact } from "./waystation-artifact.mjs";
+import { checkWickSurroundings, receiptMatchesWickDaily } from "./waystation-wick-daily.mjs";
 import {
   activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectMagazineSocket, inspectPath, inspectPlan, linkState,
   permittedPreviousBackup, PlanError, receiptMatchesHerdr, receiptMatchesUpgrade, retainedApplication, retainedBackup,
-  serviceUpgradeLock,
+  serviceUpgradeLock, wickReaderPaths,
 } from "./waystation-install.mjs";
 
 const drift = "target_drift";
@@ -39,12 +40,14 @@ function failureDetail(operation, error) {
   return safeFailureCodes.has(code) ? ` ${operation} cause: ${code}.` : "";
 }
 
-function assertRuntime(runtime, magazineSocket) {
+function assertRuntime(runtime, { readiness, wickDaily }) {
   if (managedRuntime(runtime)) {
     if (["inspectUserUnit", "activateUserUnit", "verifyUserUnit"].some((key) => typeof runtime[key] !== "function")) {
       fail("runtime_required", null, "Expected the complete user-service runtime adapter.");
     }
-  } else if (magazineSocket !== undefined) {
+  } else if (wickDaily) {
+    fail("runtime_required", null, "Wick Daily activation and rollback require managed daemon dependency checks.");
+  } else if (readiness?.after?.magazineSocket !== undefined) {
     fail("runtime_required", null, "Magazine activation and rollback require the managed service readiness adapter.");
   } else if (typeof runtime?.reloadUserManager !== "function" || typeof runtime?.restartUserUnit !== "function") {
     fail("runtime_required", null, "An explicit user-service runtime adapter is required.");
@@ -88,7 +91,8 @@ function authorizeTargets(host, transaction, config, receipt) {
   for (const path of paths) ownedParent(path, drift);
 }
 
-function authorizeHerdr(host, herdr) {
+function authorizeClients(host, transaction, receipt) {
+  const { herdr, wickDaily } = transaction;
   if (!receiptMatchesHerdr(host, herdr)) return false;
   for (const { path, before, after } of herdr?.changes ?? []) {
     ownedBinary(path, after);
@@ -97,12 +101,17 @@ function authorizeHerdr(host, herdr) {
       if (before.mode !== after.mode || before.uid !== after.uid || before.gid !== after.gid) return false;
     }
   }
+  if (!receiptMatchesWickDaily(host, transaction)) return false;
+  for (const { path } of wickDaily?.changes ?? []) {
+    if (overlaps(path, receipt)) return false;
+    ownedParent(path, drift);
+  }
   return true;
 }
 
 async function authorizeFresh(host, transaction, config, receipt) {
   const { freshCoreChangesMatch } = await import("./waystation-fresh.mjs");
-  const { artifact, changes, previousApp, readiness, registration, herdr } = transaction;
+  const { artifact, changes, previousApp, readiness, registration } = transaction;
   const { service } = host;
   if (!cleanAbsolute(artifact?.directory) || previousApp !== null || registration !== null ||
       transaction.previousBackup !== undefined) {
@@ -116,7 +125,7 @@ async function authorizeFresh(host, transaction, config, receipt) {
   let matches;
   try {
     matches = freshCoreChangesMatch({ host, config, directory: artifact.directory, changes }) &&
-      fingerprint(readiness ?? null) === fingerprint(expected) && authorizeHerdr(host, herdr);
+      fingerprint(readiness ?? null) === fingerprint(expected) && authorizeClients(host, transaction, receipt);
   } catch (error) {
     if (!(error instanceof PlanError)) throw error;
   }
@@ -168,7 +177,7 @@ async function authorize(transaction, config, receipt) {
       if (after !== null) ownedState(path, kind, after);
     }
     matches = await receiptMatchesUpgrade(host, artifact.directory, changes, transaction.readiness, previousBackup) &&
-      authorizeHerdr(host, transaction.herdr);
+      authorizeClients(host, transaction, receipt);
   } catch (error) {
     if (!(error instanceof PlanError)) throw error;
   }
@@ -212,7 +221,7 @@ function ownedBinary(path, state) {
   }
 }
 
-function readHerdr({ path }) {
+function readBinary({ path }) {
   return fileState(path, drift, { binary: true, optional: true });
 }
 
@@ -245,7 +254,31 @@ function verifyPreviousBackup({ previousBackup, changes }) {
 }
 
 function herdrStates(transaction, required) {
-  return imageStates(transaction.herdr?.changes ?? [], required, readHerdr);
+  return imageStates(transaction.herdr?.changes ?? [], required, readBinary);
+}
+
+function wickStates(transaction, required) {
+  if (!transaction.wickDaily) return [];
+  checkWickSurroundings(transaction);
+  return imageStates(transaction.wickDaily.changes, required, readBinary);
+}
+
+async function inspectWick(runtime, transaction, validate, allowPendingReload = false) {
+  if (!transaction.wickDaily) return;
+  if (typeof runtime?.inspectWickDaily !== "function") {
+    fail("runtime_required", transaction.unit, "Wick Daily requires user-manager inspection.");
+  }
+  const [servicePath, timerPath] = transaction.wickDaily.changes.map(({ path }) => path);
+  validate();
+  // The runtime unit search root is host authority, not a receipt-supplied path.
+  const { host, state } = hostSettings(transaction.config);
+  if (fingerprint(state) !== transaction.configHash) fail(drift, transaction.config, "Host settings changed.");
+  const options = { runtimeDir: host.service.runtimeDir };
+  // Only recovery may observe the manager between publication and daemon-reload.
+  // The files still have to match one of the two approved images at every path.
+  if (allowPendingReload) options.allowPendingReload = true;
+  await runtime.inspectWickDaily({ servicePath, timerPath }, options);
+  validate();
 }
 
 function syncDirectory(path) {
@@ -292,8 +325,9 @@ function swapTarget(transaction, journal, change, from, to, read = readTarget) {
     expectState(change.path, read(change), change[from]);
     if (transaction.previousBackup && change === transaction.changes.at(-1)) verifyPreviousBackup(transaction);
   };
+  if (change.before?.bytes !== undefined && change.before.bytes === change.after?.bytes) return check();
   if (change[to] !== null) {
-    // Herdr images must have exactly one link even if the publisher dies
+    // Binary images must have exactly one link even if the publisher dies
     // between publication and staging cleanup. Rename after the checked
     // absence, under the managed unit lock and exclusive-editing contract.
     const noReplace = change[from] === null && change[to].bytes === undefined;
@@ -434,6 +468,7 @@ function requireApproval(transaction, approve, path) {
 
 function terminalState(transaction, journal, required, herdrRequired = required) {
   states(transaction, required);
+  wickStates(transaction, required);
   herdrStates(transaction, herdrRequired);
   expectState(journal.path, fileState(journal.path, invalidReceipt), journal.state);
 }
@@ -448,7 +483,7 @@ function publishHerdr(transaction, journal) {
     syncDirectory(dirname(path));
   }
   // The layout is last in the validated manifest, after every managed mod and asset.
-  for (const change of transaction.herdr.changes) swapTarget(transaction, journal, change, "before", "after", readHerdr);
+  for (const change of transaction.herdr.changes) swapTarget(transaction, journal, change, "before", "after", readBinary);
 }
 
 async function inspectEffectiveUnit(runtime, target, verify, { running = false } = {}) {
@@ -463,10 +498,11 @@ async function inspectEffectiveUnit(runtime, target, verify, { running = false }
   }
 }
 
-async function restart(runtime, unitName, target, verify, { legacyReadiness = false } = {}) {
+async function restart(runtime, unitName, target, verify, { legacyReadiness = false, wickDaily = false } = {}) {
   verify();
   if (managedRuntime(runtime)) {
-    await runtime.activateUserUnit({ ...target });
+    if (wickDaily) await runtime.activateUserUnit({ ...target }, { wickDaily: true });
+    else await runtime.activateUserUnit({ ...target });
     verify();
     return;
   }
@@ -482,23 +518,30 @@ async function restart(runtime, unitName, target, verify, { legacyReadiness = fa
   }
 }
 
+function restoreClients(transaction, journal, herdrExisting, wickExisting) {
+  for (const [images, component] of [[herdrExisting, transaction.herdr], [wickExisting, transaction.wickDaily]]) {
+    for (let index = images.length - 1; index >= 0; index--) {
+      if (images[index] === "after") swapTarget(transaction, journal, component.changes[index], "after", "before", readBinary);
+    }
+  }
+}
+
 async function undo(transaction, journal, runtime, unitName, required) {
   verifyPreviousApplication(transaction.previousApp);
   const existing = states(transaction, required);
   const herdrExisting = herdrStates(transaction, required);
+  const wickExisting = wickStates(transaction, required);
   mark(journal, "rolling_back");
-  for (let index = herdrExisting.length - 1; index >= 0; index--) {
-    if (herdrExisting[index] === "after") {
-      swapTarget(transaction, journal, transaction.herdr.changes[index], "after", "before", readHerdr);
-    }
-  }
+  restoreClients(transaction, journal, herdrExisting, wickExisting);
   for (let index = existing.length - 1; index >= 0; index--) {
     if (existing[index] === "after") swapTarget(transaction, journal, transaction.changes[index], "after", "before");
   }
-  await restart(runtime, unitName, transaction.readiness.before, () => {
+  const restored = () => {
     terminalState(transaction, journal, "before");
     verifyPreviousApplication(transaction.previousApp);
-  });
+  };
+  await restart(runtime, unitName, transaction.readiness.before, restored, { wickDaily: Boolean(transaction.wickDaily) });
+  await inspectWick(runtime, transaction, restored);
   inspectTransactionMagazine(transaction, "before");
   mark(journal, "rolled_back");
 }
@@ -532,15 +575,18 @@ async function inspectFreshAbsence(runtime, transaction, verify) {
 async function undoFresh(transaction, journal, runtime, required) {
   const existing = states(transaction, required);
   const herdrExisting = herdrStates(transaction, required);
+  const wickExisting = wickStates(transaction, required);
   const [source, registration, wants] = existing.slice(-3);
   const registered = registration === "after";
-  if ((registered && source !== "after") || (wants === "after" && !registered)) {
+  if ((registered && source !== "after") || (wants === "after" && !registered) ||
+      (wickExisting.includes("after") && wants !== "after")) {
     fail(drift, transaction.unit, "The fresh service files do not represent a safe recovery boundary.");
   }
   const needsReload = registered || journal.record.phase === "fresh_removing";
   const exactImages = () => {
     expectState(transaction.unit, states(transaction, "known"), existing);
     expectState(transaction.herdr?.home ?? transaction.unit, herdrStates(transaction, "known"), herdrExisting);
+    expectState(transaction.unit, wickStates(transaction, "known"), wickExisting);
     expectState(journal.path, fileState(journal.path, invalidReceipt), journal.state);
   };
   const target = registrationFor(transaction);
@@ -550,6 +596,7 @@ async function undoFresh(transaction, journal, runtime, required) {
     // process identity before the adapter stops the unit.
     await runtime.stopFreshUserUnit({ ...transaction.readiness.after });
     exactImages();
+    await inspectWick(runtime, transaction, exactImages, required === "known");
   } else if (!needsReload) {
     requireAbsentSockets(transaction);
     await runtime.inspectAbsentUserUnit(source === "after" ? { ...target, allowExistingSource: true } : target);
@@ -558,11 +605,7 @@ async function undoFresh(transaction, journal, runtime, required) {
   requireAbsentSockets(transaction);
 
   mark(journal, needsReload ? "fresh_removing" : "rolling_back");
-  for (let index = herdrExisting.length - 1; index >= 0; index--) {
-    if (herdrExisting[index] === "after") {
-      swapTarget(transaction, journal, transaction.herdr.changes[index], "after", "before", readHerdr);
-    }
-  }
+  restoreClients(transaction, journal, herdrExisting, wickExisting);
   // The ordered fresh plan puts wants, registration and source last, so undo
   // removes the enablement and link before it removes the source.
   for (let index = existing.length - 1; index >= 0; index--) {
@@ -576,6 +619,7 @@ async function undoFresh(transaction, journal, runtime, required) {
   if (needsReload) await runtime.reloadAfterFreshRemoval(target);
   else await runtime.inspectAbsentUserUnit(target);
   removed();
+  await inspectWick(runtime, transaction, removed);
   mark(journal, "rolled_back");
 }
 
@@ -593,16 +637,20 @@ async function appliedJournal(config, receipt, approve) {
   return journal;
 }
 
-async function repeatUpgrade(artifact, config, receipt, approve) {
+async function repeatUpgrade(artifact, config, receipt, approve, runtime) {
   const journal = await appliedJournal(config, receipt, approve);
   const { transaction } = journal.record;
   if (artifact !== transaction.artifact?.directory) {
     fail("approval_drift", receipt, "The receipt does not match the requested artifact and approval.");
   }
-  return underLock(transaction.readiness.after.unitSource, () => {
-    verifyArtifact(transaction.artifact);
-    terminalState(transaction, journal, "after");
-    inspectTransactionMagazine(transaction, "after");
+  return underLock(transaction.readiness.after.unitSource, async () => {
+    const validate = () => {
+      verifyArtifact(transaction.artifact);
+      terminalState(transaction, journal, "after");
+      inspectTransactionMagazine(transaction, "after");
+    };
+    validate();
+    await inspectWick(runtime, transaction, validate);
     return { status: "unchanged", receipt };
   }, { create: false });
 }
@@ -762,11 +810,12 @@ function referencesRetirement(text, paths) {
 
 function transactionReferencesRetirement(transaction, paths) {
   return referencesRetirement(JSON.stringify(transaction), paths) ||
-    (transaction.herdr?.changes ?? []).some(({ before, after }) => [before, after].some((image) =>
+    [...(transaction.herdr?.changes ?? []), ...(transaction.wickDaily?.changes ?? [])]
+      .some(({ before, after }) => [before, after].some((image) =>
       typeof image?.bytes === "string" && referencesRetirement(Buffer.from(image.bytes, "base64").toString("utf8"), paths)));
 }
 
-function liveRetirementReferences(host, home, root, paths) {
+function liveRetirementReferences(host, home, root, paths, predecessors) {
   const segments = paths.map((path) => {
     const name = basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return new RegExp(`(?:^|[/\\s"'\\x60])${name}(?=$|[/\\s"'\\x60:;,])`);
@@ -802,10 +851,12 @@ function liveRetirementReferences(host, home, root, paths) {
     return pinned;
   }
 
-  const daily = join(home, ".local/lib/wick-daily/app");
-  const dailyEntry = lstatSync(daily, { throwIfNoEntry: false });
-  if (dailyEntry) {
-    retentionCheck(dailyEntry.isSymbolicLink() && !referencesRetirement(realpathSync(daily), paths),
+  for (const relativePath of [".local/lib/wick-daily/app", ".local/share/waystation/wick-package"]) {
+    const daily = join(home, relativePath);
+    const dailyEntry = lstatSync(daily, { throwIfNoEntry: false });
+    if (!dailyEntry) continue;
+    retentionCheck(dailyEntry.isSymbolicLink() && !mentionsRetirement(resolve(dirname(daily), readlinkSync(daily))) &&
+      !referencesRetirement(realpathSync(daily), paths),
       "The Wick daily app link pins this release or cannot be identified.");
   }
 
@@ -845,6 +896,11 @@ function liveRetirementReferences(host, home, root, paths) {
   function directoryEntries(path) {
     return inspectPath(path, "directory", { code: drift, optional: true }) ? readdirSync(path) : [];
   }
+  for (const name of ["wick-daily.service", "wick-daily.timer"]) {
+    const unit = join(dirname(host.service.unit), name);
+    checkFile(unit, "client");
+    for (const dropIn of directoryEntries(`${unit}.d`)) checkFile(join(`${unit}.d`, dropIn), "client");
+  }
   const bin = dirname(host.activation.cli);
   for (const name of directoryEntries(bin)) {
     const path = join(bin, name);
@@ -876,6 +932,18 @@ function liveRetirementReferences(host, home, root, paths) {
   const layouts = join(host.herdrHome, "layouts");
   for (const name of directoryEntries(layouts)) {
     if (name.endsWith(".json")) checkFile(join(layouts, name), "client");
+  }
+  // Unmanaged readers can link either the whole mod or individual files.
+  // A previous profile may still be in use even when this upgrade omits Herdr.
+  const profiles = new Set([host, ...predecessors].map(({ herdrHome }) => herdrHome));
+  for (const profile of profiles) {
+    for (const relativePath of ["mods/wick-reader", ...wickReaderPaths]) {
+      const path = join(profile, relativePath);
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (!entry) continue;
+      retentionCheck(!(entry.isSymbolicLink() && mentionsRetirement(resolve(dirname(path), readlinkSync(path)))) &&
+        !referencesRetirement(realpathSync(path), paths), "A Herdr Wick reader pins the retirement pair.");
+    }
   }
 }
 
@@ -922,12 +990,12 @@ async function rotatePredecessor(transaction, journal, runtime) {
     try { pins = await runtime.deploymentPins(paths); } catch (error) {
       const detail = error instanceof PlanError && error.code === "runtime_pin_unavailable" &&
         /^\/proc\/<pid>\/(?:cmdline|cwd|exe|environ|maps|fd)$/.test(error.path) ? ` (${error.path})` : "";
-      retentionCheck(false, `Could not inspect the effective nightly unit or running processes${detail}.`);
+      retentionCheck(false, `Could not inspect the effective nightly or Wick Daily units or running processes${detail}.`);
     }
     retentionCheck(Array.isArray(pins) && pins.every(cleanAbsolute), "Deployment pin discovery returned invalid paths.");
     retentionCheck(!pins.some((pin) => referencesRetirement(pin, paths) ||
-      referencesRetirement(realpathSync(pin), paths)), "The nightly job or a running process pins the retirement pair.");
-    liveRetirementReferences(host, home, root, paths);
+      referencesRetirement(realpathSync(pin), paths)), "The nightly job, Wick Daily or a running process pins the retirement pair.");
+    liveRetirementReferences(host, home, root, paths, predecessors);
 
     // Recheck the evidence after awaited probes, before crossing the deletion boundary.
     terminalState(transaction, journal, "after");
@@ -976,19 +1044,20 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
     fail("approval_drift", config, "Approve the digest from the current activation preview.");
   }
   if (inspectPath(receipt, "file", { code: invalidReceipt, optional: true })) {
-    return repeatUpgrade(artifact, config, receipt, approve);
+    return repeatUpgrade(artifact, config, receipt, approve, runtime);
   }
   const { transaction } = await inspectPlan(artifact, config);
   if (!transaction) fail("activation_unsupported", config, "Only explicitly linked activations can be applied.");
   const fresh = isFresh(transaction);
   if (fresh) assertFreshRuntime(runtime);
-  else assertRuntime(runtime, transaction.readiness.after.magazineSocket);
+  else assertRuntime(runtime, transaction);
   requireApproval(transaction, approve, config);
   const unitName = await authorize(transaction, config, receipt);
   if (transaction.herdr && typeof runtime.verifyUserUnit !== "function") {
     fail("runtime_required", config, "Herdr cutover requires an explicit service readiness adapter.");
   }
   states(transaction, "before");
+  wickStates(transaction, "before");
   herdrStates(transaction, "before");
   if (inspectPath(receipt, "file", { code: invalidReceipt, optional: true })) {
     fail(invalidReceipt, receipt, "Apply needs a new receipt path.");
@@ -1001,18 +1070,26 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       inspectTransactionMagazine(transaction, "before");
     }
     states(transaction, "before");
+    wickStates(transaction, "before");
     herdrStates(transaction, "before");
   };
   // Before even creating the stable lock inode, establish the manager's
   // effective absence or the exact old process/socket using read-only probes.
   if (fresh) await inspectFreshAbsence(runtime, transaction, beforeUpgrade);
   else await inspectEffectiveUnit(runtime, transaction.readiness.before, beforeUpgrade, { running: true });
+  await inspectWick(runtime, transaction, beforeUpgrade);
   return underLock(transaction.readiness.after.unitSource, async () => {
     beforeUpgrade();
     if (fresh) await inspectFreshAbsence(runtime, transaction, beforeUpgrade);
+    await inspectWick(runtime, transaction, beforeUpgrade);
     const journal = newJournal(receipt, transaction);
     try {
       for (const change of transaction.changes) swapTarget(transaction, journal, change, "before", "after");
+      // Publish after daemon registration, so fresh rollback always knows to
+      // reload the manager if either Wick unit has reached disk.
+      for (const change of transaction.wickDaily?.changes ?? []) {
+        swapTarget(transaction, journal, change, "before", "after", readBinary);
+      }
       const beforeHerdr = () => {
         terminalState(transaction, journal, "after", "before");
         verifyArtifact(transaction.artifact);
@@ -1021,13 +1098,17 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       if (fresh) {
         beforeHerdr();
         requireAbsentSockets(transaction);
-        await runtime.startFreshUserUnit({ ...transaction.readiness.after });
+        const target = { ...transaction.readiness.after };
+        if (transaction.wickDaily) await runtime.startFreshUserUnit(target, { wickDaily: true });
+        else await runtime.startFreshUserUnit(target);
         beforeHerdr();
       } else {
         await restart(runtime, unitName, transaction.readiness.after, beforeHerdr, {
           legacyReadiness: transaction.herdr !== undefined,
+          wickDaily: Boolean(transaction.wickDaily),
         });
       }
+      await inspectWick(runtime, transaction, beforeHerdr);
       if (transaction.herdr) {
         publishHerdr(transaction, journal);
         terminalState(transaction, journal, "after");
@@ -1036,6 +1117,7 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
     } catch (error) {
       const cause = failureDetail("Activation", error);
       try {
+        await inspectWick(runtime, transaction, () => terminalState(transaction, journal, "known"), true);
         await undoInstall(transaction, journal, runtime, unitName, "known");
       } catch (recoveryError) {
         markRecovery(journal);
@@ -1055,7 +1137,7 @@ export async function rollbackUpgrade({ config, receipt, approve }, runtime) {
   const { transaction, phase } = journal.record;
   const fresh = isFresh(transaction);
   if (fresh) assertFreshRuntime(runtime);
-  else assertRuntime(runtime, transaction.readiness?.after?.magazineSocket);
+  else assertRuntime(runtime, transaction);
   requireApproval(transaction, approve, receipt);
   const unitName = await authorize(transaction, config, receipt);
   const required = phase === "applied" ? "after" : "known";
@@ -1070,6 +1152,7 @@ export async function rollbackUpgrade({ config, receipt, approve }, runtime) {
   if (!fresh) await inspectEffectiveUnit(runtime, transaction.readiness.before, validate);
   return underLock(transaction.readiness.after.unitSource, async () => {
     validate();
+    await inspectWick(runtime, transaction, validate, required === "known");
     try {
       await undoInstall(transaction, journal, runtime, unitName, required);
       return { status: "rolled_back", receipt };
@@ -1098,6 +1181,7 @@ export async function verifyUpgrade({ config, receipt, approve }, runtime) {
     };
     validate();
     await runtime.verifyUserUnit({ ...transaction.readiness.after });
+    await inspectWick(runtime, transaction, validate);
     validate();
     return { status: "verified", receipt, artifact: transaction.artifact };
   }, { create: false });

@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
+  chmodSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import jsonc from "jsonc-parser";
+import { assertWickInstalled, assertWickRemoved, wickPaths, writeWickPayload } from "./installer-wick-fixtures.mjs";
 
 const installer = fileURLToPath(new URL("../scripts/waystation-install.mjs", import.meta.url));
 const lifecycleModule = new URL("../scripts/waystation-lifecycle.mjs", import.meta.url);
@@ -339,9 +340,14 @@ function optInMagazine(f, magazineSocket) {
   writeJson(f.config, { ...host, service: { ...host.service, magazineSocket } });
 }
 
-function lifecycleFixture(t, { herdr = false, backup = false, magazine = false } = {}) {
+function lifecycleFixture(t, { herdr = false, backup = false, magazine = false, wickDaily = false } = {}) {
   const f = fixture(t, "object", { magazineCli: magazine });
   const herdrActivation = herdr ? configureHerdrActivation(f) : undefined;
+  if (wickDaily) {
+    const host = JSON.parse(readFileSync(f.config, "utf8"));
+    writeJson(f.config, { ...host, activation: { ...host.activation, wickDaily } });
+    writeWickPayload(write, f.nextAppDir, join(f.dir, "unexpected-command"));
+  }
   const backupActivation = backup ? existingBackup(f) : undefined;
   if (backupActivation) optInBackup(f, backupActivation.path);
   const magazineSocket = magazine ? join(dirname(f.service.socket), "magazine.sock") : undefined;
@@ -374,7 +380,7 @@ const restartEdit = "// User edit while the injected runtime was restarting\n";
 function lifecycleDriver(f, command, {
   approve, failRestart = false, editDuringRestart = false, pauseAtRestart = false, failReadiness = false,
   publicCommand = false, failPreflight = false, activationFailures = [], editDuringVerify = false,
-  deploymentPins = [], failDeploymentPins = false,
+  deploymentPins = [], failDeploymentPins = false, unsafeWick = false,
 } = {}) {
   assert.ok(lstatSync(lifecycleModule, { throwIfNoEntry: false })?.isFile(),
     "Missing installer upgrade transaction boundary: scripts/waystation-lifecycle.mjs");
@@ -384,6 +390,7 @@ function lifecycleDriver(f, command, {
   if (command === "apply") argv.push("--artifact", f.artifact);
   const observesHerdr = f.herdrActivation !== undefined;
   return `
+    import assert from "node:assert/strict";
     import { spawnSync } from "node:child_process";
     import { createHash } from "node:crypto";
     import { appendFileSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
@@ -405,6 +412,11 @@ function lifecycleDriver(f, command, {
     const runtime = {
       ${publicCommand ? `
       async inspectUserUnit(target) { operations.push(["inspect", target]); },
+      async inspectWickDaily(target) {
+        operations.push(["inspect-wick-daily", target]);
+        assert.deepEqual(target, ${JSON.stringify({ servicePath: wickPaths(f).unit, timerPath: wickPaths(f).timer })});
+        if (${unsafeWick}) throw new PlanError("runtime_unit_drift", target.timerPath, "fixture: Wick timer active");
+      },
       async verifyUserUnit(target) {
         operations.push(["verify", target]);
         await Promise.resolve();
@@ -866,6 +878,107 @@ function readinessTarget(f, appDir) {
     entrypoint: join(appDir, "bin/waystation-service.mjs"), socket: f.service.socket };
 }
 
+for (const dependency of ["Wants=wick-daily.timer", "Requires=wick-daily.service"]) {
+  test(`linked Wick Daily plan rejects daemon ${dependency} before any writes`, (t) => {
+    const f = lifecycleFixture(t, { herdr: true, wickDaily: true });
+    const approve = approvedDigest(f);
+    write(f.service.unitSource, `[Unit]\n${dependency}\n\n${f.before.unit.toString("utf8")}`);
+    const before = snapshot(f.dir);
+
+    const preview = plan(f);
+    assert.equal(preview.status, 1, "the daemon restart must not pull in Wick Daily");
+    assert.ok(preview.body.errors?.some(({ path }) => [f.service.unit, f.service.unitSource].includes(path)),
+      JSON.stringify(preview.body.errors));
+    const applied = publicCommand(f, "apply", { approve });
+    assert.equal(applied.status, 1);
+    assert.deepEqual(applied.body.operations, [], "rejection must precede manager inspection and restart");
+    assert.deepEqual(snapshot(f.dir), before, "rejection must leave the receipt and all deployment targets unchanged");
+  });
+}
+
+test("linked upgrade installs Wick Daily and refuses verify and rollback after a timer edit", (t) => {
+  const f = lifecycleFixture(t, { herdr: true, wickDaily: true });
+  const approve = approvedDigest(f);
+  const applied = publicCommand(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.ok(applied.body.operations.some(([op]) => op === "inspect-wick-daily"));
+  assert.deepEqual(applied.body.operations.filter(([op]) => op === "activate"),
+    [["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")]]);
+  assertWickInstalled(f, f.nextAppDir);
+  assertUnrelatedState(f);
+
+  const active = snapshot(f.dir);
+  const verified = publicCommand(f, "verify", { approve });
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(snapshot(f.dir), active);
+
+  const { timer } = wickPaths(f);
+  const installed = readFileSync(timer);
+  write(timer, Buffer.concat([installed, Buffer.from("\n# Operator modification\n")]));
+  const changed = snapshot(f.dir);
+  for (const name of ["verify", "rollback"]) {
+    const result = publicCommand(f, name, { approve });
+    assert.equal(result.status, 1);
+    assert.equal(result.body.error.code, "target_drift");
+    assert.equal(result.body.error.path, timer);
+    assert.ok(!result.body.operations.some(([op]) => op === "activate"));
+    assert.deepEqual(snapshot(f.dir), changed, `${name} must preserve the drift and receipt`);
+  }
+  write(timer, installed);
+  const recovered = publicCommand(f, "rollback", { approve });
+  assert.equal(recovered.status, 0, JSON.stringify(recovered.body.error));
+  assertWickRemoved(f);
+  assertRestored(f);
+  assert.deepEqual(readFileSync(f.herdrActivation.layout), f.herdrActivation.oldLayout);
+});
+
+test("managed Wick Daily upgrades to the staged editor and rollback restores the previous install", (t) => {
+  const previous = lifecycleFixture(t, { herdr: true, wickDaily: true });
+  const first = publicCommand(previous, "apply", { approve: approvedDigest(previous) });
+  assert.equal(first.status, 0, JSON.stringify(first.body.error));
+  assertWickInstalled(previous, previous.nextAppDir);
+
+  const artifact = join(previous.dir, "releases/next-wick-release");
+  const nextAppDir = join(artifact, "app");
+  cpSync(previous.artifact, artifact, { recursive: true });
+  write(join(nextAppDir, "wick-daily/wick-reader/main.js"), "// updated fixture Wick reader\nexport {};\n");
+  const config = join(previous.dir, "next-host.json");
+  const host = JSON.parse(readFileSync(previous.config, "utf8"));
+  writeJson(config, { ...host, appDir: previous.nextAppDir });
+  const f = {
+    ...previous, config, artifact, nextAppDir, appDir: previous.nextAppDir,
+    receipt: join(dirname(previous.receipt), "next-upgrade.json"),
+  };
+  const approve = approvedDigest(f);
+  const { unit, timer, reader } = wickPaths(f);
+  const tracked = [unit, timer, join(reader, "mod.json"), join(reader, "main.js"),
+    f.service.unitSource, f.openCodeConfig, f.herdrActivation.layout];
+  const before = tracked.map((path) => readFileSync(path));
+  const safeState = snapshot(f.dir);
+  const blocked = publicCommand(f, "apply", { approve, unsafeWick: true });
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.body.error.code, "runtime_unit_drift");
+  assert.equal(blocked.body.error.path, timer);
+  assert.ok(blocked.body.operations.some(([op]) => op === "inspect-wick-daily"));
+  assert.ok(!blocked.body.operations.some(([op]) => op === "activate"));
+  assert.deepEqual(snapshot(f.dir), safeState, "active managed Wick must not be replaced");
+
+  const applied = publicCommand(f, "apply", { approve });
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.deepEqual(applied.body.operations.filter(([op]) => op === "activate"),
+    [["activate", readinessTarget(f, f.nextAppDir), join(f.nextAppDir, "bin/waystation.mjs")]]);
+  assertWickInstalled(f, f.nextAppDir);
+  assert.equal(readlinkSync(f.cli), join(f.nextAppDir, "bin/waystation.mjs"));
+
+  const rolledBack = publicCommand(f, "rollback", { approve });
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assertWickInstalled(f, previous.nextAppDir);
+  assert.deepEqual(tracked.map((path) => readFileSync(path)), before);
+  assert.equal(readlinkSync(f.cli), join(previous.nextAppDir, "bin/waystation.mjs"));
+  assertUnrelatedState(previous);
+});
+
 test("linked magazine opt-in is planned, activated, verified and rolled back", (t) => {
   const f = lifecycleFixture(t, { magazine: true });
   const { status, body } = plan(f);
@@ -1094,7 +1207,9 @@ function priorUpgradeReceipt(path) {
   return { ...data, checksum: hash(data) };
 }
 
-function rotationFixture(t, { unmanagedClient, switchClientAfterA = false, moveCliAfterA = false } = {}) {
+function rotationFixture(t, {
+  unmanagedClient, switchClientAfterA = false, moveCliAfterA = false, wickReaderInA = false,
+} = {}) {
   const f = fixture(t, "object");
   const root = join(f.env.HOME, ".local/lib/waystation-service");
   const baseline = JSON.parse(readFileSync(f.config, "utf8"));
@@ -1102,13 +1217,15 @@ function rotationFixture(t, { unmanagedClient, switchClientAfterA = false, moveC
     baseline.openCodeConfig = join(dirname(f.openCodeConfig), "old-profile.jsonc");
     renameSync(f.openCodeConfig, baseline.openCodeConfig);
   }
-  function prepare(releaseName, transactionName, appDir, host = baseline) {
+  function prepare(releaseName, transactionName, appDir, host = baseline, includeWick = false) {
     const artifact = join(root, releaseName);
     const transaction = join(root, transactionName);
     const config = join(transaction, "host.json");
     const receipt = join(transaction, "receipt.json");
     const nextAppDir = join(artifact, "app");
-    writeApp(nextAppDir, nextVersion, join(f.dir, "unexpected-command"));
+    const marker = join(f.dir, "unexpected-command");
+    writeApp(nextAppDir, nextVersion, marker);
+    if (includeWick) writeWickPayload(write, nextAppDir, marker);
     writeHerdrPayload(join(artifact, "herdr"));
     writeJson(config, { ...host, appDir });
     const next = { ...f, artifact, appDir, config, receipt, nextAppDir, transaction,
@@ -1123,7 +1240,8 @@ function rotationFixture(t, { unmanagedClient, switchClientAfterA = false, moveC
     assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
     assert.equal(applied.body.result.status, "applied");
   }
-  const a = prepare(`a1b2c3d-${nextVersion}-a1b2c3d4e5f6`, "a1b2c3d-transaction.ABcdexFg", f.appDir);
+  const a = prepare(`a1b2c3d-${nextVersion}-a1b2c3d4e5f6`, "a1b2c3d-transaction.ABcdexFg",
+    f.appDir, baseline, wickReaderInA);
   apply(a);
   const host = { ...baseline };
   if (switchClientAfterA) {
@@ -1219,6 +1337,21 @@ test("a Wick daily pin retains A, and verify and repeated apply do not retire A 
     assert.deepEqual(checked.body.rotationChecks, [], `${command} is not a retention trigger`);
     assert.deepEqual(snapshot(c.dir), unpinned);
   }
+});
+
+test("rotation keeps A when an unmanaged Herdr Wick reader links directly into it", (t) => {
+  const { a, c } = rotationFixture(t, { wickReaderInA: true });
+  const reader = join(c.herdrHome, "mods/wick-reader");
+  const target = join(a.nextAppDir, "wick-daily/wick-reader");
+  mkdirSync(dirname(reader), { mode: 0o700 });
+  symlinkSync(target, reader);
+  const preserved = [a.artifact, a.transaction, reader];
+  const before = preserved.map(snapshot);
+
+  appliedRotation(c);
+
+  assert.deepEqual(preserved.map(snapshot), before);
+  assert.equal(realpathSync(reader), target, "the unmanaged Herdr reader must remain usable");
 });
 
 test("rotation keeps A when its transaction contains an unrelated archive and checksum", (t) => {

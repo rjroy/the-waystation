@@ -127,11 +127,12 @@ export async function smokeStagedRelease(staged, workDir) {
   const herdrHome = join(configHome, "herdr-app");
   const repo = join(cwd, "repo");
   const unitName = "waystation-service.service";
+  const unitDir = join(configHome, "systemd/user");
   const runtimeDir = join(workDir, "run");
   const node = realpathSync(process.execPath);
   const service = {
     node, runtimeDir, ingress: "local",
-    unit: join(configHome, "systemd/user", unitName),
+    unit: join(unitDir, unitName),
     unitSource: join(home, "units", unitName),
     store: join(workDir, "store"),
     socket: join(runtimeDir, "w/s"),
@@ -139,7 +140,12 @@ export async function smokeStagedRelease(staged, workDir) {
   if (Buffer.byteLength(service.socket) > 107) {
     throw new Error("Release smoke needs a shorter scratch path for the Unix socket");
   }
-  const wants = join(dirname(service.unit), "default.target.wants", unitName);
+  const wants = join(unitDir, "default.target.wants", unitName);
+  const wickUnits = ["wick-daily.service", "wick-daily.timer"];
+  const [wickService, wickTimer] = wickUnits.map((name) => join(unitDir, name));
+  const wickReader = ["main.js", "mod.json"].map((name) => join(herdrHome, "mods/wick-reader", name));
+  const wickWants = ["default.target", "timers.target"].flatMap((target) =>
+    wickUnits.map((name) => join(unitDir, `${target}.wants`, name)));
   const env = {
     PATH: "/usr/bin:/bin", HOME: home, TMPDIR: join(workDir, "tmp"),
     XDG_CONFIG_HOME: configHome, XDG_RUNTIME_DIR: runtimeDir,
@@ -160,14 +166,25 @@ export async function smokeStagedRelease(staged, workDir) {
   // below uses the separate private socket and does not contact this origin.
   const waystationService = { url: "https://waystation.release-smoke.invalid", project };
   writeFileSync(config, JSON.stringify({ appDir: null, openCodeConfig, herdrHome,
-    activation: { cli, herdr: true }, service, waystationService }), { mode: 0o600, flag: "wx" });
-  const plan = JSON.parse(run("Plan fresh release", node, [installer, "plan", "--config", config, "--artifact", staged], options));
-  if (plan.activation?.mode !== "fresh" || plan.activation.current !== null ||
-      plan.activation.next?.appDir !== app || !["opencode", "herdr"].every((client) => plan.activation.components?.includes(client)) ||
-      plan.ingress?.next !== "local") {
+    activation: { cli, herdr: true, wickDaily: true }, service, waystationService }), { mode: 0o600, flag: "wx" });
+  const { activation, ingress } = JSON.parse(
+    run("Plan fresh release", node, [installer, "plan", "--config", config, "--artifact", staged], options),
+  );
+  if (activation?.mode !== "fresh" || activation.current !== null ||
+      activation.next?.appDir !== app || !["opencode", "herdr"].every((client) => activation.components?.includes(client)) ||
+      ingress?.next !== "local") {
     throw new Error("Installer did not produce a fresh local plan for the staged app and Herdr payload");
   }
-  for (const path of [cli, openCodeConfig, service.unit, service.unitSource, wants, service.socket, herdrHome]) {
+  const wick = activation.wickDaily;
+  if (!activation.components.includes("wick-daily") || wick?.servicePath !== wickService ||
+      wick.timerPath !== wickTimer || wick.scheduled !== false ||
+      !Array.isArray(wick.readerPaths) || wick.readerPaths.length !== wickReader.length ||
+      !wickReader.every((path) => wick.readerPaths.includes(path) &&
+        activation.herdrActions?.some((action) => action.path === path))) {
+    throw new Error("Installer did not plan the staged Wick Daily units and Herdr reader without scheduling");
+  }
+  for (const path of [cli, openCodeConfig, service.unit, service.unitSource, wants, service.socket, herdrHome,
+    wickService, wickTimer, ...wickWants]) {
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error(`Installer plan unexpectedly created ${path}`);
   }
 

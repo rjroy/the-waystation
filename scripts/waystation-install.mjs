@@ -35,12 +35,16 @@ const modNames = Object.keys(modAssets);
 export const managedMods = Object.freeze(modNames.flatMap((mod) =>
   ["mod.json", "main.js", ...modAssets[mod]].map((file) => `mods/${mod}/${file}`)));
 const herdrFiles = [...managedMods, layout];
+export const wickReaderPaths = ["mods/wick-reader/main.js", "mods/wick-reader/mod.json"];
 const managedEnvironment = ["WAYSTATION_STORE", "WAYSTATION_SOCKET", "WAYSTATION_INGRESS"];
 const magazineEnvironment = "WAYSTATION_MAGAZINE_SOCKET";
 const unitToken = /^[A-Za-z0-9_./+,:@=-]+$/;
 const unitDirectives = new Set([
   "EnvironmentFile", "ExecStart", "Type", "Restart", "RestartSec", "Description",
   "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve", "UMask", "NoNewPrivileges", "LimitCORE",
+]);
+const activationDependencies = new Set([
+  "Wants", "Requires", "RequiresOverridable", "BindsTo", "BindTo", "Upholds", "OnFailure", "OnSuccess",
 ]);
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const pathControls = /[\x00-\x1f\x7f]/;
@@ -256,10 +260,14 @@ export function hostSettings(config) {
   }
   if (Object.hasOwn(host, "activation")) {
     const { activation } = host;
-    if (!isObject(activation) || Object.keys(activation).some((key) => !["cli", "backupCli", "herdr"].includes(key)) ||
+    if (!isObject(activation) || Object.keys(activation).some((key) => !["cli", "backupCli", "herdr", "wickDaily"].includes(key)) ||
         !cleanAbsolute(activation.cli) || (activation.herdr !== undefined && typeof activation.herdr !== "boolean") ||
+        (activation.wickDaily !== undefined && typeof activation.wickDaily !== "boolean") ||
         (activation.backupCli !== undefined && (!cleanAbsolute(activation.backupCli) || activation.backupCli === activation.cli))) {
-      fail(code, config, "activation must specify an absolute cli path, an optional distinct absolute backupCli path and optional boolean herdr.");
+      fail(code, config, "Expected an absolute cli path, optional distinct backupCli path and optional boolean herdr and wickDaily.");
+    }
+    if (activation.wickDaily && !activation.herdr) {
+      fail("activation_unsupported", config, "Wick Daily installation requires the managed Herdr reader profile.");
     }
     if (activation.herdr && !linked) {
       fail("activation_unsupported", config, "Herdr cutover requires an explicitly linked user service.");
@@ -401,7 +409,7 @@ function unsupportedUnit(path) {
 }
 
 // Read only the relevant service directives. This is not a systemd interpreter.
-function serviceDirectives(path, text) {
+function serviceDirectives(path, text, wickDaily = false) {
   let section;
   const service = new Map();
   let offset = 0;
@@ -413,6 +421,18 @@ function serviceDirectives(path, text) {
     if (line.endsWith("\\")) unsupportedUnit(path);
     if (line.startsWith("[") && line.endsWith("]")) {
       section = line.slice(1, -1);
+    } else if (wickDaily && section === "Unit") {
+      // Only literal dependency lists are supported here. A disabled timer
+      // (or the editor itself) can still be pulled in by restarting the daemon.
+      const index = line.indexOf("=");
+      if (index < 0 || !activationDependencies.has(line.slice(0, index).trim())) continue;
+      for (const name of line.slice(index + 1).trim().split(/[ \t]+/)) {
+        if (!name) continue;
+        if (!/^[A-Za-z0-9_.:@-]+$/.test(name)) unsupportedUnit(path);
+        if (name === "wick-daily.timer" || name === "wick-daily.service") {
+          fail("unit_source_unsupported", path, "The Waystation daemon must not activate Wick Daily.");
+        }
+      }
     } else if (section === "Service") {
       const index = line.indexOf("=");
       const key = line.slice(0, index).trim();
@@ -471,8 +491,8 @@ function readInlineEnvironment(path, args, runtimeDir, serviceEntry, manageMagaz
   return settings;
 }
 
-function linkedUnitImage(unit, state, entry, { runtimeDir, magazineSocket }) {
-  const directives = serviceDirectives(unit, state.text);
+function linkedUnitImage(unit, state, entry, { runtimeDir, magazineSocket }, wickDaily) {
+  const directives = serviceDirectives(unit, state.text, wickDaily);
   const exec = directives.get("ExecStart");
   const tokens = exec ? [...exec.value.matchAll(/[^ \t]+/g)] : [];
   const args = tokens.map(([token]) => token);
@@ -486,13 +506,13 @@ function linkedUnitImage(unit, state, entry, { runtimeDir, magazineSocket }) {
   };
 }
 
-function recordedEnvironment(targets, service) {
+function recordedEnvironment(targets, service, wickDaily) {
   const { serviceUnit, serviceUnitSource, serviceEnvironmentFile, appDir } = targets;
   const unit = approvedUnitPath(serviceUnit, serviceUnitSource);
   const state = fileState(unit, "unit_source_unsupported");
   const entry = join(appDir, appBins["waystation-service"]);
   if (serviceUnitSource !== undefined) {
-    return linkedUnitImage(unit, state, entry, service);
+    return linkedUnitImage(unit, state, entry, service, wickDaily);
   }
   const directives = serviceDirectives(unit, state.text);
   const args = directives.get("ExecStart")?.value.split(/[ \t]+/) ?? [];
@@ -823,7 +843,7 @@ export async function receiptMatchesUpgrade(host, artifactDirectory, changes, re
   const { appDir, service, openCodeConfig, activation, waystationService } = host;
   const nextApp = join(artifactDirectory, "app");
   const record = linkedUnitImage(service.unitSource, changes[0].before,
-    join(appDir, appBins["waystation-service"]), service);
+    join(appDir, appBins["waystation-service"]), service, activation.wickDaily);
   inspectIngress(service, record);
   const openCode = waystationService
     ? await openCodePluginChange(openCodeConfig, changes[1].before, appDir, nextApp, waystationService) : null;
@@ -862,7 +882,8 @@ function upgradeReadiness(service, record, currentApp, nextApp) {
 export function receiptMatchesHerdr(host, herdr) {
   if (!host.activation.herdr) return herdr === undefined;
   if (herdr?.home !== host.herdrHome || !Array.isArray(herdr.changes) || !Array.isArray(herdr.parents)) return false;
-  const paths = herdrFiles.map((file) => join(host.herdrHome, file));
+  const paths = [...managedMods, ...(host.activation.wickDaily ? wickReaderPaths : []), layout]
+    .map((file) => join(host.herdrHome, file));
   const legacyIconPath = join(host.herdrHome, legacyWickIcon);
   const iconIndex = herdrFiles.indexOf(`mods/waystation-creations/${wickIcon}`);
   let previous = -1;
@@ -877,7 +898,8 @@ export function receiptMatchesHerdr(host, herdr) {
   return true;
 }
 
-async function prepareHerdr(artifact, host, intent, node) {
+async function prepareClients(artifact, host, intent, node, config, preview) {
+  if (!host.activation.herdr) return {};
   const { planHerdr } = await import("./waystation-herdr.mjs");
   const home = host.herdrHome;
   const waystationService = {
@@ -894,17 +916,33 @@ async function prepareHerdr(artifact, host, intent, node) {
       fail("artifact_incompatible", artifact.directory, "Herdr payload changed during inspection.");
     }
   }
+  let wickDaily;
+  if (host.activation.wickDaily) {
+    const { planWickDaily } = await import("./waystation-wick-daily.mjs");
+    const planned = planWickDaily({ host, config, directory: artifact.directory, entries: intent.entries,
+      previousBackup: intent.previousBackup });
+    wickDaily = planned.wickDaily;
+    // The layout must remain the last file published.
+    const layoutIndex = changes.findIndex(({ path }) => path === join(home, layout));
+    changes.splice(layoutIndex < 0 ? changes.length : layoutIndex, 0, ...planned.readerChanges);
+    const [servicePath, timerPath] = wickDaily.changes.map(({ path }) => path);
+    preview.components.push("wick-daily");
+    preview.wickDaily = { servicePath, timerPath, readerPaths: planned.readerChanges.map(({ path }) => path), scheduled: false };
+  }
   const parents = herdrParents(home, changes)
     .filter((path) => !inspectPath(path, "directory", { code: "target_drift", optional: true }));
-  return { home, changes, parents };
+  const herdr = { home, changes, parents };
+  addHerdrPreview(preview, herdr);
+  return { herdr, ...(wickDaily ? { wickDaily } : {}) };
 }
 
 export function activationApproval({ kind, config, configHash, registration, unit, artifact, previousApp, changes, readiness, herdr,
-  previousBackup }) {
+  previousBackup, wickDaily }) {
   const purpose = kind === "fresh" ? "waystation-fresh-approval-v1"
     : previousBackup === undefined ? "waystation-upgrade-approval-v4" : "waystation-upgrade-approval-v5";
   return fingerprint([purpose, config, configHash, registration, unit,
-    artifact, previousApp, changes, readiness, herdr ?? null, ...(previousBackup === undefined ? [] : [previousBackup])]);
+    artifact, previousApp, changes, readiness, herdr ?? null, ...(previousBackup === undefined ? [] : [previousBackup]),
+    ...(wickDaily === undefined ? [] : ["wick-daily-install-v1", wickDaily])]);
 }
 
 function addBackupPreview(preview, backupCli, previousBackup) {
@@ -920,7 +958,7 @@ function addHerdrPreview(preview, herdr) {
   if (!herdr) return;
   preview.components.push("herdr");
   preview.herdrActions = herdr.changes.map(({ path, before, after }) => ({
-    path, action: before === null ? "install" : "replace",
+    path, action: before === null ? "install" : before.bytes === after.bytes ? "unchanged" : "replace",
     before: before === null ? null : fingerprint(before), after: fingerprint(after),
   }));
 }
@@ -930,14 +968,13 @@ async function freshPlan({ artifact, manifest, manifestDigest, config, host, sta
   const candidate = completeCandidate(artifact, manifest, manifestDigest);
   const { changes, readiness } = planFreshCore({ host, config, directory: artifact.directory });
   if (host.service.magazineSocket !== undefined) inspectMagazineCli(artifact.directory, manifest);
-  const herdr = host.activation.herdr ? await prepareHerdr(artifact, host, candidate, readiness.node) : undefined;
   const components = ["service", "cli", ...(host.waystationService ? ["opencode"] : [])];
   const activation = { mode: "fresh", current: null, next: candidate.next, components };
-  addHerdrPreview(activation, herdr);
+  const clients = await prepareClients(artifact, host, candidate, readiness.node, config, activation);
   const transaction = {
     kind: "fresh", config, configHash: fingerprint(state), registration: null, unit: host.service.unit,
     artifact: { ...artifact, digest: candidate.candidateDigest }, previousApp: null, changes,
-    readiness: { before: null, after: readiness }, ...(herdr ? { herdr } : {}),
+    readiness: { before: null, after: readiness }, ...clients,
   };
   const digest = activationApproval(transaction);
   return {
@@ -966,7 +1003,7 @@ export async function inspectPlan(directory, config) {
   };
   if (appDir === null) return freshPlan({ artifact, manifest, manifestDigest, config, host, state, targets });
   const current = inspectTargets(targets, directory, config, activation);
-  const record = recordedEnvironment(targets, service);
+  const record = recordedEnvironment(targets, service, activation?.wickDaily);
   const preview = { artifact, targets, ingress: inspectIngress(service, record) };
   if (service.magazineSocket !== undefined) {
     inspectMagazineSocket(service.magazineSocket, { requireAbsent: !record.settings.has(magazineEnvironment) });
@@ -974,9 +1011,8 @@ export async function inspectPlan(directory, config) {
   }
   if (activation === undefined) return { preview };
   const intent = await inspectActivation(artifact, manifest, manifestDigest, host, config, current.version);
-  const herdr = activation.herdr ? await prepareHerdr(artifact, host, intent, record.node) : undefined;
   addBackupPreview(intent.preview, intent.backupCli, intent.previousBackup);
-  addHerdrPreview(intent.preview, herdr);
+  const clients = await prepareClients(artifact, host, intent, record.node, config, intent.preview);
   const configHash = fingerprint(state);
   const registration = service.unitSource === undefined ? null : linkState(service.unit, "target_drift");
   if (registration && registration.target !== service.unitSource) {
@@ -992,7 +1028,7 @@ export async function inspectPlan(directory, config) {
     artifact: { ...artifact, digest: intent.candidateDigest }, previousApp: intent.previousApp, changes,
     readiness: upgradeReadiness(service, record, intent.preview.current.appDir, intent.preview.next.appDir),
     ...(intent.previousBackup ? { previousBackup: intent.previousBackup } : {}),
-    ...(herdr ? { herdr } : {}),
+    ...clients,
   };
   const digest = activationApproval(transaction);
   return { preview: { ...preview, activation: { ...preview.activation, digest } }, transaction: { ...transaction, digest } };

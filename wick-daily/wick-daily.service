@@ -1,7 +1,7 @@
 [Unit]
 Description=Edit and publish today's Wick
-Requisite=waystation-service.service
-After=waystation-service.service
+Requisite=@WAYSTATION_UNIT@
+After=@WAYSTATION_UNIT@
 
 [Service]
 Type=oneshot
@@ -13,7 +13,7 @@ Environment=HOME=%h
 Environment=TMPDIR=%t/wick-daily
 Environment=PATH=/usr/bin:/bin
 Environment=TZ=America/Los_Angeles
-Environment=WAYSTATION_STORE=%h/.local/share/waystation/checkout/data
+Environment=WAYSTATION_STORE=@WAYSTATION_STORE@
 Environment=WAYSTATION_MAGAZINE_DIRECTORY=%h/.local/share/waystation/wick-neutral
-WorkingDirectory=%h/.local/share/waystation/wick-package/wick-daily
+WorkingDirectory=@WAYSTATION_APP@/wick-daily
 ExecStart=%h/.local/share/mise/installs/node/26.14.0/bin/node editor.mjs
