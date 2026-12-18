@@ -8,6 +8,8 @@ The Waystation is a personal creative engineering environment. The Waystation se
 
 Use the [standalone installer](docs/waystation-installer.md) to deploy a versioned Waystation release on Linux. One artifact includes the daemon and CLI, the OpenCode plugin for the TUI, the Herdr layout and mods, and Wick Daily. Both clients use the Waystation daemon. Set `activation.herdr` and `activation.wickDaily` to `true` to install the optional Wick Daily service, timer, and reader with Herdr. Installation does not start Wick Daily or enable its timer.
 
+See the [command reference](docs/waystation-installer.md#command-reference), [host settings](docs/waystation-installer.md#host-settings-reference), and [fresh-host recovery checklist](docs/waystation-installer.md#recover-on-a-fresh-host-without-an-agent).
+
 For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md).
 
 ### OpenCode client only

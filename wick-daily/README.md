@@ -56,14 +56,17 @@ overages are off; login status cannot verify billing.
 ## Prepare the host and private inputs
 
 Install Wick Daily through the [standalone Waystation installer](../docs/waystation-installer.md),
-with `activation.herdr: true` and `activation.wickDaily: true` in the host
-settings. One release supplies the Waystation daemon, OpenCode plugin, Herdr
+with `activation.herdr: true` and `activation.wickDaily: true` in the
+[host settings](../docs/waystation-installer.md#host-settings-reference).
+One release supplies the Waystation daemon, OpenCode plugin, Herdr
 layout and mods, and Wick Daily. In the same transaction, the installer
 registers the Wick Daily units beside `waystation-service.service` and
 installs the reader in the managed Herdr profile. The units use
 `app/wick-daily/` in the staged release. Do not install a separate Wick
 package, link the units by hand, or copy the reader from another deployment.
-The installer neither generates an issue nor enables the timer.
+The installer has no command or flag to generate an issue or enable the
+timer. Follow [the operator steps below](#authorized-first-run-and-schedule)
+only after the installer verifies the deployment.
 
 On the Linux service host, prepare these inputs as the Waystation service
 owner, without `sudo`. Keep them outside the staged release and out of source
@@ -203,7 +206,9 @@ Disabling the timer does not stop an active editor. Wait for it to finish,
 or stop `wick-daily.service` deliberately and keep its private workspace and
 reservation. Before continuing, both units must show `inactive` and `dead`
 with no queued job, no pending daemon reload, and no drop-ins. The installed
-timer must show `disabled` and the service `static`. If the service is
+timer must show `disabled` and the service `static`. The installer also
+rejects stray persistent or runtime enablement and foreign dependencies that
+could start either unit. If the service is
 `failed`, inspect its journal before clearing the failure with
 `systemctl --user reset-failed wick-daily.service`. Leave the timer disabled
 until verification is complete and the schedule is approved again.
