@@ -205,7 +205,7 @@ For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in
 
 **The packaged daemon reads saved issues by default.** To publish an authored JSON manuscript without calling a model, [configure the private Magazine socket](docs/waystation-installer.md#optional-local-magazine-publishing) and use `waystation-magazine publish` on the service host. Never forward the socket through ingress.
 
-The [editor assignment](docs/wick-editor-assignment.md) and [editorial brief](docs/wick-editorial-brief.md) describe a separate, standalone HTML edition. The JSON publisher does not accept HTML. The package installs no daily schedule.
+For the optional offline HTML edition, see [Daily Wick setup and recovery](wick-daily/README.md). Daily Wick is separate from the JSON publisher, and installing the Waystation package does not start it or enable its timer.
 
 #### Commissioned Magazine
 

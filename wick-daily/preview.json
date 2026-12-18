@@ -1,0 +1,9 @@
+{
+  "browser": {
+    "contextOptions": {
+      "javaScriptEnabled": false,
+      "offline": true,
+      "viewport": { "width": 800, "height": 600 }
+    }
+  }
+}
