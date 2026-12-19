@@ -14,6 +14,7 @@ const { createUserServiceRuntime } = await import(runtimeModule).catch((error) =
     createUserServiceRuntime: () => ({
       inspectUserUnit: missing,
       inspectWickDaily: missing,
+      scheduleWickDaily: missing,
       activateUserUnit: missing,
       verifyUserUnit: missing,
     }),
@@ -23,6 +24,11 @@ const { createUserServiceRuntime } = await import(runtimeModule).catch((error) =
 const unitName = "waystation-service.service";
 const wickService = "wick-daily.service";
 const wickTimer = "wick-daily.timer";
+const wickNextRun = "Thu 2099-01-01 05:00:00 PST";
+const scheduledWickTimer = {
+  ActiveState: "active", SubState: "waiting", UnitFileState: "enabled", WantedBy: "timers.target",
+  NextElapseUSecRealtime: wickNextRun,
+};
 const wickShowFields = ["Id", "Names", "LoadState", "FragmentPath", "DropInPaths", "ActiveState", "SubState",
   "Job", "UnitFileState", "NeedDaemonReload"];
 const wickIncomingActivation = ["WantedBy", "RequiredBy", "BoundBy", "UpheldBy", "OnFailureOf", "OnSuccessOf"];
@@ -205,7 +211,16 @@ function wickManagerRecord(unit, path, fields = {}) {
     Job: "",
     NeedDaemonReload: "no",
     TriggeredBy: "",
-    ...(unit === wickService ? { MainPID: 0 } : {}),
+    ...(unit === wickService ? {
+      MainPID: 0,
+      Wants: "",
+      Requires: path ? "app.slice basic.target" : "",
+      Requisite: path ? unitName : "",
+      BindsTo: "",
+      Upholds: "",
+      OnFailure: "",
+      OnSuccess: "",
+    } : {}),
     ...fields,
   };
 }
@@ -234,16 +249,25 @@ function showProperties(call, record) {
   return { stdout: `${lines.join("\n")}\n`, stderr: "" };
 }
 
+function createUnitEnableLink(link, destination) {
+  mkdirSync(dirname(link), { recursive: true, mode: 0o700 });
+  symlinkSync(destination, link);
+}
+
 function wickDailyFixture(t, {
   installed = true, serviceInstalled = installed, timerInstalled = installed, serviceFields, timerFields,
+  onSchedule,
 } = {}) {
   const { directory, node } = fixture(t, { registered: false });
   const config = join(directory, "config/systemd/user");
   const servicePath = join(config, wickService);
   const timerPath = join(config, wickTimer);
+  const runtimeDir = join(directory, "run");
+  const enableLink = join(config, "timers.target.wants", wickTimer);
+  const runtimeEnableLink = join(runtimeDir, "systemd/user/timers.target.wants", wickTimer);
   const cwd = join(directory, "releases/old/app/wick-daily");
   const serviceText = `[Service]\nType=oneshot\nWorkingDirectory=${cwd}\nExecStart=${node} editor.mjs\n`;
-  const timerText = "[Timer]\nOnCalendar=daily\n\n[Install]\nWantedBy=timers.target\n";
+  const timerText = `[Timer]\nOnCalendar=daily\nPersistent=true\nUnit=${wickService}\n\n[Install]\nWantedBy=timers.target\n`;
   const files = [[servicePath, serviceText, serviceInstalled], [timerPath, timerText, timerInstalled]];
   for (const [path, text, present] of files) {
     if (present) writeFileSync(path, text, { mode: 0o600 });
@@ -256,7 +280,22 @@ function wickDailyFixture(t, {
       TriggeredBy: serviceInstalled && timerInstalled ? wickTimer : "",
       ...serviceFields,
     })],
-    [wickTimer, wickManagerRecord(wickTimer, timerInstalled ? timerPath : undefined, timerFields)],
+    [wickTimer, wickManagerRecord(wickTimer, timerInstalled ? timerPath : undefined, {
+      Triggers: timerInstalled ? wickService : "",
+      NextElapseUSecRealtime: "",
+      WantedBy: "",
+      Wants: "",
+      Requires: "",
+      BindsTo: "",
+      Upholds: "",
+      OnFailure: "",
+      OnSuccess: "",
+      // Default timer ordering is not an outgoing activation dependency.
+      Before: timerInstalled ? `${wickService} timers.target shutdown.target` : "",
+      After: timerInstalled ? "time-set.target time-sync.target" : "",
+      Conflicts: timerInstalled ? "shutdown.target" : "",
+      ...timerFields,
+    })],
   ]);
   const calls = [];
   const runtime = createUserServiceRuntime({
@@ -264,6 +303,14 @@ function wickDailyFixture(t, {
       const call = [executable, ...argv];
       calls.push(call);
       const unit = call.at(-1);
+      if (onSchedule && !argv.includes("show")) {
+        assert.deepEqual(call.slice(0, 2), ["systemctl", "--user"]);
+        assert.deepEqual(call.slice(2, -2).sort(), ["--now", "enable"]);
+        assert.deepEqual(call.slice(-2), ["--", wickTimer]);
+        createUnitEnableLink(enableLink, timerPath);
+        onSchedule(records);
+        return { stdout: "", stderr: "" };
+      }
       assert.ok(records.has(unit), "unexpected systemctl unit");
       assertReadOnlyShow(call, unit);
       return showProperties(call, records.get(unit));
@@ -281,7 +328,10 @@ function wickDailyFixture(t, {
       else assert.equal(existsSync(path), false);
     }
   }
-  return { runtime, target: { servicePath, timerPath }, assertReadOnly, directory };
+  return {
+    runtime, target: { servicePath, timerPath }, assertReadOnly, directory,
+    runtimeDir, enableLink, runtimeEnableLink, calls,
+  };
 }
 
 function systemdExecStart(node, script) {
@@ -496,6 +546,116 @@ test("runtime inspects absent or dormant Wick Daily units without mutating them"
       assertReadOnly(wickService, wickTimer);
     });
   }
+});
+
+test("runtime Wick Daily scheduled inspection distinguishes dormant and verified scheduled units", async (t) => {
+  const dormant = wickDailyFixture(t);
+  assert.deepEqual(await dormant.runtime.inspectWickDaily(dormant.target, {
+    runtimeDir: dormant.runtimeDir, allowScheduled: true,
+  }), { scheduled: false });
+  dormant.assertReadOnly(wickService, wickTimer);
+
+  for (const relative of [false, true]) {
+    await t.test(relative ? "canonical relative enable link" : "exact absolute enable link", async (subtest) => {
+      const enabled = wickDailyFixture(subtest, { timerFields: scheduledWickTimer });
+      createUnitEnableLink(enabled.enableLink, relative ? "../wick-daily.timer" : enabled.target.timerPath);
+      await assert.rejects(() => enabled.runtime.inspectWickDaily(enabled.target, { runtimeDir: enabled.runtimeDir }),
+        { code: "runtime_unit_drift" });
+      assert.deepEqual(await enabled.runtime.inspectWickDaily(enabled.target, {
+        runtimeDir: enabled.runtimeDir, allowScheduled: true,
+      }), { scheduled: true, nextRun: wickNextRun });
+      enabled.assertReadOnly(wickService, wickTimer);
+    });
+  }
+});
+
+test("runtime Wick Daily scheduled inspection rejects unsafe or unverifiable schedules", async (t) => {
+  for (const [name, timerFields, link] of [
+    ["foreign effective timer fragment", { FragmentPath: "/fixture/foreign/wick-daily.timer" }],
+    ["wrong persistent enable link", {}, "wrong"],
+    ["noncanonical relative enable link that resolves to the timer", {}, "noncanonical"],
+    ["runtime enable link", {}, "runtime"],
+    ["failed timer", { ActiveState: "failed", SubState: "failed" }],
+    ["no next run", { NextElapseUSecRealtime: "" }],
+    ["next run in the past", { NextElapseUSecRealtime: "Sat 2000-01-01 05:00:00 PST" }],
+  ]) {
+    await t.test(name, async (subtest) => {
+      const { runtime, target, runtimeDir, enableLink, runtimeEnableLink, assertReadOnly } = wickDailyFixture(subtest, {
+        timerFields: { ...scheduledWickTimer, ...timerFields },
+      });
+      const destination = { wrong: target.servicePath, noncanonical: ".././wick-daily.timer" }[link] ?? target.timerPath;
+      createUnitEnableLink(enableLink, destination);
+      if (link === "runtime") createUnitEnableLink(runtimeEnableLink, target.timerPath);
+
+      await assert.rejects(() => runtime.inspectWickDaily(target, { runtimeDir, allowScheduled: true }));
+      assertReadOnly();
+    });
+  }
+});
+
+test("runtime schedules only the managed Wick Daily timer and does not retrigger a verified schedule", async (t) => {
+  const { runtime, target, runtimeDir, enableLink, calls } = wickDailyFixture(t, {
+    onSchedule(records) {
+      Object.assign(records.get(wickTimer), scheduledWickTimer);
+    },
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await runtime.scheduleWickDaily(target, { runtimeDir }), {
+      scheduled: true, nextRun: wickNextRun,
+    });
+  }
+
+  assert.equal(await readlink(enableLink), target.timerPath);
+  const mutation = calls.findIndex((call) => call.includes("enable"));
+  assert.notEqual(mutation, -1);
+  assert.deepEqual(calls.filter((call) => !call.includes("show")), [calls[mutation]]);
+  assert.ok(calls.slice(mutation + 1).some((call) =>
+    call.at(-1) === wickTimer && call[4].slice("--property=".length).split(",").includes("NextElapseUSecRealtime")));
+});
+
+test("runtime Wick Daily scheduling rejects unexpected outgoing dependencies before enable", async (t) => {
+  for (const [unit, field, value] of [
+    [wickTimer, "Wants", "unexpected.service"],
+    [wickService, "Wants", "unexpected.service"],
+    [wickService, "Requires", "app.slice basic.target unexpected.service"],
+  ]) {
+    await t.test(`${unit} ${field}=${value}`, async (subtest) => {
+      const fields = { [field]: value };
+      const { runtime, target, runtimeDir, enableLink, calls, assertReadOnly } = wickDailyFixture(subtest, {
+        ...(unit === wickTimer ? { timerFields: fields } : { serviceFields: fields }),
+        onSchedule(records) {
+          Object.assign(records.get(wickTimer), scheduledWickTimer);
+        },
+      });
+
+      await assert.rejects(() => runtime.scheduleWickDaily(target, { runtimeDir }), { code: "runtime_unit_drift" });
+
+      assertReadOnly(unit);
+      assert.ok(calls.some((call) =>
+        call.at(-1) === unit && call[4].slice("--property=".length).split(",").includes(field)));
+      assert.equal(existsSync(enableLink), false);
+    });
+  }
+});
+
+test("runtime Wick Daily scheduling does not reset or retry a catch-up already in progress", async (t) => {
+  const { runtime, target, runtimeDir, enableLink, calls } = wickDailyFixture(t, {
+    onSchedule(records) {
+      Object.assign(records.get(wickTimer), scheduledWickTimer, { SubState: "running" });
+      Object.assign(records.get(wickService), { ActiveState: "activating", SubState: "start", MainPID: mainPid });
+    },
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(() => runtime.scheduleWickDaily(target, { runtimeDir }),
+      /(?:verify|check).*(?:later|again|after)|(?:later|again|after).*(?:verify|check)/i);
+  }
+
+  assert.equal(await readlink(enableLink), target.timerPath);
+  const mutations = calls.filter((call) => !call.includes("show"));
+  assert.equal(mutations.length, 1);
+  assert.ok(mutations[0].includes("enable"));
 });
 
 test("runtime Wick Daily preflight rejects a dangling runtime timer enable link", async (t) => {

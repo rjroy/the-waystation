@@ -3,12 +3,13 @@ import { accessSync, constants, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { managedFile } from "./waystation-herdr.mjs";
-import { fileState, inspectPath, PlanError, serviceUpgradeLock, wickReaderPaths } from "./waystation-install.mjs";
+import { fileState, inspectPath, linkState, PlanError, serviceUpgradeLock, wickReaderPaths } from "./waystation-install.mjs";
 
 const drift = "target_drift";
 const incompatible = "artifact_incompatible";
 const names = ["wick-daily.service", "wick-daily.timer"];
 const readerFiles = wickReaderPaths.map((path) => basename(path));
+const generatedReaderFiles = new Set(["gpui-kit.d.ts", "jsconfig.json"]);
 
 function overlaps(a, b) {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
@@ -74,15 +75,33 @@ function checkPayload(entries, app) {
   }
 }
 
+function managedTimerEnabled(path, timerPath) {
+  const parent = inspectPath(dirname(path), "directory", { code: drift });
+  if (parent.uid !== process.geteuid() || (parent.mode & 0o022) !== 0) {
+    throw new PlanError(drift, dirname(path), "Expected an owner-controlled timer enablement directory.");
+  }
+  if (!inspectPath(path, "symlink", { code: drift, optional: true })) return false;
+  const { uid, target } = linkState(path, drift);
+  if (uid !== process.geteuid() || ![timerPath, "../wick-daily.timer"].includes(target)) {
+    throw new PlanError(drift, path, "Expected an owner-controlled enable link to the managed Wick Daily timer.");
+  }
+  return true;
+}
+
 // A not-found unit can have a dangling enablement link. Check the directory
 // entries themselves, including dependencies of non-default user targets.
-export function checkWickSurroundings({ wickDaily, herdr }) {
+export function checkWickSurroundings({ wickDaily, herdr }, { allowScheduled = false } = {}) {
   const units = dirname(wickDaily.changes[0].path);
   inspectPath(units, "directory", { code: drift });
   const dependencies = readdirSync(units).filter((name) => /\.(wants|requires|upholds)$/.test(name));
+  let enabled = false;
   for (const name of names) {
     for (const relative of [`${name}.d`, ...dependencies.map((dir) => join(dir, name))]) {
       const path = join(units, relative);
+      if (allowScheduled && relative === "timers.target.wants/wick-daily.timer") {
+        enabled = managedTimerEnabled(path, wickDaily.changes[1].path);
+        continue;
+      }
       if (inspectPath(path, "file", { code: drift, optional: true })) {
         throw new PlanError(drift, path, "Wick Daily requires no drop-ins or enablement links.");
       }
@@ -90,10 +109,23 @@ export function checkWickSurroundings({ wickDaily, herdr }) {
   }
   const reader = join(herdr.home, "mods/wick-reader");
   const mod = inspectPath(reader, "directory", { code: drift, optional: true });
-  if (mod && (mod.uid !== process.geteuid() || (mod.mode & 0o022) !== 0 ||
-      readdirSync(reader).some((file) => !readerFiles.includes(file)))) {
-    throw new PlanError(drift, reader, "Expected an owner-controlled Wick Daily reader with no extra files.");
+  if (!mod) return enabled;
+  if (mod.uid !== process.geteuid() || (mod.mode & 0o022) !== 0) {
+    throw new PlanError(drift, reader, "Expected an owner-controlled Wick Daily reader directory.");
   }
+  for (const name of readdirSync(reader)) {
+    if (readerFiles.includes(name)) continue;
+    const path = join(reader, name);
+    if (!generatedReaderFiles.has(name)) {
+      throw new PlanError(drift, path, "Unexpected file in the Wick Daily reader directory.");
+    }
+    // Herdr owns these files. Check only their metadata and leave them out of the transaction.
+    const stat = inspectPath(path, "file", { code: drift });
+    if (stat.uid !== process.geteuid() || stat.nlink !== 1 || (stat.mode & 0o7022) !== 0) {
+      throw new PlanError(drift, path, "Expected an owner-controlled Herdr-generated reader file without links.");
+    }
+  }
+  return enabled;
 }
 
 export function planWickDaily({ host, config, directory, entries, previousBackup }) {

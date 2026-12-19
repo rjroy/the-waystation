@@ -1,6 +1,6 @@
 # Standalone Waystation installer
 
-Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. One artifact contains the daemon and CLI, the OpenCode plugin, the Herdr layout and mods, and Wick Daily. Herdr and OpenCode use the same daemon; installing their configuration is optional. The installer does not download packages, initialize a store, install credentials, provision HTTPS ingress, or schedule Wick Daily.
+Use `scripts/waystation-install.mjs` from a trusted Waystation checkout to stage and activate a versioned deployment. One artifact contains the daemon and CLI, the OpenCode plugin, the Herdr layout and mods, and Wick Daily. Herdr and OpenCode use the same daemon; installing their configuration is optional. The installer does not download packages, initialize a store, install credentials, or provision HTTPS ingress. Apply leaves Wick Daily unscheduled; the separate [`schedule` command](#schedule-wick-daily) requires explicit publication consent.
 
 For a client that already has an approved Waystation HTTPS origin and needs only the OpenCode plugin, use the [OpenCode client setup](ai-install.md). That path does not install the standalone deployment.
 
@@ -14,13 +14,14 @@ Run `node scripts/waystation-install.mjs <command> …` from the installer check
 | [`plan`](#activate-and-verify) | `--artifact <release-dir> --config <host.json>` | Inspects inputs and prints a read-only preview. For a supported activation, returns the approval digest. |
 | [`apply`](#activate-and-verify) | `--artifact <release-dir> --config <host.json> --receipt <file> --approve <digest>` | Applies the reviewed plan or checks an identical completed apply. |
 | [`verify`](#activate-and-verify) | `--config <host.json> --receipt <file> --approve <digest>` | Checks an applied receipt, installed files, and local daemon readiness without reloading or restarting. |
+| [`schedule`](#schedule-wick-daily) | `--config <host.json> --receipt <file> --approve <digest> --consent daily-publication` | Rechecks the applied Wick Daily deployment and daemon, then enables and starts the timer if not already scheduled. |
 | [`rollback`](#roll-back) | `--config <host.json> --receipt <file> --approve <digest>` | Reverses or recovers the original authorized transaction. |
 
 Prefer absolute paths. Relative CLI paths resolve from the current directory; only `plan` accepts `..` in raw path arguments. Paths inside `host.json` must already be normalized absolute paths with no trailing slash. The installer rejects symlink path components except at explicitly supported links, such as the managed CLI and linked unit registration. The approval is the plan's exact 64-character lowercase hexadecimal digest, not the archive checksum or the staged artifact digest.
 
 ## Prepare the payload
 
-Use Linux and a compatible Node.js (the [release runbook](waystation-release.md) uses 26.14.0). Install the trusted checkout's locked dependencies before running the installer. For `apply`, `verify`, and `rollback`, run as the deployment user, not root, with a running local systemd user manager, `/usr/bin/systemctl`, util-linux `flock` on `PATH`, `/proc`, and `/usr/bin/python3` for Unix-socket peer credentials. The installer selects that user's manager at `/run/user/<uid>` rather than inheriting bus overrides. A GUI, interactive terminal, or running desktop client is not required. `stage` and `plan` do not contact the user manager.
+Use Linux and a compatible Node.js (the [release runbook](waystation-release.md) uses 26.14.0). Install the trusted checkout's locked dependencies before running the installer. For `apply`, `verify`, `schedule`, and `rollback`, run as the deployment user, not root, with a running local systemd user manager, `/usr/bin/systemctl`, util-linux `flock` on `PATH`, `/proc`, and `/usr/bin/python3` for Unix-socket peer credentials. The installer selects that user's manager at `/run/user/<uid>` rather than inheriting bus overrides. A GUI, interactive terminal, or running desktop client is not required. `stage` and `plan` do not contact the user manager.
 
 Use the expanded release, not a `.tar.gz` or raw npm tarball. The staged release has exactly two entries:
 
@@ -109,9 +110,9 @@ The client origin does not create DNS, a certificate, Tailscale Serve, or access
 
 **Herdr.** Set `activation.herdr: true` for the linked service with a client HTTPS origin. The installer publishes the managed mods and `layouts/waystation.json`, retaining unrelated files and user preferences. It updates the layout's `spaces` client props to `waystationService: { command, args, url, project? }`, using the daemon's Node and the next release's `app/bin/waystation-herdr.mjs`. It can migrate the supported older sidebar layout, restore the known empty Magazine observer slot, and update the packaged Space marks choices without changing saved choices. It refuses ambiguous anchors instead of rearranging an unknown layout. It leaves layout selection and session state alone and does not enable the daemon's other Wick features. See [Herdr configuration](../herdr/README.md#configure-the-waystation-service).
 
-**Wick Daily.** Set `activation.wickDaily: true` together with `activation.herdr: true`. The installer renders `wick-daily.service` and `wick-daily.timer` beside `service.unit`, installs `herdrHome/mods/wick-reader/`, and points the service into the staged `app/wick-daily/` and at the configured store. It requires matching unit templates and an executable packaged preview. On first opt-in the managed files must be absent. An existing installation must be complete, match the current release, and have no extra files in the reader directory. Keep the flag on to upgrade its managed files. The Wick tools, policy, credentials, and archive remain outside the installer transaction.
+**Wick Daily.** Set `activation.wickDaily: true` together with `activation.herdr: true`. The installer renders `wick-daily.service` and `wick-daily.timer` beside `service.unit`, installs `herdrHome/mods/wick-reader/`, and points the service into the staged `app/wick-daily/` and at the configured store. It requires matching unit templates and an executable packaged preview. On first opt-in the managed files must be absent. An existing installation must be complete and match the current release. Herdr-generated `gpui-kit.d.ts` and `jsconfig.json` are left unmanaged and may remain beside the reader if they are owner-controlled regular files without links. Other unexpected files still block installation. Keep the flag on to upgrade its managed files. The Wick tools, policy, credentials, and archive remain outside the installer transaction.
 
-The installer cannot start or schedule Wick Daily. It rejects edits, foreign units, drop-ins, active or queued jobs, persistent or runtime enablement, and effective dependencies that could pull in Wick Daily during daemon activation. [Pause Wick Daily](../wick-daily/README.md#pause-for-maintenance) before apply, verify, or rollback that manages it. Use the separate [operator instructions for first run and scheduling](../wick-daily/README.md#authorized-first-run-and-schedule) only after verification and explicit approval.
+Apply neither runs Wick Daily nor enables its timer. A new deployment rejects edits, foreign units, drop-ins, active or queued jobs, enablement, and effective dependencies that could pull in Wick Daily during daemon activation. [Pause Wick Daily](../wick-daily/README.md#pause-for-maintenance) before planning or applying a new upgrade that manages it, or before rollback. `verify` and an unchanged reapply with the same completed receipt can inspect an already scheduled deployment without pausing it.
 
 ### Optional legacy backup launcher retirement
 
@@ -184,7 +185,7 @@ node scripts/waystation-install.mjs plan --artifact "$release" --config "$host" 
   > "$transaction/plan.json"
 ```
 
-Read the successful plan before approving it. Review `artifact`, `targets`, `ingress`, and, when present, `activation.current`, `next`, and `components`. Optional details include the old backup link and proposed removal in `backupCli`, per-file `herdrActions`, and the `wickDaily` object with `servicePath`, `timerPath`, `readerPaths`, and `scheduled: false`, all under `activation`. A plan without `activation.digest` cannot be applied. `plan` inspects the artifact and on-disk settings, not live daemon readiness, client connectivity, or the user manager.
+Read the successful plan before approving it. Review `artifact`, `targets`, `ingress`, and, when present, `activation.current`, `next`, and `components`. Optional details under `activation` include `backupCli`, per-file `herdrActions`, and `wickDaily` with `servicePath`, `timerPath`, `readerPaths`, `scheduled: false`, an `enableCommand` with placeholders, and a `warning`. The plan describes the proposed unscheduled installation, not live timer state. A plan without `activation.digest` cannot be applied. `plan` does not check live daemon readiness, client connectivity, or the user manager.
 
 **Approval is separate from planning.** Save only the reviewed `activation.digest` in `activation.digest` (one line), separate from the receipt. Automation can then run these commands without a terminal. Do not automatically approve whatever digest a new plan returns. A first apply needs an unused receipt path and recomputes the plan before making changes.
 
@@ -208,7 +209,32 @@ In a private OpenCode v2.5.1 rehearsal, replacing the watched config switched be
 
 Repeating a completed apply with the same release, settings, receipt, and digest is a no-op if the approved state still matches. It is not a daemon readiness check; use `verify` for that. For a new deployment use a new transaction directory and receipt. Do not reuse a pending receipt for `apply`.
 
-### Machine-readable results
+## Schedule Wick Daily
+
+Apply with Wick Daily opted in, then use `verify` to review readiness before consenting. `schedule` requires a completed apply receipt and rechecks readiness itself; it does not require a saved `verify` report. Use the original private config, receipt, and approved digest. Prepare the [Wick Daily tools and private inputs](../wick-daily/README.md#prepare-the-host-and-private-inputs): an owner-approved source policy, the service user's ChatGPT sign-in, and private state and library directories. Confirm the source windows are still approved for disclosure, paid usage is off, and any restored reservations are accounted for. The scheduling check is not editorial preflight; do not schedule if private inputs are missing or recovery is unresolved.
+
+Plan approval is not consent to publish. After the operator separately approves recurring publication, pass `--consent daily-publication`. There is no confirmation prompt after invocation. The persistent timer can catch up **immediately**, which can generate and publish an issue without another prompt. Run it only if publication is authorized now as well as on future scheduled runs.
+
+```sh
+set -e
+umask 077
+node scripts/waystation-install.mjs schedule \
+  --config "$host" --receipt "$receipt" --approve "$digest" \
+  --consent daily-publication
+node scripts/waystation-install.mjs verify \
+  --config "$host" --receipt "$receipt" --approve "$digest"
+```
+
+The example leaves the JSON replies on stdout. If you save scheduling reports,
+use a separate private directory outside the managed transaction directory.
+Extra files such as `schedule.json` or `verify-scheduled.json` inside that
+directory block automatic [rollback rotation](#previous-rollback-retention).
+
+`schedule` returns `changed: false` if the timer is already enabled and waiting with a verified future run; it does not retrigger it. If scheduling reports an error after trying to enable the timer, the timer may already be enabled or catching up. Inspect the timer and journal and run `verify` again after any active issue finishes. Do not retry blindly: the installer neither retries enablement nor rolls back a deployment when scheduling cannot be confirmed.
+
+`verify` returns `wickDaily.scheduled: true` only for a managed, persistently enabled timer that is waiting with a verifiable future run and no editor active. `wickDaily.nextRun` is the systemd timestamp string for that run, including its timezone as reported by the manager. A cleanly disabled timer returns `scheduled: false`, `enableCommand`, and `warning` with no `nextRun`. A stopped-but-enabled or otherwise inconsistent timer is an error, not a disabled result. A deployment without Wick Daily has no `wickDaily` field. These replies report timer state, not publication; see the [operator guide](../wick-daily/README.md#authorized-first-run-and-schedule) for publication checks.
+
+## Machine-readable results
 
 All commands print one JSON object to stdout and return exit status `0` on success or `1` on error. Check the exit status rather than assuming that JSON means success. Rotation notices, when any, are separate on stderr.
 
@@ -216,8 +242,9 @@ All commands print one JSON object to stdout and return exit status `0` on succe
 | --- | --- |
 | `stage` | `status: "staged"` or `"unchanged"`; `artifact` has `directory`, `version`, and inventory `digest`. |
 | `plan` | `artifact`, `targets`, and `ingress`; `activation` and its approval `digest` are conditional. No `status` field. `ingress.action` is `"create"` on fresh (with `next: "local"`) or `"preserve"` on an existing deployment. |
-| `apply` | `status: "applied"` or `"unchanged"` and `receipt`. |
-| `verify` | `status: "verified"`, `receipt`, and `artifact` with `directory`, `version`, and inventory `digest`. |
+| `apply` | `status: "applied"` or `"unchanged"` and `receipt`. With Wick Daily, includes `wickDaily`: a new apply reports the disabled form; an unchanged reapply reports the observed timer state. |
+| `verify` | `status: "verified"`, `receipt`, and `artifact` with `directory`, `version`, and inventory `digest`. With Wick Daily, includes its [timer state](#schedule-wick-daily). |
+| `schedule` | `status: "scheduled"`, `receipt`, `changed` (boolean), and `wickDaily` with `scheduled: true` and `nextRun`. |
 | `rollback` | `status: "rolled_back"` and `receipt`. |
 
 Errors have the shape `{"errors":[{"code":"…","path":null,"message":"…"}]}`; `path` may be an absolute path instead of `null`. Use `code` to branch and retain the diagnostic for the operator. Keep deployment reports private. Runtime command output and credentials are not included in installer diagnostics.

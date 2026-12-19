@@ -36,6 +36,12 @@ export const managedMods = Object.freeze(modNames.flatMap((mod) =>
   ["mod.json", "main.js", ...modAssets[mod]].map((file) => `mods/${mod}/${file}`)));
 const herdrFiles = [...managedMods, layout];
 export const wickReaderPaths = ["mods/wick-reader/main.js", "mods/wick-reader/mod.json"];
+export const wickScheduleOff = Object.freeze({
+  scheduled: false,
+  enableCommand: "node scripts/waystation-install.mjs schedule --config <host.json> --receipt <file> " +
+    "--approve <digest> --consent daily-publication",
+  warning: "Consent authorizes daily generation and publication, including an immediate catch-up if a run was missed.",
+});
 const managedEnvironment = ["WAYSTATION_STORE", "WAYSTATION_SOCKET", "WAYSTATION_INGRESS"];
 const magazineEnvironment = "WAYSTATION_MAGAZINE_SOCKET";
 const unitToken = /^[A-Za-z0-9_./+,:@=-]+$/;
@@ -79,7 +85,8 @@ function inputs(args) {
   const usage = "Usage: waystation-install.mjs plan --artifact <dir> --config <host.json>; " +
     "stage --artifact <dir> --destination <versioned-dir>; " +
     "apply --artifact <dir> --config <host.json> --receipt <file> --approve <digest>; " +
-    "verify|rollback --config <host.json> --receipt <file> --approve <digest>";
+    "verify|rollback --config <host.json> --receipt <file> --approve <digest>; " +
+    wickScheduleOff.enableCommand + ". " + wickScheduleOff.warning;
   const [command] = args;
   const flags = {
     plan: ["--artifact", "--config"],
@@ -87,6 +94,7 @@ function inputs(args) {
     apply: ["--artifact", "--config", "--receipt", "--approve"],
     verify: ["--config", "--receipt", "--approve"],
     rollback: ["--config", "--receipt", "--approve"],
+    schedule: ["--config", "--receipt", "--approve", "--consent"],
   };
   if (!Object.hasOwn(flags, command) || args.length !== 1 + flags[command].length * 2) fail("usage", null, usage);
   const options = new Map();
@@ -96,8 +104,8 @@ function inputs(args) {
         !pathIsLiteral(value) || value.startsWith("--")) {
       fail("usage", null, usage);
     }
-    if (flag === "--approve") {
-      if (!/^[a-f0-9]{64}$/.test(value)) fail("usage", null, usage);
+    if (flag === "--approve" || flag === "--consent") {
+      if (flag === "--approve" ? !/^[a-f0-9]{64}$/.test(value) : value !== "daily-publication") fail("usage", null, usage);
       options.set(flag, value);
       continue;
     }
@@ -112,7 +120,8 @@ function inputs(args) {
     options.set(flag, path);
   }
   return { command, artifact: options.get("--artifact"), config: options.get("--config"),
-    destination: options.get("--destination"), receipt: options.get("--receipt"), approve: options.get("--approve") };
+    destination: options.get("--destination"), receipt: options.get("--receipt"), approve: options.get("--approve"),
+    consent: options.get("--consent") };
 }
 
 export function inspectPath(path, type, { code, missing, optional = false, requireDirectUnit = false }) {
@@ -927,7 +936,7 @@ async function prepareClients(artifact, host, intent, node, config, preview) {
     changes.splice(layoutIndex < 0 ? changes.length : layoutIndex, 0, ...planned.readerChanges);
     const [servicePath, timerPath] = wickDaily.changes.map(({ path }) => path);
     preview.components.push("wick-daily");
-    preview.wickDaily = { servicePath, timerPath, readerPaths: planned.readerChanges.map(({ path }) => path), scheduled: false };
+    preview.wickDaily = { servicePath, timerPath, readerPaths: planned.readerChanges.map(({ path }) => path), ...wickScheduleOff };
   }
   const parents = herdrParents(home, changes)
     .filter((path) => !inspectPath(path, "directory", { code: "target_drift", optional: true }));
@@ -1035,7 +1044,7 @@ export async function inspectPlan(directory, config) {
 }
 
 export async function runInstaller(args, { createRuntime } = {}) {
-  const { command, artifact, config, destination, receipt, approve } = inputs(args);
+  const { command, artifact, config, destination, receipt, approve, consent } = inputs(args);
   if (command === "plan") return (await inspectPlan(artifact, config)).preview;
   if (command === "stage") {
     const parent = dirname(destination);
@@ -1045,7 +1054,7 @@ export async function runInstaller(args, { createRuntime } = {}) {
     }
     return stageArtifact(artifact, destination, (path) => inspectArtifact(path, true));
   }
-  const { applyUpgrade, verifyUpgrade, rollbackUpgrade } = await import("./waystation-lifecycle.mjs");
+  const { applyUpgrade, verifyUpgrade, rollbackUpgrade, scheduleWickDaily } = await import("./waystation-lifecycle.mjs");
   if (createRuntime === undefined) {
     const { host } = hostSettings(config);
     if (host.appDir === null && host.service.runtimeDir !== `/run/user/${process.getuid()}`) {
@@ -1056,6 +1065,7 @@ export async function runInstaller(args, { createRuntime } = {}) {
   const runtime = factory();
   if (command === "apply") return applyUpgrade({ artifact, config, receipt, approve }, runtime);
   if (command === "verify") return verifyUpgrade({ config, receipt, approve }, runtime);
+  if (command === "schedule") return scheduleWickDaily({ config, receipt, approve, consent }, runtime);
   return rollbackUpgrade({ config, receipt, approve }, runtime);
 }
 

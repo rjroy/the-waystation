@@ -4,7 +4,7 @@ import { lstat, readFile, readdir, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { cleanAbsolute, inspectPath, PlanError } from "./waystation-install.mjs";
+import { cleanAbsolute, fileState, inspectPath, PlanError } from "./waystation-install.mjs";
 
 const unitName = "waystation-service.service";
 const wickServiceName = "wick-daily.service";
@@ -17,6 +17,9 @@ const wickServiceProperties = [...wickProperties, "MainPID"];
 const activatingDependencies = ["Wants", "Requires"];
 const extraActivatingDependencies = ["BindsTo", "Upholds", "OnFailure", "OnSuccess"];
 const incomingActivation = ["WantedBy", "RequiredBy", "BoundBy", "UpheldBy", "OnFailureOf", "OnSuccessOf"];
+const wickScheduleActivation = [...activatingDependencies, ...extraActivatingDependencies];
+const legacyWickScheduleActivation = ["RequiresOverridable", "BindTo"];
+const wickScheduleFields = ["Triggers", "WantedBy", ...wickScheduleActivation];
 const serviceHooks = ["ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"];
 const unitDrift = "runtime_unit_drift";
 const serviceUnverified = "runtime_service_unverified";
@@ -52,7 +55,7 @@ function runSystemctl(_executable, argv) {
     timeout: 120_000,
     maxBuffer: 64 * 1024,
     // Select the local user manager without inheriting bus overrides or a search path.
-    env: { LC_ALL: "C", XDG_RUNTIME_DIR: managerRuntimeDir },
+    env: { LC_ALL: "C", TZ: "UTC", XDG_RUNTIME_DIR: managerRuntimeDir },
   });
 }
 
@@ -228,25 +231,72 @@ function inspectWickUnitFile(path) {
   return Boolean(file);
 }
 
-async function checkWickRuntimeEnablement(runtimeDir) {
-  const units = join(runtimeDir, "systemd/user");
-  if (!inspectPath(units, "directory", { code: unitDrift, optional: true })) return;
+async function inspectWickEnablement(units, allowedTimer) {
+  if (!inspectPath(units, "directory", { code: unitDrift, optional: true })) return false;
   let entries;
   try {
     entries = await readdir(units);
   } catch {
-    fail(unitDrift, units, "Cannot inspect runtime user-unit enablement.");
+    fail(unitDrift, units, "Cannot inspect Wick Daily user-unit enablement.");
   }
+  let enabled = false;
   for (const entry of entries) {
     if (!/\.(wants|requires|upholds)$/.test(entry)) continue;
     for (const name of [wickServiceName, wickTimerName]) {
       const path = join(units, entry, name);
       // inspectPath uses lstat, so an enablement link to an absent unit is still drift.
+      if (allowedTimer && entry === "timers.target.wants" && name === wickTimerName) {
+        const link = inspectPath(path, "symlink", { code: unitDrift, optional: true });
+        if (!link) continue;
+        let destination;
+        try { destination = readlinkSync(path); } catch {
+          fail(unitDrift, path, "Cannot read the Wick Daily timer enablement link.");
+        }
+        if (link.uid !== process.getuid() || (destination !== allowedTimer && destination !== `../${wickTimerName}`)) {
+          fail(unitDrift, path, "Expected the user-owned enablement link to the exact managed Wick Daily timer.");
+        }
+        enabled = true;
+        continue;
+      }
       if (inspectPath(path, "file", { code: unitDrift, optional: true })) {
-        fail(unitDrift, path, "Wick Daily requires no runtime enablement entries.");
+        fail(unitDrift, path, "Unexpected Wick Daily enablement entry.");
       }
     }
   }
+  return enabled;
+}
+
+function inspectWickTimerInstall(path) {
+  // systemctl enable reads the file again and could otherwise follow Also= or create other links.
+  const { text } = fileState(path, unitDrift);
+  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) fail(unitDrift, path, "Unexpected control characters in the Wick Daily timer.");
+  const install = [];
+  let section;
+  let persistent;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || /^[#;]/.test(line)) continue;
+    if (line.endsWith("\\")) fail(unitDrift, path, "Unexpected continuation in the managed Wick Daily timer.");
+    if (/^\[[^\[\]]+\]$/.test(line)) section = line;
+    else if (section === "[Install]") install.push(line);
+    else if (section === "[Timer]" && /^Persistent\s*=/.test(line)) persistent = line;
+  }
+  if (install.length !== 1 || !/^WantedBy\s*=\s*timers\.target$/.test(install[0]) ||
+      !/^Persistent\s*=\s*true$/.test(persistent ?? "")) {
+    fail(unitDrift, path, "Expected only timers.target enablement and a persistent Wick Daily timer.");
+  }
+}
+
+function isFutureWickTimestamp(value) {
+  const stamp = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) (UTC|GMT|PST|PDT|[+-]\d{2}:?\d{2})$/
+    .exec(value);
+  if (!stamp) return false;
+  const [, date, time, zone] = stamp;
+  const local = `${date}T${time}`;
+  const utc = new Date(`${local}Z`);
+  if (!Number.isFinite(utc.getTime()) || !utc.toISOString().startsWith(`${local}.`)) return false;
+  const offset = { UTC: "Z", GMT: "Z", PST: "-08:00", PDT: "-07:00" }[zone] ?? zone;
+  return Date.parse(`${local}${offset}`) > Date.now();
 }
 
 function inspectRegistration(unit, unitSource) {
@@ -300,6 +350,26 @@ function isStoppedUnit(values, service = true) {
     (!service || values.get("MainPID") === "0") && values.get("Job") === "";
 }
 
+function requireWickTopology(values, path, service, scheduled = false) {
+  if (incomingActivation.some((field) => (values.get(field) ?? "").trim() !==
+      (scheduled && field === "WantedBy" ? "timers.target" : ""))) {
+    fail(unitDrift, path, "Another effective user unit can pull in Wick Daily.");
+  }
+  const trigger = values.get("TriggeredBy").trim();
+  if (trigger !== "" && !(service && trigger === wickTimerName)) {
+    fail(unitDrift, path, "An unexpected effective user unit can trigger Wick Daily.");
+  }
+}
+
+function requireWickScheduleActivation(values, path, service = false) {
+  for (const field of [...wickScheduleActivation, ...legacyWickScheduleActivation]) {
+    const value = (values.get(field) ?? "").trim();
+    if (!value) continue;
+    if (service && field === "Requires" && value.split(/ +/).sort().join(" ") === "app.slice basic.target") continue;
+    fail(unitDrift, path, `Unexpected outgoing ${field} dependency on the Wick Daily ${service ? "service" : "timer"}.`);
+  }
+}
+
 function requireDormantWickUnit(values, path, installed, allowPendingReload, service) {
   const expectedFileState = service ? "static" : "disabled";
   const fileState = values.get("UnitFileState");
@@ -312,13 +382,7 @@ function requireDormantWickUnit(values, path, installed, allowPendingReload, ser
       (fileState !== "" && fileState !== expectedFileState) || (!loaded && !absent)) {
     fail(unitDrift, path, "Expected an inactive Wick Daily unit with no queued job, enablement, or foreign fragment.");
   }
-  if (incomingActivation.some((field) => (values.get(field) ?? "").trim() !== "")) {
-    fail(unitDrift, path, "Another effective user unit can pull in Wick Daily.");
-  }
-  const trigger = values.get("TriggeredBy").trim();
-  if (trigger !== "" && !(service && trigger === wickTimerName)) {
-    fail(unitDrift, path, "An unexpected effective user unit can trigger Wick Daily.");
-  }
+  requireWickTopology(values, path, service);
   // Recovery may observe the validated disk images on either side of the last daemon-reload.
   if (allowPendingReload && installed !== loaded) return;
   if (installed !== loaded || fileState !== (installed ? expectedFileState : "")) {
@@ -436,7 +500,13 @@ export function createUserServiceRuntime({
     return managerProperties(result?.stdout, path, expected, { name, optional });
   }
 
-  async function inspectWickDaily({ servicePath, timerPath }, { runtimeDir, allowPendingReload = false } = {}) {
+  async function inspectWickDaily(target, { runtimeDir, allowPendingReload = false, allowScheduled = false } = {}) {
+    return inspectWickDailyState(target, { runtimeDir, allowPendingReload, allowScheduled });
+  }
+
+  async function inspectWickDailyState({ servicePath, timerPath }, {
+    runtimeDir, allowPendingReload, allowScheduled, requireInstalled = false,
+  }) {
     if (!cleanAbsolute(servicePath) || basename(servicePath) !== wickServiceName ||
         !cleanAbsolute(timerPath) || basename(timerPath) !== wickTimerName || dirname(servicePath) !== dirname(timerPath)) {
       fail("runtime_unit_unsupported", null, "Expected the Wick Daily user service and timer at explicit sibling paths.");
@@ -446,19 +516,71 @@ export function createUserServiceRuntime({
     }
     const runtimeDirs = new Set([runtimeDir, runFile === runSystemctl ? managerRuntimeDir : undefined]);
     runtimeDirs.delete(undefined);
-    for (const path of runtimeDirs) await checkWickRuntimeEnablement(path);
-    const pending = allowPendingReload === true;
+    for (const path of runtimeDirs) await inspectWickEnablement(join(path, "systemd/user"));
+    const allowSchedule = allowScheduled === true;
+    const enabled = await inspectWickEnablement(dirname(timerPath), allowSchedule ? timerPath : undefined);
+    const pending = !allowSchedule && allowPendingReload === true;
     const serviceInstalled = inspectWickUnitFile(servicePath);
     const timerInstalled = inspectWickUnitFile(timerPath);
+    if ((requireInstalled || enabled) && (!serviceInstalled || !timerInstalled)) {
+      fail(unitDrift, timerPath, "Both managed Wick Daily units must be installed before scheduling.");
+    }
     if (!pending && serviceInstalled !== timerInstalled) {
       fail(unitDrift, timerPath, "Expected the Wick Daily service and timer to be both installed or both absent.");
     }
-    requireDormantWickUnit(await showWickUnit(servicePath, wickServiceName, [...wickServiceProperties, "TriggeredBy"],
-      incomingActivation),
-      servicePath, serviceInstalled, pending, true);
-    requireDormantWickUnit(await showWickUnit(timerPath, wickTimerName, [...wickProperties, "TriggeredBy"],
-      incomingActivation),
-      timerPath, timerInstalled, pending, false);
+    const service = await showWickUnit(servicePath, wickServiceName, [...wickServiceProperties, "TriggeredBy"],
+      allowSchedule ? [...incomingActivation, ...wickScheduleActivation, ...legacyWickScheduleActivation] : incomingActivation);
+    if (!enabled) requireDormantWickUnit(service, servicePath, serviceInstalled, pending, true);
+    const timer = await showWickUnit(timerPath, wickTimerName,
+      ["TriggeredBy", ...wickProperties, ...(allowSchedule ? wickScheduleFields : [])],
+      allowSchedule ? [...incomingActivation.filter((field) => field !== "WantedBy"), ...legacyWickScheduleActivation,
+        "Persistent", "NextElapseUSecRealtime"]
+        : incomingActivation);
+    if (!enabled) requireDormantWickUnit(timer, timerPath, timerInstalled, pending, false);
+    if (!allowSchedule) return;
+    if (timerInstalled) {
+      inspectWickTimerInstall(timerPath);
+      if (timer.get("Triggers") !== wickServiceName || (timer.has("Persistent") && timer.get("Persistent") !== "yes")) {
+        fail(unitDrift, timerPath, "Expected the persistent Wick Daily timer to trigger only the managed Wick Daily service.");
+      }
+      // Requisite is intentionally not a start dependency: it only checks the daemon's state.
+      requireWickScheduleActivation(service, servicePath, true);
+      requireWickScheduleActivation(timer, timerPath);
+    }
+    if (!enabled) return { scheduled: false };
+    requireLoadedUnit(timer, timerPath);
+    requireWickTopology(timer, timerPath, false, true);
+    if (timer.get("UnitFileState") !== "enabled" || timer.get("NeedDaemonReload") !== "no") {
+      fail(unitDrift, timerPath, "Expected the managed Wick Daily timer to be persistently enabled with no pending reload.");
+    }
+    if (timer.get("ActiveState") === "active" && (timer.get("SubState") === "running" ||
+        ["activating", "active", "deactivating"].includes(service.get("ActiveState")))) {
+      fail(unitDrift, timerPath, "Wick Daily may be catching up. Verify the schedule again after the run finishes.");
+    }
+    requireDormantWickUnit(service, servicePath, true, false, true);
+    const nextRun = timer.get("NextElapseUSecRealtime");
+    if (timer.get("ActiveState") !== "active" || timer.get("SubState") !== "waiting" || timer.get("Job") !== "" ||
+        !isFutureWickTimestamp(nextRun)) {
+      fail(unitDrift, timerPath, "Expected the Wick Daily timer to be waiting with no job and a verifiable future run.");
+    }
+    return { scheduled: true, nextRun };
+  }
+
+  async function scheduleWickDaily(target, { runtimeDir } = {}) {
+    const options = { runtimeDir, allowScheduled: true, requireInstalled: true };
+    const before = await inspectWickDailyState(target, options);
+    if (before.scheduled) return before;
+    try {
+      await systemctl(target.timerPath, ["enable", "--now", "--", wickTimerName]);
+      const after = await inspectWickDailyState(target, options);
+      if (after.scheduled) return after;
+      fail(unitDrift, target.timerPath, "The timer did not reach a verified scheduled state.");
+    } catch (error) {
+      const detail = error instanceof PlanError ? ` ${error.message}` : "";
+      const code = error instanceof PlanError ? error.code : unitDrift;
+      fail(code, target.timerPath,
+        `Wick Daily scheduling could not be confirmed and may have partially completed.${detail} Check the state and verify again later.`);
+    }
   }
 
   async function inspectWickSafeDaemon({ unit, unitSource }, expected, runtimeDir) {
@@ -710,7 +832,7 @@ export function createUserServiceRuntime({
   }
 
   return {
-    inspectUserUnit, activateUserUnit, verifyUserUnit, deploymentPins, inspectWickDaily,
+    inspectUserUnit, activateUserUnit, verifyUserUnit, deploymentPins, inspectWickDaily, scheduleWickDaily,
     inspectAbsentUserUnit, startFreshUserUnit, stopFreshUserUnit, reloadAfterFreshRemoval,
   };
 }

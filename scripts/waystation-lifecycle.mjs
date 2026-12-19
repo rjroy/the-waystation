@@ -14,7 +14,7 @@ import { checkWickSurroundings, receiptMatchesWickDaily } from "./waystation-wic
 import {
   activationApproval, cleanAbsolute, fileState, fingerprint, hostSettings, inspectMagazineSocket, inspectPath, inspectPlan, linkState,
   permittedPreviousBackup, PlanError, receiptMatchesHerdr, receiptMatchesUpgrade, retainedApplication, retainedBackup,
-  serviceUpgradeLock, wickReaderPaths,
+  serviceUpgradeLock, wickReaderPaths, wickScheduleOff,
 } from "./waystation-install.mjs";
 
 const drift = "target_drift";
@@ -257,27 +257,32 @@ function herdrStates(transaction, required) {
   return imageStates(transaction.herdr?.changes ?? [], required, readBinary);
 }
 
-function wickStates(transaction, required) {
-  if (!transaction.wickDaily) return [];
-  checkWickSurroundings(transaction);
-  return imageStates(transaction.wickDaily.changes, required, readBinary);
+function wickStates(transaction, required, options) {
+  if (!transaction.wickDaily) return { images: [], enabled: false };
+  const enabled = checkWickSurroundings(transaction, options);
+  return { images: imageStates(transaction.wickDaily.changes, required, readBinary), enabled };
 }
 
-async function inspectWick(runtime, transaction, validate, allowPendingReload = false) {
-  if (!transaction.wickDaily) return;
+function wickRuntimeTarget(runtime, transaction) {
   if (typeof runtime?.inspectWickDaily !== "function") {
     fail("runtime_required", transaction.unit, "Wick Daily requires user-manager inspection.");
   }
   const [servicePath, timerPath] = transaction.wickDaily.changes.map(({ path }) => path);
-  validate();
   // The runtime unit search root is host authority, not a receipt-supplied path.
   const { host, state } = hostSettings(transaction.config);
   if (fingerprint(state) !== transaction.configHash) fail(drift, transaction.config, "Host settings changed.");
-  const options = { runtimeDir: host.service.runtimeDir };
+  return { target: { servicePath, timerPath }, runtimeDir: host.service.runtimeDir };
+}
+
+async function inspectWick(runtime, transaction, validate, allowPendingReload = false) {
+  if (!transaction.wickDaily) return;
+  validate();
+  const { target, runtimeDir } = wickRuntimeTarget(runtime, transaction);
+  const options = { runtimeDir };
   // Only recovery may observe the manager between publication and daemon-reload.
   // The files still have to match one of the two approved images at every path.
   if (allowPendingReload) options.allowPendingReload = true;
-  await runtime.inspectWickDaily({ servicePath, timerPath }, options);
+  await runtime.inspectWickDaily(target, options);
   validate();
 }
 
@@ -466,11 +471,12 @@ function requireApproval(transaction, approve, path) {
   }
 }
 
-function terminalState(transaction, journal, required, herdrRequired = required) {
+function terminalState(transaction, journal, required, { herdrRequired = required, allowScheduled = false } = {}) {
   states(transaction, required);
-  wickStates(transaction, required);
+  const { enabled } = wickStates(transaction, required, { allowScheduled });
   herdrStates(transaction, herdrRequired);
   expectState(journal.path, fileState(journal.path, invalidReceipt), journal.state);
+  return enabled;
 }
 
 function publishHerdr(transaction, journal) {
@@ -530,7 +536,7 @@ async function undo(transaction, journal, runtime, unitName, required) {
   verifyPreviousApplication(transaction.previousApp);
   const existing = states(transaction, required);
   const herdrExisting = herdrStates(transaction, required);
-  const wickExisting = wickStates(transaction, required);
+  const { images: wickExisting } = wickStates(transaction, required);
   mark(journal, "rolling_back");
   restoreClients(transaction, journal, herdrExisting, wickExisting);
   for (let index = existing.length - 1; index >= 0; index--) {
@@ -575,7 +581,7 @@ async function inspectFreshAbsence(runtime, transaction, verify) {
 async function undoFresh(transaction, journal, runtime, required) {
   const existing = states(transaction, required);
   const herdrExisting = herdrStates(transaction, required);
-  const wickExisting = wickStates(transaction, required);
+  const { images: wickExisting } = wickStates(transaction, required);
   const [source, registration, wants] = existing.slice(-3);
   const registered = registration === "after";
   if ((registered && source !== "after") || (wants === "after" && !registered) ||
@@ -586,7 +592,7 @@ async function undoFresh(transaction, journal, runtime, required) {
   const exactImages = () => {
     expectState(transaction.unit, states(transaction, "known"), existing);
     expectState(transaction.herdr?.home ?? transaction.unit, herdrStates(transaction, "known"), herdrExisting);
-    expectState(transaction.unit, wickStates(transaction, "known"), wickExisting);
+    expectState(transaction.unit, wickStates(transaction, "known").images, wickExisting);
     expectState(journal.path, fileState(journal.path, invalidReceipt), journal.state);
   };
   const target = registrationFor(transaction);
@@ -637,6 +643,39 @@ async function appliedJournal(config, receipt, approve) {
   return journal;
 }
 
+// Only completed deployments can have an independent schedule. Neither the
+// enable link nor the manager's next trigger belongs in the activation receipt.
+function appliedState(journal) {
+  const { transaction } = journal.record;
+  const enabled = terminalState(transaction, journal, "after", { allowScheduled: true });
+  verifyArtifact(transaction.artifact);
+  inspectTransactionMagazine(transaction, "after");
+  return enabled;
+}
+
+function checkedSchedule(timerPath, enabled, state) {
+  if (!enabled && state?.scheduled === false) return wickScheduleOff;
+  if (!enabled || state?.scheduled !== true || typeof state.nextRun !== "string" ||
+      !(Date.parse(state.nextRun) > Date.now())) {
+    fail("runtime_unit_drift", timerPath, "Cannot verify Wick Daily enablement and the next scheduled run.");
+  }
+  return { scheduled: true, nextRun: state.nextRun };
+}
+
+async function checkApplied(journal, runtime, { verifyDaemon }) {
+  const { transaction } = journal.record;
+  const enabled = appliedState(journal);
+  if (verifyDaemon) {
+    await runtime.verifyUserUnit({ ...transaction.readiness.after });
+    expectState(transaction.unit, appliedState(journal), enabled);
+  }
+  if (!transaction.wickDaily) return {};
+  const { target, runtimeDir } = wickRuntimeTarget(runtime, transaction);
+  const state = await runtime.inspectWickDaily(target, { runtimeDir, allowScheduled: true });
+  expectState(target.timerPath, appliedState(journal), enabled);
+  return { wickDaily: checkedSchedule(target.timerPath, enabled, state) };
+}
+
 async function repeatUpgrade(artifact, config, receipt, approve, runtime) {
   const journal = await appliedJournal(config, receipt, approve);
   const { transaction } = journal.record;
@@ -644,14 +683,8 @@ async function repeatUpgrade(artifact, config, receipt, approve, runtime) {
     fail("approval_drift", receipt, "The receipt does not match the requested artifact and approval.");
   }
   return underLock(transaction.readiness.after.unitSource, async () => {
-    const validate = () => {
-      verifyArtifact(transaction.artifact);
-      terminalState(transaction, journal, "after");
-      inspectTransactionMagazine(transaction, "after");
-    };
-    validate();
-    await inspectWick(runtime, transaction, validate);
-    return { status: "unchanged", receipt };
+    const status = await checkApplied(journal, runtime, { verifyDaemon: false });
+    return { status: "unchanged", receipt, ...status };
   }, { create: false });
 }
 
@@ -1091,7 +1124,7 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
         swapTarget(transaction, journal, change, "before", "after", readBinary);
       }
       const beforeHerdr = () => {
-        terminalState(transaction, journal, "after", "before");
+        terminalState(transaction, journal, "after", { herdrRequired: "before" });
         verifyArtifact(transaction.artifact);
         inspectTransactionMagazine(transaction, "after");
       };
@@ -1127,7 +1160,7 @@ export async function applyUpgrade({ artifact, config, receipt, approve }, runti
       fail("activation_failed", transaction.unit, "Activation failed and the previous state was restored." + cause);
     }
     if (!fresh && managedRuntime(runtime)) await rotatePredecessor(transaction, journal, runtime);
-    return { status: "applied", receipt };
+    return { status: "applied", receipt, ...(transaction.wickDaily ? { wickDaily: wickScheduleOff } : {}) };
   });
 }
 
@@ -1166,23 +1199,40 @@ export async function rollbackUpgrade({ config, receipt, approve }, runtime) {
   });
 }
 
-export async function verifyUpgrade({ config, receipt, approve }, runtime) {
+async function verifyOrSchedule({ config, receipt, approve }, runtime, scheduling) {
   if (![config, receipt].every(cleanAbsolute)) fail(invalidReceipt, null, "Expected absolute config and receipt paths.");
   if (typeof runtime?.verifyUserUnit !== "function") {
     fail("runtime_required", null, "An explicit service readiness adapter is required.");
   }
   const journal = await appliedJournal(config, receipt, approve);
   const { transaction } = journal.record;
+  if (scheduling && !transaction.wickDaily) {
+    fail("activation_unsupported", receipt, "Scheduling requires an applied Wick Daily installation.");
+  }
   return underLock(transaction.readiness.after.unitSource, async () => {
-    const validate = () => {
-      terminalState(transaction, journal, "after");
-      verifyArtifact(transaction.artifact);
-      inspectTransactionMagazine(transaction, "after");
-    };
-    validate();
-    await runtime.verifyUserUnit({ ...transaction.readiness.after });
-    await inspectWick(runtime, transaction, validate);
-    validate();
-    return { status: "verified", receipt, artifact: transaction.artifact };
+    const status = await checkApplied(journal, runtime, { verifyDaemon: true });
+    if (!scheduling) return { status: "verified", receipt, artifact: transaction.artifact, ...status };
+    if (status.wickDaily.scheduled) return { status: "scheduled", receipt, changed: false, ...status };
+    if (typeof runtime.scheduleWickDaily !== "function") {
+      fail("runtime_required", transaction.unit, "Wick Daily scheduling requires a timer activation adapter.");
+    }
+    // A persistent timer can trigger immediately. Never retry or compensate by
+    // rolling back the verified deployment if the manager cannot confirm it.
+    const { target, runtimeDir } = wickRuntimeTarget(runtime, transaction);
+    const result = await runtime.scheduleWickDaily(target, { runtimeDir });
+    const enabled = appliedState(journal);
+    if (!enabled) fail("runtime_unit_drift", target.timerPath, "The Wick Daily timer was not enabled.");
+    return { status: "scheduled", receipt, changed: true, wickDaily: checkedSchedule(target.timerPath, enabled, result) };
   }, { create: false });
+}
+
+export function verifyUpgrade(options, runtime) {
+  return verifyOrSchedule(options, runtime, false);
+}
+
+export async function scheduleWickDaily(options, runtime) {
+  if (options.consent !== "daily-publication") {
+    fail("usage", null, `Expected --consent daily-publication. ${wickScheduleOff.warning}`);
+  }
+  return verifyOrSchedule(options, runtime, true);
 }
