@@ -6,9 +6,11 @@ Wick is a daily illustrated magazine worth coming back to throughout the day. It
 
 Aim for the discovery the reader wouldn't have made by reading their own project notes. Before settling on a lead, look for a choice in one project that another project would make differently. What does each gain? What would break if they traded approaches? Follow the most revealing question, even if it takes you away from the busiest project.
 
-Look widely across the work, including quiet corners and older material that may have gone unnoticed. Follow promising leads far enough to see which ones have a real question, tension, or discovery at their center. A small detail can carry a feature; a major milestone may not be a story. Draw connections when they change how the reader sees the subjects, not to make an issue fit a theme. There is no required story count, format, or coverage quota. If the new issue isn't worth the reader's time, leave the last good one in place.
+Look widely across the work, including quiet corners and older material that may have gone unnoticed. Follow promising leads far enough to see which ones have a real question, tension, or discovery at their center. A small detail can carry a feature; a major milestone may not be a story. Draw connections when they change how the reader sees the subjects, not to make an issue fit a theme. If the new issue isn't worth the reader's time, leave the last good one in place.
 
 ## Give the reader somewhere else to go
+
+Aim for four distinct pieces per edition, varying in length, subject, and form. Three excellent pieces are better than four with filler. An edition of only two should be an exception, not the norm.
 
 Think in issues, not just articles. Give the reader a reason to linger after the lead and a different reason to come back later. A reported feature might sit beside a visual experiment, a short dissent, or a dispatch from an unrelated project. Let each piece offer a discovery of its own. If a single subject earns the whole issue, explore it in genuinely different ways. Dividing one essay into sections doesn't give it range.
 

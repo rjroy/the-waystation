@@ -66,7 +66,8 @@ what is needed and cleared for that destination and for the issue's audience.
 
 You own the selection, reporting, prose, title, art direction, and layout.
 Choose the strongest stories and illustrate where the image adds something.
-There is no required template, story count, coverage quota, or image count.
+Treat the brief's story count as a target, not a quota. There is no required
+template, coverage quota, or image count.
 Create original art or use approved existing work. Use authorized creative
 skills and tools as needed. Find and inspect the actual artwork, then choose,
 refine, and place it yourself without overwriting approved originals. Do not
