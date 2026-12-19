@@ -223,6 +223,12 @@ Space or Waystation connection is needed to open that local file, even
 when a remote Space is selected. If the browser cannot open it, Herdr
 reports the error instead of switching to the native reader.
 
+To browse past editions on Linux, select the clock button (**Wick archive**)
+beside **Read Wick** in the expanded sidebar. **What’s next?** can stay folded,
+and no Waystation connection is needed. The archive lists dated editions from
+`~/.local/share/wick/editions/`, newest first. Select a date to open that edition
+in your local browser.
+
 On Windows, or when there is no local HTML edition on Linux, the button opens
 or selects a native **Wick Magazine** tab in a ready Space. Opening the tab
 reads the saved issue without calling a model. Choose a story

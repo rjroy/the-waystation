@@ -15,7 +15,7 @@ import { ObservationSidebar } from "./observation-sidebar.js";
 import { Observations } from "./observations.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sectionIcon, sectionTitle, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
-import { WickDetail, WickSidebar } from "./wick-sidebar.js";
+import { WickArchive, WickDetail, WickSidebar } from "./wick-sidebar.js";
 
 const SETTINGS = "Waystation settings";
 const SERVICE_URL = "Waystation service URL";
@@ -314,6 +314,10 @@ export default class SheetSide extends View {
       if (persist) this.serviceSettings = new ServiceSettings(options.overlay, cx);
       return;
     }
+    if (options?.wickArchive === true) {
+      if (persist) this.wickArchive = new WickArchive(options.overlay, cx);
+      return;
+    }
     if (options?.wickDialog === true) {
       if (persist) this.afterPreference(cx, cx => { this.wickDetail = new WickDetail(options, cx); });
       return;
@@ -584,6 +588,7 @@ export default class SheetSide extends View {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     if (this.serviceSettings) return this.serviceSettings.render(t);
+    if (this.wickArchive) return this.wickArchive.render(t);
     if (this.wickDetail) return this.wickDetail.render(t);
     if (this.part === "observations") return this.observations?.render(t) ?? div().size_full();
     const root = layout();
@@ -611,6 +616,7 @@ export default class SheetSide extends View {
     this.observationSidebar?.cancel();
     this.observations?.cancel();
     this.wickSidebar?.cancel();
+    this.wickArchive?.cancel();
     this.wickDetail?.cancel();
   }
 }

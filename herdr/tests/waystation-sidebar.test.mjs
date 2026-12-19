@@ -2359,6 +2359,83 @@ test("the Wick reader control shows an open book and a Read Wick tooltip beside 
   assert.ok(heading && heading !== action, "What's next? keeps its own fold control");
 });
 
+test("the default collapsed wide Linux Wick panel offers the local archive without a service", async () => {
+  const { mod, props } = find(layout, "wick").content;
+  const sidebar = await host({
+    creationProps: props, liveCreations: true, agents: [], terminals: [], spaces: [], machines: [],
+    window: { platform: "linux", active: true, visible: true },
+  }, mod);
+  await sidebar.settle();
+  const panel = sidebar.view.render();
+  const [fold] = elements(panel, node => node.label === "Expand What's next?");
+  assert.ok(fold?.isDisabled, "the default Wick panel is collapsed and cannot expand without a service");
+  assert.ok(text(fold).includes("What's next?"), "the sidebar is wide enough to show the heading text");
+
+  const [archive] = elements(panel, node => node.label?.toLowerCase() === "wick archive");
+  const [reader] = elements(panel, node => node.tip === "Read Wick");
+  assert.ok(archive?.click && archive.tabStop && !archive.isDisabled, "the archive is keyboard-reachable");
+  assert.ok(reader?.click && reader.tabStop && !reader.isDisabled, "Read Wick remains keyboard-reachable");
+  assert.ok(elements(panel, node => node.items.includes(reader) && node.items.includes(archive)).length,
+    "the archive sits beside Read Wick in the collapsed header");
+});
+
+test("the Wick archive lists dated local editions newest first and opens the selected edition", async () => {
+  const expanded = structuredClone(layout);
+  const wick = find(expanded, "wick");
+  wick.size.px = wick.min + 100;
+  const space = nativeSpace("remote/wick", "/fixture/remote", "remote", { active: true });
+  const editionsDir = `${wickReaderHome}/.local/share/wick/editions`;
+  const listings = [];
+  const launches = [];
+  const state = {
+    liveCreations: true, layout: expanded, home: wickReaderHome, agents: [], terminals: [],
+    spaces: [space], machines: [{ name: "remote", layout: "ready" }],
+    exec: async (file, args, options) => {
+      if (file === "/usr/bin/find") {
+        listings.push({ args: [...args], on: options?.on });
+        return { code: 0, stdout: "2026-11-30.html\n2026-12-19.html\n2026-12-01.html\n", stderr: "" };
+      }
+      if (file === "/usr/bin/xdg-open") {
+        launches.push({ args: [...args], on: options?.on });
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      throw new Error(`Unexpected command: ${file}`);
+    },
+  };
+  const sidebar = await host({ ...state, creationProps: wick.content.props }, wick.content.mod);
+  await sidebar.settle();
+  const panel = sidebar.view.render();
+  const [archive] = elements(panel, node => node.label?.toLowerCase() === "wick archive");
+  const [reader] = elements(panel, node => node.tip === "Read Wick");
+  assert.ok(archive?.click && archive.tabStop && !archive.isDisabled, "the archive is keyboard-reachable");
+  assert.ok(reader?.click && reader.tabStop && !reader.isDisabled, "Read Wick remains available");
+  assert.ok(elements(panel, node => node.items.includes(reader) && node.items.includes(archive)).length,
+    "the archive and Read Wick share the section header");
+
+  await clickRow(sidebar, archive);
+  assert.deepEqual(sidebar.calls.map(call => call.command), ["overlay"], "open a picker without navigating the remote Space");
+  const { mod, props } = sidebar.calls[0].args;
+  const picker = await host({ ...state, creationProps: { ...props, overlay: "wick-archive-dialog" } }, mod);
+  await picker.settle();
+  const tree = picker.view.render();
+  assert.equal(listings.length, 1, "read the local archive when opening the picker");
+  const [{ args, on }] = listings;
+  assert.equal(on, null, "list editions on the desktop host");
+  assert.equal(args[0], editionsDir, "keep the editions directory in one argument");
+  for (const [flag, value] of [["-maxdepth", "1"], ["-type", "f"], ["-printf", "%f\n"]]) {
+    assert.ok(args.includes(flag), `expected find's ${flag} option`);
+    assert.equal(args[args.indexOf(flag) + 1], value);
+  }
+  assert.deepEqual(launches, [], "opening the picker does not launch the browser");
+  const day = node => /\b\d{4}-\d{2}-\d{2}\b/u.exec(`${node.label ?? ""} ${text(node)}`)?.[0];
+  const editions = elements(tree, node => node.click && day(node));
+  assert.deepEqual(editions.map(day), ["2026-12-19", "2026-12-01", "2026-11-30"]);
+
+  await clickRow(picker, editions[1]);
+  assert.deepEqual(launches, [{ args: [`${editionsDir}/2026-12-01.html`], on: null }],
+    "selection opens the exact dated file locally, not latest.html");
+});
+
 test("Wick Magazine opens the local latest HTML in one click from a remote space", async t => {
   for (const layout of ["ready", "loading"]) {
     await t.test(layout, async () => {

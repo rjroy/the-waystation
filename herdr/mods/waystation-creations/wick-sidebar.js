@@ -15,6 +15,8 @@ const BLOCK = "wick";
 const TITLE = "What's next?";
 const READER_MOD = "wick-dashboard"; // Keep the installed mod ID for restored tabs.
 const MAGAZINE_TITLE = "Wick Magazine";
+const ARCHIVE_TITLE = "Wick archive";
+const EDITION_NAME_PATTERN = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].html";
 const READER_TAB_TITLE = "Wick";
 const LEGACY_READER_TAB_TITLE = "Wick Dashboard";
 const MAGAZINE_PROBE_WAIT = 1_500;
@@ -66,6 +68,11 @@ async function openLocalMagazine() {
     throw new Error(`Checking for the local Wick edition failed (exit code ${publication.code}).`);
   }
 
+  await openLocalEdition(edition);
+  return true;
+}
+
+async function openLocalEdition(edition) {
   let opener;
   try {
     opener = await exec("/usr/bin/xdg-open", [edition], { on: null });
@@ -75,7 +82,28 @@ async function openLocalMagazine() {
   if (opener.code !== 0) {
     throw new Error(`The desktop opener could not open the local Wick edition (exit code ${opener.code}).`);
   }
-  return true;
+}
+
+function editionDay(name) {
+  if (name.length !== 15 || !/^\d{4}-\d{2}-\d{2}\.html$/u.test(name)) return null;
+  const day = name.slice(0, 10);
+  const date = new Date(`${day}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day ? day : null;
+}
+
+async function listLocalEditions(directory) {
+  let result;
+  try {
+    // Match the entire basename before printing it: a name containing a newline
+    // must not be able to masquerade as a separate dated file in stdout.
+    result = await exec("/usr/bin/find",
+      [directory, "-mindepth", "1", "-maxdepth", "1", "-type", "f",
+        "-name", EDITION_NAME_PATTERN, "-printf", "%f\n"], { on: null });
+  } catch {
+    throw new Error("The local archive listing could not start or did not respond.");
+  }
+  if (result.code !== 0) throw new Error(`The local archive listing failed (exit code ${result.code}).`);
+  return [...new Set(result.stdout.split("\n").map(editionDay).filter(Boolean))].sort().reverse();
 }
 
 function activateMagazine(space, tab) {
@@ -323,6 +351,12 @@ export class WickSidebar {
     });
   }
 
+  openArchive() {
+    if (checking() || this.closed || !active() || !visible() || window()?.platform !== "linux") return;
+    openOverlay({ mod: "waystation-creations", kind: "dialog", modal: true, width: 360, height: 420,
+      props: { wickArchive: true } });
+  }
+
   openNativeMagazine(cx) {
     const space = readySpace();
     if (!space) return false;
@@ -388,7 +422,8 @@ export class WickSidebar {
       .tooltip(enabled ? label : !scope ? "Recommendations aren’t enabled on this device." : "The layout leaves no room for recommendations.")
       .when(!narrow, el => el.child(sectionIcon("compass-star", t.ansi3)).child(sectionTitle(t, TITLE)))
       .child(icon(collapsed ? "chevron-right" : "chevron-down", narrow ? 9 : 11).text_color(t.muted));
-    const magazineEnabled = window()?.platform === "linux" || readySpace() !== null;
+    const linux = window()?.platform === "linux";
+    const magazineEnabled = linux || readySpace() !== null;
     const magazine = button(t, "wick-open-magazine", MAGAZINE_TITLE, cx => this.openMagazine(cx))
       .p(0).w(narrow ? 15 : 26).justify_center()
       .disabled(!magazineEnabled).tab_stop(magazineEnabled)
@@ -396,7 +431,10 @@ export class WickSidebar {
       .child(sectionIcon("book-open", magazineEnabled ? t.foreground : t.muted, narrow ? 13 : 16));
     const panel = v_flex().size_full().min_h(0).bg(t.chrome)
       .child(h_flex().h(PANEL_HEADER).flex_none().px(narrow ? 0 : 8).items_center()
-        .child(header).child(magazine));
+        .child(header).child(magazine)
+        .when(linux && !narrow, el => el.child(
+          button(t, "wick-open-archive", ARCHIVE_TITLE, () => this.openArchive())
+            .p(0).w(26).justify_center().tooltip(ARCHIVE_TITLE).child(icon("clock", 15)))));
     if (collapsed) return panel;
 
     const list = v_flex().id("wick-previews").flex_1().min_h(0)
@@ -426,6 +464,67 @@ export class WickSidebar {
       if (message) list.child(text(t, message, t.muted).px(6).py(3));
     }
     return panel.child(list);
+  }
+}
+
+export class WickArchive {
+  constructor(overlay, cx) {
+    this.overlay = overlay;
+    this.directory = `${home()}/.local/share/wick/editions`;
+    cx.spawn(async cx => {
+      try {
+        this.days = await listLocalEditions(this.directory);
+      } catch (error) {
+        this.loadFailed = true;
+        console.warn(`[Wick archive] ${error.message}`);
+      }
+      if (!this.closed) cx.notify();
+    });
+  }
+
+  open(day, cx) {
+    if (this.closed || this.opening || !this.days?.includes(day)) return;
+    this.opening = true;
+    cx.spawn(async () => {
+      try {
+        await openLocalEdition(`${this.directory}/${day}.html`);
+      } catch (error) {
+        if (!this.closed) reportMagazineFailure(error.message);
+        return;
+      } finally {
+        this.opening = false;
+      }
+      this.dismiss();
+    });
+  }
+
+  dismiss() {
+    if (this.closed) return;
+    this.cancel();
+    if (typeof this.overlay === "string") closeOverlay(this.overlay);
+  }
+
+  cancel() {
+    this.closed = true;
+  }
+
+  render(t) {
+    const header = h_flex().flex_none().items_center().justify_between()
+      .child(div().font_semibold().child(ARCHIVE_TITLE))
+      .child(button(t, "wick-archive-close", "Close", () => this.dismiss()).px(8).child("Close"));
+    const list = v_flex().id("wick-archive-editions").flex_1().min_h(0)
+      .overflow_y_scrollbar().mode("hover").role("scroll_view").accessibility_label("Wick editions");
+    if (this.days?.length) {
+      for (const day of this.days) {
+        list.child(button(t, `wick-edition-${day}`, `Read Wick edition ${day}`, cx => this.open(day, cx)).px(8).child(day));
+      }
+    } else {
+      list.child(text(t, this.loadFailed ? "Could not read the local Wick archive. It may not exist yet." :
+        this.days ? "No local Wick editions have been published yet." : "Loading Wick editions…", t.muted)
+        .whitespace_normal());
+    }
+    return v_flex().size_full().min_h(0).px(16).py(12).gap(8).bg(t.background)
+      .child(header).child(list);
   }
 }
 
