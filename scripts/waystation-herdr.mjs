@@ -13,7 +13,7 @@ function fail(code, path, message) {
   throw new PlanError(code, path, message);
 }
 
-function managedFile(path, profile) {
+export function managedFile(path, profile) {
   const live = profile !== undefined;
   const code = live ? targetError : artifactError;
   const parts = path.slice(1).split("/");

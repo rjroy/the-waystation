@@ -73,7 +73,17 @@
     "bin/waystation-magazine.mjs",
     "docs/wick-editor-assignment.md",
     "docs/wick-editorial-brief.md",
-    "scripts/waystation-nightly.mjs"
+    "scripts/waystation-nightly.mjs",
+    "wick-daily/README.md",
+    "wick-daily/archive.mjs",
+    "wick-daily/editor.mjs",
+    "wick-daily/preview",
+    "wick-daily/preview.json",
+    "wick-daily/publish.mjs",
+    "wick-daily/wick-daily.service",
+    "wick-daily/wick-daily.timer",
+    "wick-daily/wick-reader/main.js",
+    "wick-daily/wick-reader/mod.json"
   ],
   "bin": {
     "waystation": "./bin/waystation.mjs",

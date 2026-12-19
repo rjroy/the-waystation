@@ -39,7 +39,7 @@ test("npm ships the Wick and Magazine runtime without retired Dashboard or daily
     cwd: repo, encoding: "utf8", timeout: 15_000,
     env: { PATH: process.env.PATH, HOME: scratch, XDG_CONFIG_HOME: join(scratch, "config") },
   };
-  const { bin, exports } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
+  const { name: packageName, bin, exports } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
   const plugin = exports?.["."];
   assert.equal(typeof plugin, "string", "Missing shipped OpenCode plugin entrypoint");
   const entrypoints = [plugin, ...["waystation-herdr", "waystation-service", "waystation-magazine"].map((name) => {
@@ -49,12 +49,17 @@ test("npm ships the Wick and Magazine runtime without retired Dashboard or daily
   const graph = JSON.parse(execFileSync(process.execPath, [
     "--experimental-vm-modules", "--input-type=module", "--eval", collectGraph, "--", ...entrypoints,
   ], options));
-  const [pack] = JSON.parse(execFileSync("npm", [
+  const packOutput = JSON.parse(execFileSync("npm", [
     "pack", "--dry-run", "--ignore-scripts", "--json", "--offline",
     "--cache", join(scratch, "npm-cache"),
     "--userconfig", join(scratch, "user-npmrc"),
     "--globalconfig", join(scratch, "global-npmrc"),
   ], options));
+  // npm 11 emits an array; npm 12 keys tarball metadata by package name.
+  const packs = Array.isArray(packOutput) ? packOutput : Object.values(packOutput);
+  assert.equal(packs.length, 1, "npm pack must select exactly one package");
+  const [pack] = packs;
+  assert.equal(pack.name, packageName, "npm pack must select the checkout package");
   const selected = new Set(pack.files.map(({ path }) => path));
   const retired = [
     "src/dashboard-service.mjs",

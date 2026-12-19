@@ -4,7 +4,17 @@ The Waystation is a personal creative engineering environment. The Waystation se
 
 ## Install
 
-OpenCode installs and manages the plugin package itself. Set `WAYSTATION_RELEASE_TAG` to the approved tag for a compatible build before running:
+### Standalone Waystation
+
+Use the [standalone installer](docs/waystation-installer.md) to deploy a versioned Waystation release on Linux. One artifact includes the daemon and CLI, the OpenCode plugin for the TUI, the Herdr layout and mods, and Wick Daily. Both clients use the Waystation daemon. Set `activation.herdr` and `activation.wickDaily` to `true` to install the optional Wick Daily service, timer, and reader with Herdr. Installation does not start Wick Daily or enable its timer.
+
+See the [command reference](docs/waystation-installer.md#command-reference), [host settings](docs/waystation-installer.md#host-settings-reference), and [fresh-host recovery checklist](docs/waystation-installer.md#recover-on-a-fresh-host-without-an-agent).
+
+For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md).
+
+### OpenCode client only
+
+If you already have a Waystation service and only need the OpenCode plugin, let OpenCode install and manage its own client package. This does not install the daemon, Herdr, or Wick Daily. Set `WAYSTATION_RELEASE_TAG` to the approved tag for a compatible build before running:
 
 ```sh
 opencode plugin add "github:rjroy/the-waystation#${WAYSTATION_RELEASE_TAG:?Set the approved release tag}"
@@ -15,10 +25,6 @@ An existing tag does not include later working-tree changes. The [OpenCode setup
 Only the daemon and authority-local commands need store access. On the authority, set `WAYSTATION_STORE` to the absolute store path alongside `WAYSTATION_URL` and leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET` unset. Administration (`waystation init`, `register`, `setup`, and related commands) uses the explicit local store. A URL-only shell cannot run those commands, and explicit `WAYSTATION_MODE=service` blocks them even when a store is set. Application commands use HTTPS only and ignore the store setting. `waystation-migrate` remains a separate local rehearsal command with its own staging safeguards. See [Waystation doctor](docs/waystation-doctor.md) for read-only checks of the local store.
 
 The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
-
-For an operator-managed Linux user service, CLI, OpenCode plugin, and Herdr profile from a versioned artifact, see the [standalone installer](docs/waystation-installer.md).
-
-For the focused CI suite, local artifact build and smoke test, and GitHub publication, see the [release runbook](docs/waystation-release.md).
 
 ## Development
 
@@ -205,7 +211,7 @@ For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in
 
 **The packaged daemon reads saved issues by default.** To publish an authored JSON manuscript without calling a model, [configure the private Magazine socket](docs/waystation-installer.md#optional-local-magazine-publishing) and use `waystation-magazine publish` on the service host. Never forward the socket through ingress.
 
-The [editor assignment](docs/wick-editor-assignment.md) and [editorial brief](docs/wick-editorial-brief.md) describe a separate, standalone HTML edition. The JSON publisher does not accept HTML. The package installs no daily schedule.
+[Wick Daily](wick-daily/README.md) is Waystation's optional scheduled offline HTML edition. It does not use the JSON publisher. Installing it does not start a run or enable the timer. The separate [`schedule` command](docs/waystation-installer.md#schedule-wick-daily) verifies the applied deployment, requires explicit consent to daily publication, and may start a catch-up run immediately.
 
 #### Commissioned Magazine
 

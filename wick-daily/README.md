@@ -1,0 +1,252 @@
+# Wick Daily
+
+Wick Daily is The Waystation's scheduled illustrated HTML magazine. In Herdr, open the palette
+and choose **Wick: Read magazine**. **Read latest** opens the current issue in
+your default browser; **Archive** opens the local editions folder. You can also
+open `~/.local/share/wick/latest.html` or any dated HTML file under
+`~/.local/share/wick/editions/` directly. Reading a saved issue works offline,
+without Waystation. Reopen or reload it to see a new issue.
+
+## How it works
+
+`editor.mjs` gives one Codex agent the whole job: report, write, illustrate,
+design, and inspect an issue at wide and narrow widths. The
+[editorial brief](../docs/wick-editorial-brief.md) holds the standing reader
+preferences, and the [editor assignment](../docs/wick-editor-assignment.md)
+describes the job. The scheduled run's narrower limits take precedence. To
+change the brief, review the change in source and stage the updated package.
+
+The launcher supplies only approved source excerpts and read-only past issues.
+Codex shell tools can write in the dated workspace but have no network access
+and cannot browse projects, the Waystation store, or unrelated home files.
+There is no web research, plugin, or subagent access. The required preview
+server enables and approves only six tools, individually: navigate, resize,
+take a screenshot, snapshot the page, press a key, and close. The launcher
+mounts the `preview` wrapper, its config, and pinned Node read-only. The wrapper
+runs sandboxed Chromium in a separate network namespace, with JavaScript
+disabled and the workspace mounted read-only at `file:///issue/`.
+The wrapper needs no X11, Wayland, or KVM display. It applies a process-local
+timer fix to pinned Playwright MCP 1.64.1: plain Enter waits using a Node timer
+because the page-side timer cannot run with draft JavaScript disabled.
+When updating Playwright, review the fix and rerun the headless preview test.
+
+Publication requires a normal Codex exit, a final report of exactly `READY`
+(ignoring surrounding whitespace), and the inspected `issue.html`. `HOLD`,
+`BLOCKED`, a missing or ambiguous report, or a missing candidate never
+publishes. The launcher rechecks the date, approval, evidence, and continuity.
+`publish.mjs` independently checks the static UTF-8 HTML offline. It requires
+readable text, visible embedded raster art, and exactly one Content Security
+Policy meta tag directly in the head before any CSS or body content:
+
+```html
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+```
+
+After validation, the publisher installs the dated file without overwriting
+an edition and switches `latest.html` atomically. The agent does not publish.
+
+There is at most one assignment per Pacific day and a 60-minute Codex limit.
+It uses `gpt-6.2-sol` with the existing ChatGPT subscription only: no API key,
+paid fallback, or automatic retry. The assignment permits at most four native
+illustration attempts, counting failures, and forbids sending private excerpts
+to the illustration tool. This is an instruction to the agent, not a meter
+on Codex's internal requests. The owner must confirm paid usage and credit
+overages are off; login status cannot verify billing.
+
+## Prepare the host and private inputs
+
+Install Wick Daily through the [standalone Waystation installer](../docs/waystation-installer.md),
+with `activation.herdr: true` and `activation.wickDaily: true` in the
+[host settings](../docs/waystation-installer.md#host-settings-reference).
+One release supplies the Waystation daemon, OpenCode plugin, Herdr
+layout and mods, and Wick Daily. In the same transaction, the installer
+registers the Wick Daily units beside `waystation-service.service` and
+installs the reader in the managed Herdr profile. The units use
+`app/wick-daily/` in the staged release. Do not install a separate Wick
+package, link the units by hand, or copy the reader from another deployment.
+Apply does not generate an issue or enable the timer. After verification,
+the installer's separate [`schedule` command](../docs/waystation-installer.md#schedule-wick-daily)
+can enable the timer with explicit consent to daily publication.
+
+On the Linux service host, prepare these inputs as the Waystation service
+owner, without `sudo`. Keep them outside the staged release and out of source
+control.
+
+1. Provision the pinned tools. Install mise for the service user and put
+   `node@26.14.0` and `npm:playwright@1.64.1` in the standard mise paths:
+
+   ```sh
+   mise install node@26.14.0
+   mise exec node@26.14.0 -- mise install npm:playwright@1.64.1
+   ```
+
+   The launcher and wrapper use `~/.local/share/mise/installs/` regardless
+   of `PATH`. Keep Playwright and `playwright-core` in mise's npm layout
+   under `npm-playwright/1.64.1/node_modules/`. Provide `/usr/bin/codex`
+   (CLI `0.178.0`), `/usr/bin/bwrap`, `/usr/bin/chromium`, Git, and
+   util-linux `flock`. The optional Herdr reader needs `/usr/bin/xdg-open`.
+   The user session must allow unprivileged user and network namespaces and
+   sandboxed Chromium.
+
+   If the service user has not signed in, run `/usr/bin/codex login` as that
+   user and choose ChatGPT sign-in, not an API key. Wick requires a canonical,
+   owner-only, readable and writable `~/.codex/auth.json`. The launcher mounts
+   just that file into a temporary Codex profile so the trusted CLI can
+   refresh it. Agent shell tools are denied both the login mount and the
+   Codex profile. Do not inspect, print, or copy the credentials. Preflight
+   checks the ChatGPT login inside isolation.
+
+2. Create the private state and library paths, or restore them from a private backup:
+
+   ```sh
+   state="$HOME/.local/state/wick-daily"
+   library="$HOME/.local/share/wick"
+   install -d -m 0700 "$state" "$state/workspace" "$library" "$library/editions"
+   ```
+
+   The library and `editions/` must be canonical, writable, owner-private
+   directories, not symlinks. Keep them outside registered source checkouts.
+   A new library starts with a completely empty `editions/` and no
+   `latest.html`. No seeded issue is required. If restoring an archive,
+   `editions/` may contain only nonempty, owner-private `YYYY-MM-DD.html`
+   regular files with no other hard links. `latest.html` must be an
+   owner-controlled relative symlink to the newest edition
+   (`editions/YYYY-MM-DD.html`). Check that the saved issues open offline
+   with their artwork intact. Preserve existing `YYYY-MM-DD.attempt`
+   reservations and private workspaces when restoring state.
+
+3. Install the owner-approved policy at
+   `~/.local/state/wick-daily/sources.json` (mode `0600`). The JSON contains
+   `project` (a registered slug, or `null` for portfolio scope) and `sources`
+   (1 to 64 windows). Each window has a checkout-relative `path` and inclusive
+   `startLine` and `endLine`; for portfolio scope, include the registered
+   `project` on each window. Only the named windows are read, up to 100 lines
+   per window and 96 KiB of serialized evidence per assignment. Review the
+   ranges and their future contents for disclosure to ChatGPT before approving
+   them. Back up the policy privately, never in source control.
+
+   The managed service uses the same private store as the daemon. When
+   restoring onto a different host, check that its registered projects still
+   resolve to the intended checkouts before using the restored policy.
+
+Use the installer's [plan, apply, and verify steps](../docs/waystation-installer.md#activate-and-verify)
+to review and install the units. Keep the timer disabled through verification.
+Do not edit managed units or add timer drop-ins; the installer treats those
+as deployment conflicts. The Herdr reader
+opens files on the host with the local library; it does not serve the archive
+to other hosts.
+
+### Source fixture tests
+
+The tests run from the **Waystation source checkout**, not the installed
+package. They need npm, tar, and writable `/tmp/opencode`. The browser opt-in
+enables the preview and publisher tests with the pinned browser tools.
+
+```sh
+node="$HOME/.local/share/mise/installs/node/26.14.0/bin/node"
+WICK_DAILY_BROWSER=1 "$node" --test tests/wick-daily*.test.mjs
+```
+
+The headless preview uses synthetic local HTML without `DISPLAY` or
+`WAYLAND_DISPLAY`. The tests exercise keyboard navigation and verify that
+draft scripts do not run, both standalone and inside the editor's outer
+sandbox. The publisher test verifies that an empty archive can accept its
+first synthetic issue. No fixture calls Codex or publishes to the live library.
+
+## Authorized first run and schedule
+
+Verify the Waystation deployment through the installer first. Check the
+managed units with `systemctl --user cat wick-daily.service wick-daily.timer`.
+Confirm the source policy and the paid-usage settings before authorizing a
+run. The editor's `--check` mode checks inputs and isolated login on a date
+later than the archive head, if any. It does not reserve a date, test the
+browser, generate an issue, or publish.
+
+If you want a supervised trial before scheduling, get explicit authorization
+to generate **and publish** on an unused Pacific date later than the archive
+head, if any. Starting the service may publish immediately after validation;
+it is not draft-only.
+Check the journal for `published issue.html`, not just a zero exit status.
+Review the work and source references privately, confirm the agent inspected
+the actual draft, and open the resulting issue offline with art intact. If you
+installed the Herdr reader, verify **Read latest** and **Archive**, including
+any preserved editions. Rehearse recovery from saved work without restarting
+generation.
+
+```sh
+systemctl --user start wick-daily.service
+journalctl --user -u wick-daily.service -n 50
+readlink "$HOME/.local/share/wick/latest.html"
+```
+
+After reviewing verification and separately approving daily publication, run
+the installer's `schedule` command from the trusted installer checkout. Use
+the original host config, completed apply receipt, and approved plan digest.
+The command rechecks readiness. The timer can catch up immediately, so consent
+must cover possible publication now as well as future runs.
+
+```sh
+node scripts/waystation-install.mjs schedule \
+  --config "$host" --receipt "$receipt" --approve "$digest" \
+  --consent daily-publication
+node scripts/waystation-install.mjs verify \
+  --config "$host" --receipt "$receipt" --approve "$digest"
+```
+
+There is no prompt. When the timer is enabled and waiting, `verify` reports
+`wickDaily.scheduled: true` and the future `wickDaily.nextRun` from systemd.
+When it is cleanly disabled, `verify` reports `scheduled: false` with an
+`enableCommand` and `warning`, but no `nextRun`. If a catch-up run is active,
+scheduling or verification can report an error even though the timer is
+enabled. Check the journal and verify again after the run finishes instead
+of retrying scheduling. Use the journal to confirm any resulting publication.
+
+## Pause for maintenance
+
+The timer runs at **05:00 Pacific** (`America/Los_Angeles`, including
+daylight saving). `Persistent=true` can trigger a catch-up immediately when
+the user manager or timer comes back. A catch-up uses today's Pacific date, not a
+backfill of missed editions. An existing date reservation prevents another
+assignment. Before planning or applying a new upgrade, rolling back, or doing
+other maintenance that changes the managed deployment, disable and stop the
+timer and inspect both units. There is no installer command to pause it.
+
+```sh
+systemctl --user disable --now wick-daily.timer
+systemctl --user show --all \
+  --property=ActiveState,SubState,UnitFileState,Job,NeedDaemonReload,DropInPaths \
+  wick-daily.service wick-daily.timer
+```
+
+Disabling the timer does not stop an active editor. Wait for it to finish,
+or stop `wick-daily.service` deliberately and keep its private workspace and
+reservation. Before continuing, both units must show `inactive` and `dead`
+with no queued job, no pending daemon reload, and no drop-ins. The installed
+timer must show `disabled` and the service `static`. The installer also
+rejects stray persistent or runtime enablement and foreign dependencies that
+could start either unit. If the service is
+`failed`, inspect its journal before clearing the failure with
+`systemctl --user reset-failed wick-daily.service`. Leave the timer disabled
+until maintenance is complete and scheduling is approved again. A normal
+`verify` or unchanged reapply of the same deployment does not require pausing
+a timer that is enabled and waiting for its next run.
+
+## Logs and recovery
+
+For a hold, failure, or interruption, start with the user journal command
+above. Any last good edition stays available. After reservation,
+`~/.local/state/wick-daily/workspace/YYYY-MM-DD/` is the recovery location:
+`editor.log` records stages and outcomes; `agent-report.txt`, when present,
+holds the agent's final response. Look for the editor's checks or reasons for
+holding in its private notes, not in the status word. Drafts, artwork (including
+`generated_images/`), `approved-evidence.json`, and any candidate stay there.
+Treat all of it as private, including backups; keep directories owner-only
+(`0700`) and private files at `0600`. Do not paste source excerpts, credentials,
+or the agent report into shared logs.
+
+Never delete `~/.local/state/wick-daily/YYYY-MM-DD.attempt` to retry. There is
+no automatic resume or standalone publisher command. Fix preflight failures
+before an authorized start. If the date was already reserved, continue
+manually from saved drafts and art only with authorization, recheck evidence
+and the rendered issue, and do not copy a draft over `latest.html` to bypass
+publication checks.

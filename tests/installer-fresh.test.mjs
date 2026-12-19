@@ -9,9 +9,11 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import jsonc from "jsonc-parser";
+import { assertWickInstalled, assertWickRemoved, wickPaths, writeWickPayload } from "./installer-wick-fixtures.mjs";
 
 const installer = new URL("../scripts/waystation-install.mjs", import.meta.url);
 const unitName = "waystation-service.service";
+const nextWickRun = "2099-12-16T13:00:00.000Z";
 const secret = "fixture-only-existing-opencode-auth";
 const desktopClient = { url: "https://waystation.fixture.invalid:8443", project: "fixture" };
 const originalJsonc = `{
@@ -66,7 +68,9 @@ writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }
 }
 
-function fixture(t, { existingConfig = false, herdr = false, backup = false, waystationService = desktopClient } = {}) {
+function fixture(t, {
+  existingConfig = false, herdr = false, backup = false, wickDaily = false, waystationService = desktopClient,
+} = {}) {
   const dir = mkdtempSync("/tmp/opencode/ws-fresh-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
@@ -85,7 +89,7 @@ function fixture(t, { existingConfig = false, herdr = false, backup = false, way
     unit: join(configHome, "systemd/user", unitName),
     unitSource: join(home, ".dotfiles/services", unitName),
     node: process.execPath, runtimeDir,
-    store: join(home, ".local/share/waystation/checkout/data"),
+    store: join(home, wickDaily ? "custom-authority/data" : ".local/share/waystation/checkout/data"),
     socket: join(runtimeDir, "waystation/service.sock"), ingress: "local",
   };
   const wants = join(dirname(service.unit), "default.target.wants", unitName);
@@ -96,9 +100,11 @@ function fixture(t, { existingConfig = false, herdr = false, backup = false, way
   mkdirSync(dirname(service.socket), { recursive: true, mode: 0o700 });
   symlinkSync("/usr/bin/flock", join(binPath, "flock"));
   writeArtifact(artifact, marker);
+  if (wickDaily) writeWickPayload(write, app, marker);
   write(config, JSON.stringify({
     appDir: null, openCodeConfig, herdrHome,
-    activation: { cli, ...(herdr ? { herdr } : {}), ...(backup ? { backupCli } : {}) }, service,
+    activation: { cli, ...(herdr ? { herdr } : {}), ...(backup ? { backupCli } : {}),
+      ...(wickDaily ? { wickDaily } : {}) }, service,
     ...(waystationService === null ? {} : { waystationService }),
   }));
   if (existingConfig) write(openCodeConfig, originalJsonc);
@@ -149,25 +155,57 @@ function plan(f) {
   return body.activation;
 }
 
-function command(f, name, approve, { managerDrift = false, readinessFailure = false, crash = false } = {}) {
+function command(f, name, approve, {
+  managerDrift = false, readinessFailure = false, crash = false, unsafeWick = false,
+  consent, inactiveDeployment = false,
+} = {}) {
   const argv = [name, "--config", f.config, "--receipt", f.receipt, "--approve", approve];
   if (name === "apply") argv.push("--artifact", f.artifact);
+  if (consent !== undefined) argv.push("--consent", consent);
   return run(f, ["--input-type=module", "-"], `
     import assert from "node:assert/strict";
-    import { lstatSync, readlinkSync } from "node:fs";
+    import { lstatSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
+    import { dirname } from "node:path";
     import { runInstaller } from ${JSON.stringify(installer.href)};
     const calls = [];
     const unit = ${JSON.stringify(f.service.unit)};
     const source = ${JSON.stringify(f.service.unitSource)};
     const wants = ${JSON.stringify(f.wants)};
     const layout = ${JSON.stringify(join(f.herdrHome, "layouts/waystation.json"))};
+    const wickTarget = ${JSON.stringify({ servicePath: wickPaths(f).unit, timerPath: wickPaths(f).timer })};
+    const wickWants = ${JSON.stringify(wickTimerLink(f))};
+    const runtimeDir = ${JSON.stringify(f.service.runtimeDir)};
+    const scheduled = { scheduled: true, nextRun: ${JSON.stringify(nextWickRun)} };
     const absent = (path) => !lstatSync(path, { throwIfNoEntry: false });
+    let deploymentVerified = false;
     const runtime = {
       async inspectAbsentUserUnit(target) {
         calls.push(["absent", target]);
         assert.equal(absent(unit), true);
         assert.equal(absent(source), !target.allowExistingSource);
         if (${managerDrift}) throw Object.assign(new Error("fixture: manager drift"), { code: "runtime_unit_drift", path: unit });
+      },
+      async inspectWickDaily(target, options) {
+        calls.push(["inspect-wick-daily", target, options]);
+        assert.deepEqual(target, wickTarget);
+        assert.equal(options.runtimeDir, runtimeDir);
+        if (${unsafeWick}) throw Object.assign(new Error("fixture: Wick timer active"),
+          { code: "runtime_unit_drift", path: target.timerPath });
+        if (absent(wickWants)) return { scheduled: false };
+        const enabled = lstatSync(wickWants).isSymbolicLink() &&
+          [target.timerPath, "../wick-daily.timer"].includes(readlinkSync(wickWants));
+        if (!options.allowScheduled || !enabled) throw Object.assign(new Error("fixture: unexpected Wick enable link"),
+          { code: "runtime_unit_drift", path: wickWants });
+        return scheduled;
+      },
+      async scheduleWickDaily(target, options) {
+        calls.push(["schedule-wick-daily", target, options]);
+        assert.deepEqual(target, wickTarget);
+        assert.equal(options.runtimeDir, runtimeDir);
+        assert.ok(deploymentVerified, "verify the deployed Waystation service before scheduling Wick");
+        mkdirSync(dirname(wickWants), { recursive: true, mode: 0o700 });
+        symlinkSync(target.timerPath, wickWants);
+        return scheduled;
       },
       async startFreshUserUnit(target) {
         calls.push(["start", target, absent(layout)]);
@@ -176,7 +214,12 @@ function command(f, name, approve, { managerDrift = false, readinessFailure = fa
         if (${crash}) process.kill(process.pid, "SIGKILL");
         if (${readinessFailure}) throw new Error("fixture: new service did not become ready");
       },
-      async verifyUserUnit(target) { calls.push(["verify", target]); },
+      async verifyUserUnit(target) {
+        calls.push(["verify", target]);
+        if (${inactiveDeployment}) throw Object.assign(new Error("fixture: deployed Waystation service is inactive"),
+          { code: "runtime_unit_drift", path: unit });
+        deploymentVerified = true;
+      },
       async stopFreshUserUnit(target) {
         calls.push(["stop", target]);
         assert.equal(readlinkSync(unit), source);
@@ -195,6 +238,10 @@ function command(f, name, approve, { managerDrift = false, readinessFailure = fa
       process.exitCode = 1;
     }
   `, crash ? "SIGKILL" : null);
+}
+
+function wickTimerLink(f) {
+  return join(dirname(f.service.unit), "timers.target.wants/wick-daily.timer");
 }
 
 function assertUnmanaged(f) {
@@ -276,6 +323,216 @@ for (const existingConfig of [false, true]) {
     }
   });
 }
+
+test("fresh Wick Daily is installed and removed by the approved Waystation lifecycle without scheduling", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const activation = plan(f);
+  const { unit, timer, reader } = wickPaths(f);
+  for (const path of [unit, timer, join(reader, "mod.json")]) {
+    assert.ok(JSON.stringify(activation).includes(path), `preview must identify ${path}`);
+  }
+  const approve = activation.digest;
+  const applied = command(f, "apply", approve);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assert.ok(applied.body.calls.some(([op]) => op === "inspect-wick-daily"));
+  assert.deepEqual(applied.body.calls.filter(([op]) => op === "start"), [["start", expectedTarget(f), true]]);
+  assertWickInstalled(f, f.app);
+  assertUnmanaged(f);
+  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).phase, "applied");
+
+  const installed = snapshot(f.dir);
+  const verified = command(f, "verify", approve);
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.deepEqual(snapshot(f.dir), installed, "verify must not write");
+
+  const rolledBack = command(f, "rollback", approve);
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assert.deepEqual(rolledBack.body.calls.filter(([op]) => op === "stop"), [["stop", expectedTarget(f)]]);
+  assertWickRemoved(f);
+  assertRemoved(f);
+});
+
+test("explicit consent schedules an applied Wick Daily deployment without changing its approval", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const { digest } = plan(f);
+  const { unit, timer } = wickPaths(f);
+  const timerLink = wickTimerLink(f);
+  const consent = "daily-publication";
+  const applied = command(f, "apply", digest);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  assertWickInstalled(f, f.app);
+
+  const off = command(f, "verify", digest);
+  assert.equal(off.status, 0, JSON.stringify(off.body.error));
+  assert.equal(off.body.result.status, "verified");
+  assert.equal(off.body.result.wickDaily.scheduled, false);
+  const { enableCommand } = off.body.result.wickDaily;
+  assert.match(enableCommand, /\bschedule\b/);
+  assert.match(enableCommand, /--consent daily-publication\b/);
+  for (const flag of ["--config", "--receipt", "--approve"]) assert.ok(enableCommand.includes(`${flag} `));
+  assert.ok(!enableCommand.includes(f.dir), "show placeholder paths, not fixture-private arguments");
+
+  const scheduled = command(f, "schedule", digest, { consent });
+  assert.equal(scheduled.status, 0, JSON.stringify(scheduled.body.error));
+  assert.equal(scheduled.body.result.status, "scheduled");
+  assert.equal(scheduled.body.result.wickDaily.scheduled, true);
+  assert.equal(scheduled.body.result.wickDaily.nextRun, nextWickRun);
+  assert.ok(Date.parse(scheduled.body.result.wickDaily.nextRun) > Date.now());
+  assert.deepEqual(scheduled.body.calls.filter(([op]) => op === "schedule-wick-daily"), [
+    ["schedule-wick-daily", { servicePath: unit, timerPath: timer }, { runtimeDir: f.service.runtimeDir }],
+  ]);
+  assert.ok(!scheduled.body.calls.some(([op]) => op === "start" || op === "stop"));
+  assert.equal(readlinkSync(timerLink), timer);
+  assertUnmanaged(f);
+
+  const enabled = snapshot(f.dir);
+  const verified = command(f, "verify", digest);
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.equal(verified.body.result.wickDaily.scheduled, true);
+  assert.equal(verified.body.result.wickDaily.nextRun, nextWickRun);
+  assert.deepEqual(snapshot(f.dir), enabled, "scheduled verify must not write");
+
+  unlinkSync(timerLink);
+  symlinkSync("../wick-daily.timer", timerLink);
+  const relativeLink = snapshot(f.dir);
+  const repeated = command(f, "apply", digest);
+  assert.equal(repeated.status, 0, JSON.stringify(repeated.body.error));
+  assert.equal(repeated.body.result.status, "unchanged");
+  assert.ok(!repeated.body.calls.some(([op]) => op === "schedule-wick-daily" || op === "start" || op === "stop"));
+  assert.deepEqual(snapshot(f.dir), relativeLink, "reapply must leave the exact managed enable link alone");
+
+  const blocked = command(f, "rollback", digest);
+  assert.equal(blocked.status, 1);
+  assert.ok(!blocked.body.calls.some(([op]) => op === "schedule-wick-daily" || op === "stop"));
+  assert.deepEqual(snapshot(f.dir), relativeLink, "rollback must refuse an enabled timer without undoing anything");
+
+  unlinkSync(timerLink);
+  const rolledBack = command(f, "rollback", digest);
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.body.error));
+  assertWickRemoved(f);
+  assertRemoved(f);
+});
+
+test("scheduling refuses missing consent, inactive deployment, and changed Wick targets", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const { digest } = plan(f);
+  const consent = "daily-publication";
+  function refuse(options, approve = digest) {
+    const before = snapshot(f.dir);
+    const result = command(f, "schedule", approve, options);
+    assert.equal(result.status, 1, JSON.stringify(result.body));
+    assert.ok(!result.body.calls.some(([op]) => op === "schedule-wick-daily" || op === "start" || op === "stop"));
+    assert.deepEqual(snapshot(f.dir), before);
+    return result.body.calls;
+  }
+
+  refuse({ consent }); // No applied receipt.
+  const applied = command(f, "apply", digest);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  refuse({});
+  refuse({ consent: "yes" });
+  refuse({ consent }, `${digest[0] === "0" ? "1" : "0"}${digest.slice(1)}`);
+  assert.ok(refuse({ consent, inactiveDeployment: true }).some(([op]) => op === "verify"),
+    "the manager must verify that the deployment is active before scheduling");
+  assertWickInstalled(f, f.app);
+
+  const { timer } = wickPaths(f);
+  const timerLink = wickTimerLink(f);
+  mkdirSync(dirname(timerLink), { mode: 0o700 });
+  symlinkSync("../foreign.timer", timerLink);
+  refuse({ consent });
+  const collided = snapshot(f.dir);
+  for (const name of ["verify", "apply"]) {
+    const result = command(f, name, digest);
+    assert.equal(result.status, 1, JSON.stringify(result.body));
+    assert.deepEqual(snapshot(f.dir), collided, `${name} must refuse a foreign enable link without writes`);
+  }
+  unlinkSync(timerLink);
+
+  write(timer, "[Timer]\nOnCalendar=hourly\n");
+  refuse({ consent });
+  assertUnmanaged(f);
+});
+
+test("an incomplete Wick Daily receipt cannot authorize scheduling", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const { digest } = plan(f);
+  command(f, "apply", digest, { crash: true });
+  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).phase, "applying");
+  const before = snapshot(f.dir);
+  const blocked = command(f, "schedule", digest, { consent: "daily-publication" });
+  assert.equal(blocked.status, 1, JSON.stringify(blocked.body));
+  assert.ok(!blocked.body.calls.some(([op]) => op === "schedule-wick-daily" || op === "start" || op === "stop"));
+  assert.deepEqual(snapshot(f.dir), before);
+  assertUnmanaged(f);
+});
+
+test("a valid applied approval without Wick Daily cannot authorize scheduling", (t) => {
+  const f = fixture(t);
+  const { digest } = plan(f);
+  const applied = command(f, "apply", digest);
+  assert.equal(applied.status, 0, JSON.stringify(applied.body.error));
+  const before = snapshot(f.dir);
+  const verified = command(f, "verify", digest);
+  assert.equal(verified.status, 0, JSON.stringify(verified.body.error));
+  assert.equal(verified.body.result.status, "verified");
+  assert.equal(verified.body.result.wickDaily, undefined);
+  const blocked = command(f, "schedule", digest, { consent: "daily-publication" });
+  assert.equal(blocked.status, 1, JSON.stringify(blocked.body));
+  assert.ok(!blocked.body.calls.some(([op]) => op === "schedule-wick-daily"));
+  assert.deepEqual(snapshot(f.dir), before);
+  assertUnmanaged(f);
+});
+
+test("fresh Wick Daily refuses an earlier approval and a foreign timer without writes", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const optedIn = readFileSync(f.config);
+  const baseline = JSON.parse(optedIn);
+  delete baseline.activation.wickDaily;
+  write(f.config, JSON.stringify(baseline));
+  const { digest: unapproved } = plan(f);
+  write(f.config, optedIn);
+  const { digest: approve } = plan(f);
+  assert.notEqual(approve, unapproved, "approval must bind the Wick Daily opt-in");
+  const absent = snapshot(f.dir);
+  const stale = command(f, "apply", unapproved);
+  assert.equal(stale.status, 1);
+  assert.equal(stale.body.error.code, "approval_drift");
+  assert.deepEqual(stale.body.calls, []);
+  assert.deepEqual(snapshot(f.dir), absent, "unapproved Wick Daily must not change the host");
+
+  const { timer } = wickPaths(f);
+  write(timer, "[Timer]\nOnCalendar=daily\n");
+  const collided = snapshot(f.dir);
+  const preview = run(f, [fileURLToPath(installer), "plan", "--config", f.config, "--artifact", f.artifact]);
+  assert.equal(preview.status, 1);
+  assert.ok(preview.body.errors?.some(({ code, path }) => code === "target_drift" && path === timer),
+    JSON.stringify(preview.body.errors));
+  assert.equal(command(f, "apply", approve).status, 1);
+  assert.deepEqual(snapshot(f.dir), collided, "neither preview nor apply may replace the foreign timer");
+});
+
+test("fresh Wick Daily refuses an active timer before writes and compensates a Waystation readiness failure", (t) => {
+  const f = fixture(t, { herdr: true, wickDaily: true });
+  const { digest } = plan(f);
+  const before = snapshot(f.dir);
+  const blocked = command(f, "apply", digest, { unsafeWick: true });
+  assert.equal(blocked.status, 1);
+  assert.deepEqual(blocked.body.error, { code: "runtime_unit_drift", path: wickPaths(f).timer });
+  assert.ok(blocked.body.calls.some(([op]) => op === "inspect-wick-daily"));
+  assert.ok(!blocked.body.calls.some(([op]) => op === "start"));
+  assert.deepEqual(snapshot(f.dir), before, "unsafe manager state must block before writes");
+
+  const failed = command(f, "apply", digest, { readinessFailure: true });
+  assert.equal(failed.status, 1);
+  assert.equal(failed.body.error.code, "activation_failed");
+  assertWickRemoved(f);
+  assertRemoved(f);
+  assert.equal(lstatSync(f.openCodeConfig, { throwIfNoEntry: false }), undefined);
+  assert.equal(lstatSync(join(f.herdrHome, "layouts/waystation.json"), { throwIfNoEntry: false }), undefined);
+});
 
 test("fresh install tolerates an absent legacy backup target without creating a launcher", (t) => {
   const f = fixture(t, { backup: true, waystationService: null });

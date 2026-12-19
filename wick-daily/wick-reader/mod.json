@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Wick Magazine",
+  "overlay": { "kind": "dialog", "width": 360, "height": 144 },
+  "palette": [
+    {
+      "title": "Wick: Read magazine",
+      "command": "mod.open",
+      "args": { "name": "wick-reader" },
+      "words": "latest archive editions"
+    }
+  ]
+}
