@@ -255,18 +255,22 @@ function squareSvg(source) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 ${viewport.join(" ")}" preserveAspectRatio="xMidYMid meet">${artwork}</svg>`;
 }
 
-export async function loadProjectIcon(folder, machine, current) {
+export async function readProjectIcon(folder, machine) {
   const iconFile = /^[A-Za-z]:[\\/]/.test(folder)
     ? `${folder.replace(/[\\/]+$/, "")}\\.waystation\\icon.svg`
     : `${folder.replace(/\/+$/, "")}/.waystation/icon.svg`;
   const source = await readTextFile(iconFile, { on: machine });
-  if (!current() || source === null) return { path: null };
+  if (source === null) return {};
   const artwork = squareSvg(source);
-  if (!artwork) return { path: null, problem: "unsupported or invalid SVG" };
+  if (!artwork) return { problem: "unsupported or invalid SVG" };
   // GPUI loads only profile-relative assets and caches by path. Never hand it
   // a checkout path that could change after validation.
   const digest = createHash("sha256").update(artwork).digest("hex");
-  const path = projectIconAsset(digest);
+  return { candidate: { artwork, path: projectIconAsset(digest) } };
+}
+
+export async function stageProjectIcon({ artwork, path }, current) {
+  if (!current()) return { path: null };
   const target = `${appHome().replace(/[\\/]+$/, "")}/${path}`;
   const staged = await readTextFile(target);
   if (!current()) return { path: null };

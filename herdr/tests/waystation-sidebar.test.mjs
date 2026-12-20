@@ -4342,6 +4342,7 @@ const orchardIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="
 async function projectMarkHost(readIcon, spaceMarks, {
   failStage = () => false, checkout = repo, startsOpen = true, currentProject = () => checkout.project,
   identifyError = () => null, remote, known, rememberCheckout, onMachineList, shared = {},
+  resolveCheckout = () => serviceResult({ ...checkout, machine: remote?.name ?? null }),
 } = {}) {
   const reads = [];
   const writes = [];
@@ -4359,7 +4360,7 @@ async function projectMarkHost(readIcon, spaceMarks, {
         : serviceResult({ project: currentProject(), root: repo.folder });
     },
     initialSpaces: startsOpen ? [nativeSpace("marked-id", checkout.folder, machine, { name: "Shell identity" })] : [],
-    resolveCheckout: () => serviceResult({ ...checkout, machine }),
+    resolveCheckout,
     shared: Object.assign(shared, { "space.colors": { "marked-id": "ansi5" } }),
     layoutOptions: spaceMarks === undefined ? {} : { space_marks: spaceMarks },
     readTextFile(path, options) {
@@ -4409,6 +4410,118 @@ function stagedMark(h, row) {
   assert.ok(content, "the rendered asset contains the bytes staged in the profile");
   return { path, content };
 }
+
+function checkoutIdentifications(h, checkout) {
+  return operationCalls(h, "creation.identify").map(call => call.params)
+    .filter(({ folder, systemId }) => folder === checkout.folder && systemId === checkout.systemId);
+}
+
+test("Creations shares checkout identification for Open icons and avoids idle identify churn", async t => {
+  for (const startsOpen of [true, false]) {
+    await t.test(startsOpen ? "Open checkout" : "Closed checkout", async () => {
+      const h = await projectMarkHost(() => orchardIcon, "icon", { startsOpen });
+      const row = startsOpen ? markedOpenRow : tree => closedProjectRow(tree, repo);
+      const target = { folder: repo.folder, machine: null, systemId: repo.systemId };
+      const original = stagedMark(h, row(await visit(h, 2)));
+      if (startsOpen) assert.match(row(h.view.render()).label ?? "", /\borchard\b/, "discovery links the Open Space");
+      assert.deepEqual(checkoutIdentifications(h, repo), [target],
+        "loading the icon and identifying an Open directory must not issue separate requests");
+
+      const lists = operationCalls(h, "creation.list").length;
+      const reads = h.reads.length;
+      const idle = await visit(h, 33);
+      assert.ok(operationCalls(h, "creation.list").length > lists, "the unchanged inventory was polled");
+      assert.ok(h.reads.length > reads, "the icon file is still checked on its normal cadence");
+      assert.equal(stagedMark(h, row(idle)).path, original.path);
+      assert.deepEqual(checkoutIdentifications(h, repo), [target],
+        "the first 30-second refresh does not need another identity check");
+
+      await visit(h, 30);
+      assert.deepEqual(checkoutIdentifications(h, repo), [target, target],
+        "reconciliation eventually rechecks identity once, not once per consumer");
+    });
+  }
+});
+
+test("Creations invalidates shared checkout identification when history removes an Open mapping", async () => {
+  const checkout = { ...repo, project: "mill" };
+  const known = [repo];
+  let project = repo.project;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    known: () => known,
+    currentProject: () => project,
+    rememberCheckout: () => {
+      known.push(checkout);
+      return serviceResult(checkout);
+    },
+  });
+  const initial = await visit(h, 2);
+  stagedMark(h, markedOpenRow(initial));
+  assert.match(markedOpenRow(initial).label ?? "", /\borchard\b/);
+  const from = h.invocations.length;
+  known.length = 0;
+  project = checkout.project;
+
+  const updated = await visit(h, 32);
+  const requests = h.invocations.slice(from).filter(call => call.params.folder === repo.folder);
+  assert.deepEqual(requests.slice(0, 2).map(call => call.operation), ["creation.identify", "creation.remember"],
+    "the first inventory poll invalidates fresh proof before remembering the replacement");
+  assert.match(markedOpenRow(updated).label ?? "", /\bmill\b/);
+  assert.deepEqual(actionableRows(updated, repo.project), [], "the removed mapping does not survive as a Closed action");
+});
+
+test("Creations re-identifies a directory after the last Space closes and a replacement opens", async () => {
+  const checkout = { ...repo, project: "mill" };
+  const known = [repo];
+  let project = repo.project;
+  const h = await projectMarkHost(() => orchardIcon, "icon", {
+    known: () => known,
+    currentProject: () => project,
+    rememberCheckout: () => {
+      known.push(checkout);
+      return serviceResult(checkout);
+    },
+  });
+  const initial = await visit(h, 2);
+  stagedMark(h, markedOpenRow(initial));
+  assert.match(markedOpenRow(initial).label ?? "", /\borchard\b/);
+
+  h.state.spaces = h.state.spaces.filter(space => space.id !== "marked-id");
+  closedProjectRow(await visit(h, 1), repo); // Let discovery observe the directory with no Open Spaces.
+
+  const from = h.invocations.length;
+  project = checkout.project;
+  h.state.spaces.push(nativeSpace("replacement-id", checkout.folder, null, { name: "Replacement shell" }));
+  const updated = await visit(h, 2);
+  const requests = h.invocations.slice(from).filter(call => call.params.folder === checkout.folder);
+  assert.deepEqual(requests.slice(0, 2).map(call => call.operation), ["creation.identify", "creation.remember"],
+    "opening after a gap needs fresh identification before remembering the new project, even before expiry");
+  const [replacement] = actionableRows(updated, "Replacement shell").filter(row => row.down.right);
+  assert.match(replacement?.label ?? "", /\bmill\b/, "the replacement Space shows the current project");
+  closedProjectRow(updated, repo);
+});
+
+test("Creations actions resolve fresh despite cached checkout identification", async t => {
+  for (const startsOpen of [true, false]) {
+    await t.test(startsOpen ? "select a linked Open Space" : "reopen a Closed checkout", async () => {
+      const remote = { id: "orchard-core", name: "remote-studio", state: "connected", temporary: false };
+      const checkout = { ...repo, systemId: remote.id };
+      const h = await projectMarkHost(() => orchardIcon, "icon", {
+        remote, checkout, startsOpen,
+        resolveCheckout: () => serviceError("checkout_changed", "The checkout changed after the last proof."),
+      });
+      const tree = await visit(h, 2);
+      const row = startsOpen ? markedOpenRow(tree) : closedProjectRow(tree, checkout);
+      stagedMark(h, row);
+      assert.match(row.label ?? "", /\borchard\b/, "the action belongs to the verified project");
+      assert.ok(checkoutIdentifications(h, checkout).length, "there is fresh background identity to bypass");
+
+      await clickRow(h, row);
+      assert.deepEqual(operationCalls(h, "creation.resolve").map(call => call.params), [checkout]);
+      assert.deepEqual(h.calls, [], "neither select nor open when fresh action verification rejects the checkout");
+    });
+  }
+});
 
 async function holdNextIconRead(h, entered) {
   // Inventory and icon polling have separate timers. Step through the next
@@ -4789,14 +4902,39 @@ test("Space marks clears a Closed icon when the saved folder belongs to a differ
   let project = repo.project;
   const h = await projectMarkHost(() => project === repo.project ? orchardIcon
     : orchardIcon.replace("#d16c31", "#121212"), "icon", { startsOpen: false, currentProject: () => project });
-  stagedMark(h, orchardRow(await visit(h, 2)));
+  const original = stagedMark(h, orchardRow(await visit(h, 2)));
 
   project = "mill";
-  await h.tick(60_000);
+  const early = orchardRow(await visit(h, 33));
+  assert.equal(h.writes.length, 1, "the 30-second icon refresh must not stage mill's SVG using orchard's cached proof");
+  assert.ok(iconPaths(early).every(path => path === original.path),
+    "before reconciliation the Closed orchard row may keep its old icon, but may not show mill's artwork");
+
+  await h.tick(27_000);
   const row = orchardRow(await visit(h, 2));
   assert.equal(markImages(row).length, 0, "history cannot lend its project label to the new repository's artwork");
   assert.equal(h.writes.length, 1, "the now-unmatched repository artwork was not staged");
   assert.ok(glyphFill(row, "O"), "the historical row retains a Letter fallback");
+});
+
+test("Space marks does not use Open identity for a Closed icon after the last Space closes", async () => {
+  const millIcon = orchardIcon.replace("#d16c31", "#121212");
+  let project = repo.project;
+  const h = await projectMarkHost(() => project === repo.project ? orchardIcon : millIcon, "icon", {
+    currentProject: () => project,
+  });
+  assert.match(markedOpenRow(h.view.render()).label ?? "", /\borchard\b/, "discovery identified the Open Space");
+  assert.equal(h.writes.length, 0, "the first icon poll has not happened yet");
+
+  h.state.spaces = h.state.spaces.filter(space => space.id !== "marked-id");
+  await h.tick(650); // Discovery observes the close before the first icon poll.
+  closedProjectRow(h.view.render(), repo);
+  project = "mill";
+  await h.tick(500);
+
+  const closed = closedProjectRow(h.view.render(), repo);
+  assert.equal(h.writes.length, 0, "the first Closed icon poll must not stage mill's SVG with stale Open proof");
+  assert.deepEqual(markImages(closed), [], "the Closed orchard row must not display mill's artwork");
 });
 
 const svgWith = content => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">${content}</svg>`;
