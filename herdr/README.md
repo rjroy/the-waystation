@@ -11,8 +11,10 @@ The Waystation has a reversible Herdr layout named `waystation`. Its
   lists working agents. Rows lead with the terminal title and open the exact
   pane or peek at a pane-less helper. A helper's error counts as blocked,
   but its raw `done` is not an unread completion. Herdr owns acknowledgement.
-  Each section remembers its own collapsed state for the layout. Its count
-  stays visible, and folding the rows does not resize the sidebar split.
+  Each section remembers its own folded state for the layout. Folding moves
+  its heading down, gives the space back to Creations, and keeps its count
+  and pinned agents visible. Reopen either list independently; reopening both
+  restores the activity block's previous share of the sidebar.
 - **Creations** keeps native Spaces and their controls. Clients using the same
   Waystation service share workspace history for registered repositories.
   A Space’s starting folder stays in the list after the last matching Space

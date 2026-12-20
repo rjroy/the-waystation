@@ -55,19 +55,22 @@ test("Space marks defaults to Icon and keeps Color and Letter choices", () => {
     { color: "Color", letter: "Letter", icon: "Icon" });
 });
 
+function assertFixedPanelDivider(snapshot, id) {
+  const parent = findParent(snapshot, id);
+  assert.equal(parent?.type, "column", `${id}: the divider changes height`);
+  assert.notEqual(parent.resizable, false, `${id}: the divider's parent allows resizing`);
+  const index = parent.children.findIndex(child => child.id === id);
+  const preceding = parent.children[index - 1];
+  const panel = parent.children[index];
+  assert.ok(Number.isFinite(panel.size?.px) && panel.size.px > 0, `${id}: the panel has fixed pixel height`);
+  // Herdr resizes the first fixed child at a divider, so the preceding child must be weighted.
+  assert.ok(preceding?.size?.weight > 0 && preceding.size.px === undefined,
+    `${id}: the preceding sibling must yield to the fixed panel`);
+  return preceding;
+}
+
 test("the dividers above Observations and What's next? resize their fixed panels", () => {
-  for (const id of ["observations", "wick"]) {
-    const parent = findParent(layout, id);
-    assert.equal(parent?.type, "column", `${id}: the divider changes height`);
-    assert.notEqual(parent.resizable, false, `${id}: the divider's parent allows resizing`);
-    const index = parent.children.findIndex(child => child.id === id);
-    const preceding = parent.children[index - 1];
-    const panel = parent.children[index];
-    assert.ok(Number.isFinite(panel.size?.px) && panel.size.px > 0, `${id}: the panel has fixed pixel height`);
-    // Herdr resizes the first fixed child at a divider, so the preceding child must be weighted.
-    assert.ok(preceding?.size?.weight > 0 && preceding.size.px === undefined,
-      `${id}: the preceding sibling must yield to the fixed panel`);
-  }
+  for (const id of ["observations", "wick"]) assertFixedPanelDivider(layout, id);
 });
 
 test("the agent area is replaced rather than retaining the generic Agents list", () => {
@@ -77,7 +80,7 @@ test("the agent area is replaced rather than retaining the generic Agents list",
 function makeElement(kind = "element") {
   const node = { items: [], click: null, outside: null, down: {}, up: {}, label: null, tip: null, fill: null, imagePath: null,
     boxSize: null, borderWidth: null, borderColor: null, htmlSource: null, layoutStyle: {},
-    tabStop: kind === "button", focusHandle: null, keyDown: null, isDisabled: false };
+    tabStop: kind === "button", focusHandle: null, keyDown: null, sizeChange: null, isDisabled: false };
   let proxy;
   proxy = new Proxy(node, {
     get(target, key) {
@@ -99,13 +102,14 @@ function makeElement(kind = "element") {
         if (key === "border_1") target.borderWidth = 1;
         if (key === "border_color") target.borderColor = args[0];
         if (key === "selectable") target.isSelectable = args[0] ?? true;
-        if (["h", "text_size", "line_height", "truncate", "whitespace_nowrap", "text_ellipsis"].includes(key)) {
+        if (["h", "pt", "pb", "gap", "border_t", "text_size", "line_height", "truncate", "whitespace_nowrap", "text_ellipsis"].includes(key)) {
           target.layoutStyle[key] = args[0] ?? true;
         }
         if (key === "overflow_y_scrollbar") target.hasScrollbar = true;
         if (key === "tab_stop") target.tabStop = args[0];
         if (key === "track_focus") target.focusHandle = args[0];
         if (key === "on_key_down") target.keyDown = args[0];
+        if (key === "on_size_change") target.sizeChange = args[0];
         if (key === "disabled") target.isDisabled = args[0];
         if (key === "when" && args[0]) args[1](proxy);
         return proxy;
@@ -168,6 +172,7 @@ async function host(state, target = mod) {
   const storage = state.storage ?? new Map();
   const context = vm.createContext({
     console: state.console ?? console, Math, JSON, URL,
+    ...(state.viewportSize && { window: { viewport_size: () => state.viewportSize() } }),
     Date: class extends Date { static now() { return state.now?.() ?? epoch + elapsed; } },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -5421,52 +5426,273 @@ test("live rows classify native status, use titles, and focus the exact address"
   assert.ok(!moved.slice(moved.indexOf("Possibilities")).includes("Explore the garden"), moved);
 });
 
-test("activity sections fold independently, keep counts, and restore from the rail after remount", { skip: !custom }, async () => {
+function activityFoldFixture(agents = [
+  agent("t1", "blocked", "Choose a direction"),
+  agent("remote/t1", "done", "Finished the draft"),
+  agent("t2", "working", "Explore the garden"),
+  { ...agent("t3", "idle", "Idle pinned"), pinned: true },
+]) {
+  // Other fixed neighbors and dividers keep their height throughout these tests.
+  const fixedChrome = 200;
+  const observationsHeight = fixture => find(fixture.layout, "observations").size.px;
   const state = {
-    storage: new Map(), shared: { layout: "waystation" },
-    agents: [
-      agent("t1", "blocked", "Choose a direction"),
-      agent("remote/t1", "done", "Finished the draft"),
-      agent("t2", "working", "Explore the garden"),
-      { ...agent("t3", "idle", "Idle pinned"), pinned: true },
-    ],
+    storage: new Map(), shared: { layout: "waystation" }, layout: structuredClone(layout),
+    viewportHeight: 600 + fixedChrome + find(layout, "observations").size.px,
+    viewportSize() { return { width: 1000, height: this.viewportHeight }; },
+    agents,
     machines: [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }],
     spaces: [], terminals: [],
+    // Feed actual resize requests back as committed native layout snapshots.
+    onRun(command, { id, px, weight } = {}) {
+      if (command !== "layout.resize") return;
+      const snapshot = structuredClone(this.layout);
+      const panel = find(snapshot, id);
+      assert.ok(panel, "a resize must specify a real panel");
+      assert.ok(px === undefined ? Number.isFinite(weight) && weight > 0 : Number.isFinite(px) && weight === undefined,
+        "a resize must specify either a pixel height or a positive weight");
+      panel.size = px === undefined ? { weight }
+        : { px: Math.min(panel.max ?? Infinity, Math.max(panel.min ?? 0, px)) };
+      this.layout = snapshot;
+    },
   };
-  const h = await host(state);
-  const toggle = async (host, label) => {
-    const button = clickable(host.view.render(), label);
-    assert.ok(button, `expected accessible toggle: ${label}`);
-    await button.click({}, host.cx);
+  const availableHeight = (fixture = state) => fixture.viewportSize().height - fixedChrome - observationsHeight(fixture);
+  const activityHeight = (fixture = state, budget = availableHeight(fixture)) => {
+    const above = find(fixture.layout, "spaces");
+    const activity = find(fixture.layout, "agents");
+    assert.ok(above.size.weight > 0 && above.size.px === undefined, "Creations can take the released height");
+    return activity.size.px ?? budget * activity.size.weight / (above.size.weight + activity.size.weight);
   };
-  assert.ok(clickable(h.view.render(), "Choose a direction"));
-  await toggle(h, "Collapse Ready for you");
-  let tree = h.view.render();
-  assert.ok(!clickable(tree, "Choose a direction") && !clickable(tree, "Finished the draft"));
-  assert.match(text(clickable(tree, "Expand Ready for you")), /\b2\b/, "folding keeps the attention count");
-  assert.ok(clickable(tree, "Explore the garden"), "the other section stays expanded");
-  await toggle(h, "Collapse Possibilities");
-  tree = h.view.render();
-  assert.ok(!clickable(tree, "Explore the garden"));
-  assert.match(text(clickable(tree, "Expand Possibilities")), /\b2\b/);
-  assert.ok(clickable(tree, "Idle pinned"), "folding Possibilities keeps its pinned idle row");
-  assert.deepEqual(h.calls, [], "folding must not acknowledge or focus anything");
+  const measured = new WeakMap();
+  const paint = async (mounted, fixture = state) => {
+    for (let turn = 0; turn < 5; turn++) {
+      const tree = mounted.view.render();
+      const width = find(fixture.layout, "sidebar").size.px;
+      const height = activityHeight(fixture);
+      const previous = measured.get(mounted);
+      if (previous?.width === width && previous.height === height) return tree;
+      measured.set(mounted, { width, height });
+      // layout() supplies the saved sizing rule, not the measured bounds of the block.
+      const [observer] = elements(tree, node => typeof node.sizeChange === "function");
+      assert.ok(observer, "the activity block observes native size changes");
+      await observer.sizeChange({ width, height }, mounted.cx);
+      await mounted.settle();
+    }
+    assert.fail("the activity block did not reach a stable size");
+  };
+  return { state, availableHeight, activityHeight, paint };
+}
 
-  const rail = structuredClone(layout);
-  find(rail, "sidebar").size.px = 44;
-  state.layout = rail;
-  const remounted = await host(state);
-  tree = remounted.view.render();
-  assert.ok(!clickable(tree, "Finished the draft") && !clickable(tree, "Explore the garden"));
-  assert.ok(clickable(tree, "Idle pinned"), "the pinned idle row survives a folded-rail remount");
-  await toggle(remounted, "Expand Ready for you");
-  tree = remounted.view.render();
-  assert.ok(!clickable(tree, "Explore the garden"));
+test("activity sections release sidebar space in either fold order and restore from the rail after remount", { skip: !custom }, async () => {
+  const ready = "Ready for you";
+  const possibilities = "Possibilities";
+  const { state, availableHeight, activityHeight, paint: paintActivity } = activityFoldFixture();
+  const h = await host(state);
+  const paint = async (mounted, fixture) => {
+    const tree = await paintActivity(mounted, fixture);
+    assertFixedPanelDivider(fixture.layout, "observations");
+    return tree;
+  };
+  const control = (tree, title, folded) => {
+    const label = `${folded ? "Expand" : "Collapse"} ${title}`;
+    const button = clickable(tree, label);
+    assert.ok(button?.tabStop && !button.isDisabled, `expected a keyboard-reachable control: ${label}`);
+    assert.match(text(button), /\b2\b/, `${title} keeps its count`);
+    return button;
+  };
+  const check = (tree, folded) => {
+    for (const [title, labels] of [[ready, ["Choose a direction", "Finished the draft"]],
+      [possibilities, ["Explore the garden"]]]) {
+      control(tree, title, folded.has(title));
+      for (const label of labels) assert.equal(Boolean(clickable(tree, label)), !folded.has(title), label);
+    }
+    assert.ok(clickable(tree, "Idle pinned"), "folding keeps the pinned idle row visible");
+    return tree;
+  };
+  const parent = findParent(state.layout, "agents");
+  const index = parent.children.findIndex(node => node.id === "agents");
+  assert.equal(parent.type, "column");
+  assert.equal(parent.children[index - 1]?.id, "spaces");
+  const preceding = assertFixedPanelDivider(state.layout, "observations");
+  assert.ok(preceding.id === "agents" || (preceding === parent && index === parent.children.length - 1),
+    "the activity block or its group sits immediately above Observations");
+  const creationsSpace = () => availableHeight() - activityHeight();
+  // Track the fixed row descriptions ahead of this heading. Only its own
+  // section changes during a toggle; native padding and gaps are not measured here.
+  const heightBefore = (tree, heading) => {
+    let height = 0;
+    const visit = node => {
+      if (node === heading) return true;
+      if (!node?.items) return false;
+      if (Number.isFinite(node.layoutStyle.h) && !elements(node, child => child === heading).length) {
+        height += node.layoutStyle.h;
+      } else if (node.items.some(visit)) return true;
+      return false;
+    };
+    assert.ok(visit(tree), "the heading is in the rendered activity list");
+    return height;
+  };
+  const folded = new Set();
+  let tree = check(await paint(h, state), folded);
+  const expandedSpace = creationsSpace();
+  const tallerBudget = availableHeight() + 120;
+  const expandedHeightInTallerWindow = activityHeight(state, tallerBudget);
+  let foldedRail;
+  for (const [first, second] of [[ready, possibilities], [possibilities, ready]]) {
+    for (const title of [first, second, first, second]) {
+      const wasFolded = folded.has(title);
+      const button = control(tree, title, wasFolded);
+      const before = creationsSpace();
+      const headingBefore = before + heightBefore(tree, button);
+      await clickRow(h, button);
+      if (wasFolded) folded.delete(title);
+      else folded.add(title);
+      tree = check(await paint(h, state), folded);
+      const after = creationsSpace();
+      assert.ok(wasFolded ? after < before : after > before,
+        `${title}: folding releases space to Creations and reopening takes it back`);
+      const headingAfter = after + heightBefore(tree, control(tree, title, !wasFolded));
+      assert.ok(wasFolded ? headingAfter < headingBefore : headingAfter > headingBefore,
+        `${title}: the heading moves toward Observations on fold and returns on reopen`);
+      if (folded.size === 2) {
+        foldedRail = { ...state, shared: { ...state.shared }, storage: new Map(state.storage), layout: structuredClone(state.layout) };
+      }
+    }
+    assert.equal(creationsSpace(), expandedSpace, "reopening both restores the expanded allocation");
+    assert.equal(activityHeight(state, tallerBudget), expandedHeightInTallerWindow,
+      "the restored allocation still responds to window height as it did before folding");
+  }
+  assert.deepEqual(h.calls.filter(({ command, args }) => command !== "layout.resize" || args.id !== "agents"), [],
+    "folding must not alter another panel, acknowledge, or focus anything");
+
+  assert.ok(foldedRail);
+  find(foldedRail.layout, "sidebar").size.px = 44;
+  const remounted = await host(foldedRail);
+  tree = check(await paint(remounted, foldedRail), new Set([ready, possibilities]));
+  await clickRow(remounted, control(tree, ready, true));
+  tree = check(await paint(remounted, foldedRail), new Set([possibilities]));
   await clickable(tree, "Finished the draft").click({}, remounted.cx);
-  assert.deepEqual(remounted.calls.map(({ command, args }) => [command, args?.terminal]), [["pane.focus", "remote/t1"]]);
-  state.layout = layout;
-  state.shared.layout = "another-profile";
+  assert.deepEqual(remounted.calls.filter(({ command }) => command !== "layout.resize")
+    .map(({ command, args }) => [command, args?.terminal]), [["pane.focus", "remote/t1"]]);
+  foldedRail.layout = layout;
+  foldedRail.shared.layout = "another-profile";
   assert.ok(clickable(remounted.view.render(), "Explore the garden"), "a different layout starts expanded");
+});
+
+test("activity reopening does not shrink the panel after the viewport contracts while folded", { skip: !custom }, async () => {
+  const { state, activityHeight, paint } = activityFoldFixture();
+  const h = await host(state);
+  let tree = await paint(h);
+  assert.equal(activityHeight(), 300, "the activity block starts with half the 600px budget");
+  const collapse = clickable(tree, "Collapse Possibilities");
+  assert.ok(collapse);
+  await clickRow(h, collapse);
+  tree = await paint(h);
+  assert.ok(clickable(tree, "Expand Possibilities"));
+  assert.ok(activityHeight() < 300, "folding initially releases space");
+
+  state.viewportHeight -= 200;
+  await paint(h);
+  await h.tick(1_000);
+  tree = await paint(h);
+  const foldedHeight = activityHeight();
+  const expand = clickable(tree, "Expand Possibilities");
+  assert.ok(expand, "the viewport contracted while Possibilities remained folded");
+  await clickRow(h, expand);
+  tree = await paint(h);
+  assert.ok(clickable(tree, "Explore the garden"));
+  assert.ok(activityHeight() >= foldedHeight,
+    `reopening shrank Activity from ${foldedHeight}px to ${activityHeight()}px`);
+  assert.equal(activityHeight(), 200, "reopening restores half the new 400px budget");
+});
+
+test("activity folding keeps the pinned idle row fully visible when the remaining list fits", { skip: !custom }, async () => {
+  const ready = Array.from({ length: 5 }, (_, index) => agent(`r${index}`, "blocked", `Ready agent ${index}`));
+  const working = Array.from({ length: 4 }, (_, index) => agent(`w${index}`, "working", `Working agent ${index}`));
+  const pin = { ...agent("p1", "idle", "Idle pinned"), pinned: true };
+  const { state, availableHeight, activityHeight, paint } = activityFoldFixture([...ready, ...working, pin]);
+  const observations = find(state.layout, "observations");
+  const openHeight = observations.size.px;
+  observations.size.px = observations.min;
+  const viewport = state.viewportSize();
+  assert.equal(availableHeight(), 736);
+  const h = await host(state);
+  const collapse = clickable(await paint(h), "Collapse Ready for you");
+  assert.ok(collapse);
+  assert.equal(activityHeight(), 368);
+  await clickRow(h, collapse);
+
+  // The wide list describes fixed-height rows inside vertical containers.
+  // Project those rows into the unscrolled viewport, including insets.
+  const contentBounds = (node, pinAction, top = 0) => {
+    const { h, pt = 0, pb = 0, gap = 0, border_t = 0 } = node.layoutStyle;
+    if (Number.isFinite(h)) {
+      return { height: h, pin: elements(node, child => child === pinAction).length ? [top, top + h] : null };
+    }
+    let height = pt + border_t;
+    let pinBounds = null;
+    for (const [index, child] of node.items.filter(item => item?.items).entries()) {
+      if (index) height += gap;
+      const bounds = contentBounds(child, pinAction, top + height);
+      height += bounds.height;
+      pinBounds ??= bounds.pin;
+    }
+    return { height: height + pb, pin: pinBounds };
+  };
+  const assertPinFits = tree => {
+    assert.ok(clickable(tree, "Expand Ready for you"));
+    for (const row of ready) assert.ok(!clickable(tree, row.title), `${row.title} is folded away`);
+    for (const row of working) assert.ok(clickable(tree, row.title), `${row.title} stays listed`);
+    const pinAction = clickable(tree, "Unpin: Idle pinned");
+    assert.ok(pinAction);
+    const bounds = contentBounds(tree, pinAction);
+    assert.ok(bounds.pin, "the pin is in a fixed-height row");
+    const [top, bottom] = bounds.pin;
+    const height = activityHeight();
+    const epsilon = 1e-6; // Weighted heights can pick up floating-point error.
+    assert.ok(top >= 0 && bottom <= height + epsilon,
+      `the pinned row at ${top}–${bottom}px is clipped by the ${height}px activity block`);
+    assert.ok(bounds.height <= height + epsilon, "all remaining rows and the bottom inset fit without scrolling");
+    assert.ok(height < availableHeight() / 2, "folding releases space beyond the remaining content");
+  };
+  assertPinFits(await paint(h));
+
+  // Opening the fixed neighbor reduces Activity's budget without resizing the window.
+  const opened = structuredClone(state.layout);
+  find(opened, "observations").size.px = openHeight;
+  state.layout = opened;
+  assert.deepEqual(state.viewportSize(), viewport);
+  assert.equal(availableHeight(), 600);
+  assertPinFits(await paint(h));
+});
+
+test("activity folding releases spare height even when Ready for you only has a pin", { skip: !custom }, async () => {
+  const ready = "Ready for you";
+  const possibilities = "Possibilities";
+  const { state, activityHeight, paint } = activityFoldFixture([
+    { ...agent("p1", "blocked", "Pinned attention"), pinned: true },
+    agent("t2", "working", "Ordinary work"),
+  ]);
+  const h = await host(state);
+  let tree = await paint(h);
+  const expandedHeight = activityHeight(); // 300px, with only two rows and two headings.
+  for (const [first, second] of [[ready, possibilities], [possibilities, ready]]) {
+    const folded = new Set();
+    for (const title of [first, second, first, second]) {
+      const reopening = folded.has(title);
+      const action = clickable(tree, `${reopening ? "Expand" : "Collapse"} ${title}`);
+      assert.ok(action, `${title} has its own fold control`);
+      const before = activityHeight();
+      await clickRow(h, action);
+      if (reopening) folded.delete(title);
+      else folded.add(title);
+      tree = await paint(h);
+      assert.ok(reopening ? activityHeight() > before : activityHeight() < before,
+        `${title} ${reopening ? "takes back" : "releases"} space when toggled in the ${first}-first order`);
+      assert.ok(clickable(tree, "Unpin: Pinned attention"), "the only Ready row stays available");
+      assert.equal(Boolean(clickable(tree, "Ordinary work")), !folded.has(possibilities));
+    }
+    assert.equal(activityHeight(), expandedHeight, "reopening both restores the allocation");
+  }
 });
 
 test("pane-less live helpers peek at their exact address", { skip: !custom }, async () => {

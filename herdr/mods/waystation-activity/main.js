@@ -5,10 +5,33 @@ import { activityRows, inPossibilities } from "./activity.js";
 import { cachedSpaceIcons } from "./cached-icons.js";
 
 const SIDEBAR = "sidebar";
+const ACTIVITY = "agents";
 const RAIL_LIMIT = 160;
 const DEFAULT_WIDTH = 268;
 const ICONS = "mods/workspace-chrome";
 const SECTION_ICONS = "mods/waystation-activity/icons";
+const HEADING_HEIGHT = 28;
+const RAIL_ROW_HEIGHT = 28;
+const RAIL_FOOTER_HEIGHT = 29;
+const RAIL_TOP = 4;
+const RAIL_SEPARATOR_MARGIN = 4;
+const LIST_TOP = 5;
+const LIST_BOTTOM = 8;
+const SECTION_GAP = 7;
+const SECTION_INSET = 5;
+const SECTION_BORDER = 1;
+const EMPTY_LINE_HEIGHT = 16;
+const EMPTY_BOTTOM = 5;
+
+const attention = row => row.status === "blocked" || row.status === "done";
+const expandedRowHeight = row => attention(row) ? 40 : 36;
+const foldKey = () => JSON.stringify(["activity.folded", shared("layout") ?? "waystation"]);
+
+function layoutWeight(node) {
+  if (!node || node.hidden || node.size?.px !== undefined) return null;
+  const weight = node.size?.weight ?? 1;
+  return Number.isFinite(weight) && weight > 0 ? weight : null;
+}
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -36,6 +59,13 @@ function expandSidebar() {
 
 function sidebarWidth(root = layout()) {
   return findNode(root, SIDEBAR)?.size?.px ?? DEFAULT_WIDTH;
+}
+
+function fixedNeighborHeight(root) {
+  return ["observations", "wick"].reduce((height, id) => {
+    const panel = findNode(root, id);
+    return height + (panel?.hidden ? 0 : panel?.size?.px ?? 0);
+  }, 0);
 }
 
 function snapshot(folded, allSpaces = spaces()) {
@@ -84,7 +114,6 @@ function button(t, id, label, action, selected = false) {
 
 function expandedRow(t, row, narrow, art) {
   const subtitle = h_flex().w_full().min_w(0).gap(4).text_size(11.5).line_height("15px").text_color(t.muted);
-  const needsAttention = row.status === "blocked" || row.status === "done";
   if (row.status === "working") {
     const context = narrow ? [row.spaceName, row.harness].filter(Boolean).join(" · ") : row.context;
     subtitle.child(div().min_w(0).truncate().child(context || "Working"));
@@ -103,7 +132,7 @@ function expandedRow(t, row, narrow, art) {
     .child(art ? projectMarker(t, row.status, art) : marker(t, row.status))
     .child(v_flex().flex_1().min_w(0).child(title).child(subtitle));
 
-  const line = h_flex().w_full().h(needsAttention ? 40 : 36).gap(1).flex_none().items_center().child(open);
+  const line = h_flex().w_full().h(expandedRowHeight(row)).gap(1).flex_none().items_center().child(open);
   if (row.pane || row.pinned) {
     const label = row.pinned ? "Unpin" : "Pin";
     line.child(button(t, `waystation-pin-${row.address}`, `${label}: ${row.title}`, () => activate(row.address, !row.pinned))
@@ -120,7 +149,7 @@ function railRow(t, row, index, art) {
     ? (program.tint ? svg(program.icon).size(14).text_color(t.foreground) : image(program.icon).size(14))
     : div().text_color(t.muted).text_size(11).child(String(index + 1));
   const open = button(t, `waystation-agent-${row.address}`, row.label, () => activate(row.address), row.focused)
-    .h(28).justify_center();
+    .h(RAIL_ROW_HEIGHT).justify_center();
   const line = h_flex().flex_none().items_center().justify_center();
   if (row.pinned) {
     open.w(21).p(0).gap(0).flex_col();
@@ -130,7 +159,7 @@ function railRow(t, row, index, art) {
       .child(open)
       .child(button(t, `waystation-pin-${row.address}`, `Unpin: ${row.title} · ${row.address}`,
         () => activate(row.address, false))
-        .w(18).h(28).p(0).justify_center().text_color(t.accent)
+        .w(18).h(RAIL_ROW_HEIGHT).p(0).justify_center().text_color(t.accent)
         .child(svg(`${ICONS}/pin-off.svg`).size(12)));
   }
   if (art) return line.child(open.w(36).p(0).child(projectMarker(t, row.status, art, true)));
@@ -146,7 +175,7 @@ function sectionControl(t, group, collapsed, toggle, rail, narrow) {
   const chevron = svg(`${ICONS}/chevron-${collapsed ? "right" : "down"}.svg`).size(rail ? 9 : 11)
     .flex_none().text_color(t.dim);
   const sectionIcon = svg(`${SECTION_ICONS}/${glyph}.svg`).size(rail ? 11 : 16).flex_none().text_color(accent);
-  const control = button(t, `waystation-activity-fold-${id}`, label, toggle).flex_none().h(28);
+  const control = button(t, `waystation-activity-fold-${id}`, label, toggle).flex_none().h(HEADING_HEIGHT);
   if (rail) {
     return h_flex().flex_none().justify_center().child(control.w(40).p(0).gap(1).justify_center()
       .child(sectionIcon)
@@ -167,23 +196,118 @@ function sectionRows(rows, collapsed, renderRow) {
 function section(t, group, collapsed, toggle, narrow, iconFor) {
   const { rows, empty } = group;
   return v_flex().flex_none()
-    .when(group.id === "possibilities", el => el.border_t(1).border_color(t.border).pt(5))
+    .when(group.id === "possibilities", el => el.border_t(SECTION_BORDER).border_color(t.border).pt(SECTION_INSET))
     .child(sectionControl(t, group, collapsed, toggle, false, narrow))
-    .when(!collapsed && rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(5)
-      .text_size(11.5).line_height("16px").text_color(t.muted).child(empty)))
+    .when(!collapsed && rows.length === 0, el => el.child(div().px(narrow ? 5 : 8).pb(EMPTY_BOTTOM)
+      .text_size(11.5).line_height(`${EMPTY_LINE_HEIGHT}px`).text_color(t.muted).child(empty)))
     .children(sectionRows(rows, collapsed, row => expandedRow(t, row, narrow, iconFor(row))));
+}
+
+function listHeights(sections, rail, idleCount) {
+  const rowHeight = rail ? () => RAIL_ROW_HEIGHT : expandedRowHeight;
+  let compact = sections.length * HEADING_HEIGHT + (rail
+    ? RAIL_TOP + RAIL_FOOTER_HEIGHT + idleCount * RAIL_ROW_HEIGHT + (idleCount ? 1 + 2 * RAIL_SEPARATOR_MARGIN : 0)
+    : LIST_TOP + LIST_BOTTOM + SECTION_GAP + SECTION_INSET + SECTION_BORDER);
+  const bodies = sections.map(({ id, rows }) => {
+    let body = !rail && !rows.length ? EMPTY_LINE_HEIGHT + EMPTY_BOTTOM : 0;
+    for (const row of rows) {
+      if (row.pinned) compact += rowHeight(row);
+      else body += rowHeight(row);
+    }
+    return { id, body };
+  });
+  return { compact, bodies };
+}
+
+function foldedHeight(model, folds, expanded, min) {
+  const compact = Math.max(min, model.compact);
+  const total = model.bodies.reduce((height, { body }) => height + body, 0);
+  const open = model.bodies.filter(({ id }) => !folds.has(id));
+  const openHeight = open.reduce((height, { body }) => height + body, 0);
+  // Reserve the visible rows before dividing any original spare height
+  // between the lists. If they do not all fit, keep the original scroll area.
+  const spare = Math.max(0, expanded - compact - total);
+  const share = open.length / model.bodies.length;
+  return Math.min(expanded, compact + openHeight + spare * share);
 }
 
 export default class WaystationActivity extends View {
   sectionFolds() {
-    const key = JSON.stringify(["activity.folded", shared("layout") ?? "waystation"]);
+    const key = foldKey();
     if (key !== this.foldKey) {
       this.foldKey = key;
+      this.heightKey = JSON.stringify(["activity.expanded-weight", key]);
+      this.measurement = undefined;
+      this.appliedGeometry = undefined;
+      this.lastResize = undefined;
       let saved;
       try { saved = JSON.parse(localStorage.getItem(key) ?? "[]"); } catch {}
       this.foldedSections = new Set(Array.isArray(saved) ? saved : []);
+      let weight;
+      try { weight = Number(localStorage.getItem(this.heightKey)); } catch {}
+      this.expandedWeight = Number.isFinite(weight) && weight > 0 ? weight : null;
     }
     return this.foldedSections;
+  }
+
+  rememberWeight(weight) {
+    this.expandedWeight = weight;
+    try {
+      if (weight) localStorage.setItem(this.heightKey, String(weight));
+      else localStorage.removeItem(this.heightKey);
+    } catch {}
+  }
+
+  measure(key, height, activityWeight, spacesWeight, fixedHeight) {
+    if (key !== this.foldKey || !activityWeight || !spacesWeight || height <= 0) return;
+    const viewport = globalThis.window?.viewport_size?.()?.height;
+    const previous = this.measurement;
+    this.measurement = { height, activityWeight, spacesWeight, viewport, fixedHeight };
+    // The fixed panels can change the pair's budget without a window resize.
+    // A drag between Activity and Creations only changes their relative share.
+    const budgetChanged = !previous || previous.viewport !== viewport || previous.fixedHeight !== fixedHeight ||
+      (viewport === undefined && previous.activityWeight === activityWeight && previous.spacesWeight === spacesWeight);
+    if (budgetChanged || !this.foldedSections.size) this.syncHeight();
+  }
+
+  syncHeight() {
+    const model = this.heightModel;
+    if (!model || model.key !== this.foldKey || model.key !== foldKey()) return;
+    const folded = model.bodies.some(({ id }) => this.foldedSections.has(id));
+    if (!folded && !this.expandedWeight) return;
+    const root = layout();
+    if (findNode(root, SIDEBAR)?.hidden || model.rail !== (sidebarWidth(root) < RAIL_LIMIT)) return;
+    const panel = findNode(root, ACTIVITY);
+    const current = layoutWeight(panel);
+    const above = layoutWeight(findNode(root, "spaces"));
+    if (!current || !above) return;
+    let weight;
+    if (folded) {
+      const measured = this.measurement;
+      if (!measured) return;
+      if (!this.expandedWeight) this.rememberWeight(current);
+      // Both blocks must stay weighted. With fixed Activity, Herdr would
+      // move the wrong block when dragging the divider above Observations.
+      const budget = measured.height * (measured.activityWeight + measured.spacesWeight) / measured.activityWeight;
+      const expanded = budget * this.expandedWeight / (this.expandedWeight + above);
+      const px = foldedHeight(model, this.foldedSections, expanded, panel.min ?? 0);
+      weight = px === expanded ? this.expandedWeight : above * px / (budget - px);
+      this.appliedGeometry = model.geometry;
+      // Native measurement may be rounded to a pixel.
+      const currentHeight = budget * current / (current + above);
+      if (Math.abs(px - currentHeight) < 1 && current <= this.expandedWeight) return;
+    } else {
+      weight = this.expandedWeight;
+      if (current === weight) {
+        this.rememberWeight(null);
+        this.lastResize = undefined;
+        return;
+      }
+    }
+
+    if (current === weight || this.lastResize === weight) return;
+    this.lastResize = weight;
+    run("layout.resize", { id: ACTIVITY, weight });
   }
 
   toggleSection(id, cx) {
@@ -191,6 +315,8 @@ export default class WaystationActivity extends View {
     if (sections.has(id)) sections.delete(id);
     else sections.add(id);
     try { localStorage.setItem(this.foldKey, JSON.stringify([...sections])); } catch {}
+    this.lastResize = undefined;
+    this.syncHeight();
     cx.notify();
   }
 
@@ -205,7 +331,7 @@ export default class WaystationActivity extends View {
     const iconFor = row => spaceIcon(row.ownerSpace, row.ownerMachine);
     setAgentOrder(rows.map(row => row.address));
 
-    const ready = rows.filter(row => row.status === "blocked" || row.status === "done");
+    const ready = rows.filter(attention);
     const possibilities = rows.filter(inPossibilities);
     const sections = [
       { id: "ready", title: "Ready for you", rows: ready, glyph: "inbox", accent: t.ansi4,
@@ -214,10 +340,23 @@ export default class WaystationActivity extends View {
         empty: "No agents working.", start: ready.length },
     ];
     const collapsed = this.sectionFolds();
+    const key = this.foldKey;
+    const idleStart = ready.length + possibilities.length;
+    const heights = listHeights(sections, folded, rows.length - idleStart);
+    const geometry = JSON.stringify([folded, heights, sections.map(({ id }) => collapsed.has(id))]);
+    this.heightModel = { key, rail: folded, geometry, ...heights };
     const toggle = id => (_e, cx) => this.toggleSection(id, cx);
     const scroll = v_flex().id("waystation-activity-scroll").flex_1().min_h(0)
       .overflow_y_scrollbar().mode("hover");
-    const root = v_flex().size_full().min_h(0).bg(t.chrome);
+    const content = v_flex().id("waystation-activity-content").flex_none()
+      .on_size_change(() => {
+        if (key === this.foldKey && this.appliedGeometry !== geometry) this.syncHeight();
+      });
+    const activityWeight = layoutWeight(findNode(layoutRoot, ACTIVITY));
+    const spacesWeight = layoutWeight(findNode(layoutRoot, "spaces"));
+    const fixedHeight = fixedNeighborHeight(layoutRoot);
+    const root = v_flex().id(key).size_full().min_h(0).bg(t.chrome)
+      .on_size_change(({ height }) => this.measure(key, height, activityWeight, spacesWeight, fixedHeight));
     if (folded) {
       const activity = sections.flatMap(group => {
         const closed = collapsed.has(group.id);
@@ -225,20 +364,19 @@ export default class WaystationActivity extends View {
         const head = sectionControl(t, group, closed, toggle(group.id), true, true);
         return [head, ...sectionRows(group.rows, closed, (row, index) => railRow(t, row, group.start + index, iconFor(row)))];
       });
-      const idleStart = ready.length + possibilities.length;
       const idle = rows.slice(idleStart);
-      scroll.pt(4).children(activity)
+      content.pt(RAIL_TOP).children(activity)
         .when(activity.length > 0 && idle.length > 0,
-          el => el.child(div().h(1).mx(9).my(4).flex_none().bg(t.border)))
+          el => el.child(div().h(1).mx(9).my(RAIL_SEPARATOR_MARGIN).flex_none().bg(t.border)))
         .children(idle.map((row, index) => railRow(t, row, idleStart + index, iconFor(row))));
-      return root.child(scroll).child(h_flex().h(29).flex_none().items_center().justify_center().child(
+      return root.child(scroll.child(content)).child(h_flex().h(RAIL_FOOTER_HEIGHT).flex_none().items_center().justify_center().child(
         button(t, "waystation-expand-sidebar", "Expand sidebar", expandSidebar)
           .size(24).justify_center().text_color(t.muted).child(svg(`${ICONS}/sidebar.svg`).size(14))));
     }
 
     const narrow = width < 210;
-    scroll.px(narrow ? 5 : 8).pt(5).pb(8).gap(7)
+    content.px(narrow ? 5 : 8).pt(LIST_TOP).pb(LIST_BOTTOM).gap(SECTION_GAP)
       .children(sections.map(group => section(t, group, collapsed.has(group.id), toggle(group.id), narrow, iconFor)));
-    return root.child(scroll);
+    return root.child(scroll.child(content));
   }
 }
