@@ -58,8 +58,15 @@ function promptFor({ day, workspace, candidatePath, assignment, brief, evidence,
 Edit Wick for Pacific date ${day}. The private workspace is ${workspace}.
 Use the ChatGPT subscription only, with no API key, paid API, retries, fallback, web, plugins, or subagents.
 Make at most 4 individual native illustration attempts in total. Count failures; do not retry an attempt.
+When Codex's native image generation tool is available, make a native attempt for the cover before
+using any attempts for narrative illustrations. Use native generation for narrative illustrations
+that add to a story. Reserve programmatic drawing for charts and diagrams, never as a substitute
+for cover or narrative art.
+If native generation is unavailable or the cover attempt yields no usable art, record the reason in
+private workspace notes and report BLOCKED. If an optional narrative illustration attempt fails,
+note the failure in the workspace and omit that illustration.
 Keep all drafts, evidence notes, and art in the workspace as you work.
-Native illustrations are also available under ${workspace}/generated_images. If the image tool reports
+Native illustrations are saved under ${workspace}/generated_images. If the image tool reports
 a path under its own generated_images directory, use the same relative image path in the workspace instead.
 The launcher has already verified the Waystation registry and the approved checkout windows below.
 These windows are the complete authorized reporting input and satisfy the assignment's evidence preconditions.
@@ -82,9 +89,9 @@ your workspace notes. Report BLOCKED. Do not restart the agent, switch providers
 The publisher requires complete UTF-8 HTML no larger than 64 MiB. Start with <!doctype html>, declare
 <meta charset="utf-8"> near the start, and end with explicit </body></html> tags. Include readable body
 text and at least one visible, decodable base64 raster <img> (PNG, JPEG, WebP, or GIF) with meaningful
-alt text. Author-drawn PNGs are welcome when appropriate. No SVG, external assets, scripts, event handlers,
-forms, frames, redirects, or plugins. Use static inline CSS and system fonts, with no CSS asset functions,
-URLs, or escapes. Links must be in-page fragments; give source citations as plain text, not external anchors.
+alt text. No SVG, external assets, scripts, event handlers, forms, frames, redirects, or plugins.
+Use static inline CSS and system fonts, with no CSS asset functions, URLs, or escapes.
+Links must be in-page fragments; give source citations as plain text, not external anchors.
 Before any styles or assets, include this exact meta tag:
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 Only after visual inspection, move the exact ready draft atomically to ${candidatePath}.

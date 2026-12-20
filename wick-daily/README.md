@@ -47,11 +47,20 @@ an edition and switches `latest.html` atomically. The agent does not publish.
 
 There is at most one assignment per Pacific day and a 60-minute Codex limit.
 It uses `gpt-6.2-sol` with the existing ChatGPT subscription only: no API key,
-paid fallback, or automatic retry. The assignment permits at most four native
-illustration attempts, counting failures, and forbids sending private excerpts
-to the illustration tool. This is an instruction to the agent, not a meter
-on Codex's internal requests. The owner must confirm paid usage and credit
-overages are off; login status cannot verify billing.
+paid fallback, or automatic retry. The editor must attempt the cover with
+Codex's native image generation tool when available, before making any
+narrative illustration attempts. Use native generation for narrative art and
+reserve programmatic drawing for charts and diagrams, not replacement art. If
+native generation is unavailable or the cover attempt yields no usable art,
+the editor reports `BLOCKED` and records why in private workspace notes. If
+an optional narrative illustration fails, the editor notes the failure and
+omits that illustration.
+
+The assignment permits at most four individual native illustration attempts
+in total, counting failures. Do not retry an attempt or pass source excerpts
+or private details to the illustration tool. The cap is an instruction to
+the agent, not a meter on Codex's internal requests. The owner must confirm
+paid usage and credit overages are off; login status cannot verify billing.
 
 ## Prepare the host and private inputs
 
@@ -238,8 +247,9 @@ above. Any last good edition stays available. After reservation,
 `~/.local/state/wick-daily/workspace/YYYY-MM-DD/` is the recovery location:
 `editor.log` records stages and outcomes; `agent-report.txt`, when present,
 holds the agent's final response. Look for the editor's checks or reasons for
-holding in its private notes, not in the status word. Drafts, artwork (including
-`generated_images/`), `approved-evidence.json`, and any candidate stay there.
+holding or blocking in its private notes, not in the status word. Drafts,
+artwork (including `generated_images/`), `approved-evidence.json`, and any
+candidate stay there.
 Treat all of it as private, including backups; keep directories owner-only
 (`0700`) and private files at `0600`. Do not paste source excerpts, credentials,
 or the agent report into shared logs.
