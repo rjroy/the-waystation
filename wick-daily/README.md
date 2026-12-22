@@ -46,6 +46,17 @@ After validation, the publisher installs the dated file without overwriting
 an edition and switches `latest.html` atomically. The agent does not publish.
 
 There is at most one assignment per Pacific day and a 60-minute Codex limit.
+Before collecting editorial inputs or reserving an unused date, the launcher
+checks that it can establish verified TLS to `chatgpt.com`. It makes up to 12
+probes, each limited to five seconds including DNS, with five seconds between
+probes. The check takes at most about two minutes within the 70-minute service
+limit. It sends no HTTP request, credentials, or editorial data and does not
+check subscription or Codex availability. If the network check fails, the
+launcher logs the failure without reserving the date or starting Codex. A
+later authorized start can still use that date. An existing reservation skips
+the network check. After preflight, the launcher rechecks the Pacific date
+before reserving it.
+
 It uses `gpt-6.2-sol` with the existing ChatGPT subscription only: no API key,
 paid fallback, or automatic retry. The editor must attempt the cover with
 Codex's native image generation tool when available, before making any
@@ -168,8 +179,8 @@ Verify the Waystation deployment through the installer first. Check the
 managed units with `systemctl --user cat wick-daily.service wick-daily.timer`.
 Confirm the source policy and the paid-usage settings before authorizing a
 run. The editor's `--check` mode checks inputs and isolated login on a date
-later than the archive head, if any. It does not reserve a date, test the
-browser, generate an issue, or publish.
+later than the archive head, if any. It skips the network readiness probes
+and does not reserve a date, test the browser, generate an issue, or publish.
 
 If you want a supervised trial before scheduling, get explicit authorization
 to generate **and publish** on an unused Pacific date later than the archive

@@ -6,6 +6,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { archive, ArchiveError, isDay } from "./archive.mjs";
 
@@ -13,6 +14,10 @@ export { archive };
 
 const uid = process.getuid();
 const timeoutMs = 60 * 60_000;
+const chatgptHost = "chatgpt.com";
+const networkAttempts = 12;
+const networkProbeTimeoutMs = 5_000;
+const networkRetryDelayMs = 5_000;
 const pacificDay = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" }).format();
 const csp = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 const fail = (reason) => { throw new EditorError(reason); };
@@ -51,6 +56,34 @@ function reserve(path, contents) {
   try { fsyncSync(fd); }
   finally { closeSync(fd); }
   return true;
+}
+
+function probeChatgptNetwork() {
+  // A child deadline covers DNS as well as TCP and TLS, even if the host resolver stalls.
+  const { status } = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { connect } from "node:tls";
+    process.exitCode = 1;
+    const host = process.argv[1];
+    const socket = connect({ host, port: 443, servername: host, rejectUnauthorized: true }, () => {
+      if (socket.authorized) process.exitCode = 0;
+      socket.destroy();
+    });
+  `, chatgptHost], {
+    env: {}, stdio: "ignore", timeout: networkProbeTimeoutMs, killSignal: "SIGKILL",
+  });
+  return status === 0;
+}
+
+async function requireNetwork(probe, wait, record) {
+  record(`checking verified TLS to ${chatgptHost} (up to ${networkAttempts} probes)`);
+  for (let attempt = 1; attempt <= networkAttempts; attempt += 1) {
+    if (await probe()) {
+      record(`verified TLS to ${chatgptHost} on probe ${attempt}`);
+      return;
+    }
+    if (attempt < networkAttempts) await wait();
+  }
+  fail(`Could not verify TLS to ${chatgptHost} after ${networkAttempts} probes; no daily attempt reserved`);
 }
 
 function promptFor({ day, workspace, candidatePath, assignment, brief, evidence, archiveDir, latest }) {
@@ -111,6 +144,7 @@ ${evidence}
 }
 
 export async function runEditor({ stateDir, library, day = pacificDay(), check = false,
+  probeNetwork, waitForNetworkRetry = () => delay(networkRetryDelayMs),
   gatherInputs, invokeAgent, publish, journal = () => {} }) {
   if (!isDay(day)) fail("Invalid Pacific issue date");
   const workspace = join(stateDir, "workspace", day);
@@ -127,6 +161,10 @@ export async function runEditor({ stateDir, library, day = pacificDay(), check =
     if (!check && lstatSync(reservation, { throwIfNoEntry: false })) {
       record("already attempted; no new assignment or publication");
       return { status: "already_attempted", workspace };
+    }
+    if (!check) {
+      stage = "network";
+      await requireNetwork(probeNetwork, waitForNetworkRetry, record);
     }
     stage = "preflight";
     const inputs = await gatherInputs({ workspace, check, stage(name) { stage = name; record("started"); } });
@@ -373,8 +411,9 @@ async function main() {
   const day = pacificDay();
   const options = { runtime, auth, packages, preview, previewConfigPath, node };
   let publish;
-  return runEditor({ stateDir, library, day, check, journal: console.log,
+  return runEditor({ stateDir, library, day, check, probeNetwork: probeChatgptNetwork, journal: console.log,
     async gatherInputs({ workspace, stage }) {
+      if (pacificDay() !== day) fail("Pacific date changed before preflight; no daily attempt reserved");
       stage("paths");
       if (!runtime?.startsWith(`/run/user/${uid}/`)) fail("Set RUNTIME_DIRECTORY to a private directory under the user runtime root");
       directory(runtime);
@@ -417,22 +456,23 @@ async function main() {
       });
       function verify() {
         const current = archive(library, day);
-        if (pacificDay() !== day || text(policyPath, 64 * 1024) !== policyText ||
+        if (text(policyPath, 64 * 1024) !== policyText ||
             text(assignmentPath, 16 * 1024, 0o022) !== assignment || text(briefPath, 16 * 1024, 0o022) !== brief ||
             current.latest !== prior.latest || current.archiveFiles.length !== prior.archiveFiles.length ||
             current.archiveFiles.some((path, index) => path !== prior.archiveFiles[index])) {
-          fail("Date, source approval, editorial instructions, or prior edition changed; leave the last issue in place");
+          fail("Source approval, editorial instructions, or prior edition changed; leave the last issue in place");
         }
         try { revalidate(); }
         catch { fail("Approved evidence or its registry binding changed; leave the last issue in place"); }
+        if (pacificDay() !== day) fail("Pacific date changed; leave the last issue in place");
       }
-      verify();
       stage("chatgpt_login");
       file(lstatSync(auth), 0o077);
       if (realpathSync(auth) !== auth) fail("Use the existing owner-only, canonical ~/.codex/auth.json");
       accessSync(auth, constants.R_OK | constants.W_OK);
       isolatedCodex(options, ({ run }) => loginCheck(run));
       stage("preflight");
+      verify();
       return { assignment, brief, evidence, ...prior, verify };
     },
     invokeAgent({ prompt, workspace, timeoutMs, evidence, archiveFiles }) {

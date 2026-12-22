@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { archive, runEditor } from "../wick-daily/editor.mjs";
@@ -82,6 +82,8 @@ async function fixture(t) {
   const calls = { gather: 0, agent: [], publish: [] };
   const options = {
     stateDir, day, library,
+    async probeNetwork() { return true; },
+    async waitForNetworkRetry() {},
     async gatherInputs() {
       calls.gather += 1;
       return { assignment, brief, evidence, ...archive(library, day) };
@@ -96,6 +98,73 @@ async function fixture(t) {
   };
   return { options, calls, archiveDir, workspace, reservation, candidate, draft };
 }
+
+test("bounded network readiness leaves an offline Pacific date unreserved", async (t) => {
+  const f = await fixture(t);
+  let probes = 0;
+  let waits = 0;
+  // Recover well after a reasonable startup window so a missing bound fails
+  // the test rather than spinning indefinitely.
+  const recoverAtProbe = 100;
+  const result = await runEditor({
+    ...f.options,
+    async probeNetwork() {
+      probes += 1;
+      return probes >= recoverAtProbe;
+    },
+    async waitForNetworkRetry() { waits += 1; },
+  });
+
+  assert.equal(result.status, "blocked");
+  assert.ok(probes > 1 && probes < recoverAtProbe, `expected bounded retries, got ${probes} probes`);
+  assert.equal(waits, probes - 1);
+  await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
+  assert.deepEqual(f.calls.agent, []);
+  assert.deepEqual(f.calls.publish, []);
+});
+
+test("a transient startup network delay does not reserve the date until ready and runs once", async (t) => {
+  const f = await fixture(t);
+  const network = [];
+  const options = {
+    ...f.options,
+    async probeNetwork() {
+      await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
+      const ready = network.length > 0;
+      network.push(ready ? "online" : "offline");
+      return ready;
+    },
+    async waitForNetworkRetry() { network.push("wait"); },
+    async invokeAgent(request) {
+      await readFile(f.reservation);
+      await writeFile(f.candidate, issue);
+      return f.options.invokeAgent(request);
+    },
+  };
+
+  assert.equal((await runEditor(options)).status, "ready");
+  assert.deepEqual(network, ["offline", "wait", "online"]);
+  assert.equal((await runEditor(options)).status, "already_attempted");
+  assert.equal(f.calls.agent.length, 1);
+  assert.deepEqual(f.calls.publish, [{ candidate: f.candidate, library: f.options.library, day }]);
+});
+
+test("check mode gathers preflight inputs without probing the network or reserving a date", async (t) => {
+  const f = await fixture(t);
+  let probes = 0;
+  const result = await runEditor({
+    ...f.options,
+    check: true,
+    async probeNetwork() { probes += 1; return false; },
+  });
+
+  assert.equal(result.status, "checked");
+  assert.equal(probes, 0);
+  assert.equal(f.calls.gather, 1);
+  await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
+  assert.deepEqual(f.calls.agent, []);
+  assert.deepEqual(f.calls.publish, []);
+});
 
 test("starts one bounded first-issue assignment and hands off issue.html after normal exit", async (t) => {
   const f = await fixture(t);
