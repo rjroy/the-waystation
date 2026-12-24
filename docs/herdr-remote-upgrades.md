@@ -57,19 +57,16 @@ native Windows operation has not been verified. Do not test the updater
 or simulate failures on a live profile.
 
 Pin one release and verify its archive against the release checksum. Use
-the [standalone installer's staging procedure](waystation-installer.md#prepare-the-payload)
-on the Linux controller, not its host activation commands. If the release is
-not already staged, stage the verified, expanded `app/` and `herdr/` trees
-from that release:
+the [standalone installer's payload procedure](waystation-installer.md#prepare-the-payload)
+on the Linux controller, not its host install. The updater needs the
+verified, expanded `app/` and `herdr/` trees from that release. Expand the
+archive privately and point `artifact` at it:
 
 ```sh
-artifact='/absolute/releases/waystation-REPLACE_WITH_VERSION'
-node scripts/waystation-install.mjs stage \
-  --artifact /absolute/path/to/verified-expanded-release \
-  --destination "$artifact"
+artifact='/absolute/path/to/verified-expanded-release'
 ```
 
-Keep that staged directory unchanged. `--artifact` is its absolute Linux
+Keep that directory unchanged. `--artifact` is its absolute Linux
 path, not a tarball, a symlink, or a path on the desktop. The updater reads
 only the packaged layout, listed mod files and assets, the package version,
 and the adapter and its approved local imports. It does not copy

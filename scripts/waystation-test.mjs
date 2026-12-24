@@ -5,13 +5,9 @@ import { fileURLToPath } from "node:url";
 
 // Only disposable fixtures: no native OpenCode or Herdr host, real service manager, or external network.
 const tests = [
-  "tests/installer.test.mjs",
-  "tests/installer-activation.test.mjs",
-  "tests/installer-fresh-plan.test.mjs",
-  "tests/installer-fresh.test.mjs",
+  "tests/install-script.test.mjs",
   "tests/installer-herdr.test.mjs",
   "tests/herdr-remote.test.mjs",
-  "tests/installer-runtime.test.mjs",
   "tests/herdr-identity.test.mjs",
   "tests/release-artifact.test.mjs",
   "tests/release-publish.test.mjs",

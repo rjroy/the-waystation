@@ -20,7 +20,7 @@ The release is installed to `~/.local/lib/waystation-service/release`, and every
 Wick Daily is installed unscheduled. Enable it explicitly when you want it:
 `systemctl --user enable --now wick-daily.timer`.
 
-For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md). The older staged-release installer, its plan and approval digest, and the rollback receipt format remain in `docs/waystation-installer.md` for deployments that already use them.
+For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md). The [installer runbook](docs/waystation-installer.md) covers the install sequence, the payload contract, host recovery, and rollback.
 
 ### OpenCode client only
 
@@ -221,7 +221,7 @@ For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in
 
 **The packaged daemon reads saved issues by default.** To publish an authored JSON manuscript without calling a model, [configure the private Magazine socket](docs/waystation-installer.md#optional-local-magazine-publishing) and use `waystation-magazine publish` on the service host. Never forward the socket through ingress.
 
-[Wick Daily](wick-daily/README.md) is Waystation's optional scheduled offline HTML edition. It does not use the JSON publisher. Installing it does not start a run or enable the timer. The separate [`schedule` command](docs/waystation-installer.md#schedule-wick-daily) verifies the applied deployment, requires explicit consent to daily publication, and may start a catch-up run immediately.
+[Wick Daily](wick-daily/README.md) is Waystation's optional scheduled offline HTML edition. It does not use the JSON publisher. Installing it does not start a run or enable the timer. [Scheduling the timer](docs/waystation-installer.md#schedule-wick-daily) is a separate, explicit act that requires consent to daily publication, and it may start a catch-up run immediately.
 
 #### Commissioned Magazine
 

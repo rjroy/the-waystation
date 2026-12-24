@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { cleanAbsolute, layoutPath, managedMods, PlanError, validClientService } from "./waystation-install.mjs";
+import { layoutPath, managedMods, PlanError } from "./waystation-paths.mjs";
 
 export { layoutPath, managedMods };
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -172,12 +172,6 @@ function layoutAnchors(layout, path, code, packaged) {
     emptyObserverSpacer: !observers.length && spacer?.children.length === 0 ? spacer : null };
 }
 
-function addChange(changes, path, before, source, nextBytes = source.bytes) {
-  if (before?.bytes === nextBytes) return;
-  const { mode, uid, gid } = before ?? { mode: source.mode, uid: process.geteuid(), gid: process.getegid() };
-  changes.push({ path, kind: "file", before, after: { bytes: nextBytes, mode, uid, gid } });
-}
-
 function configureClient(props, service, path) {
   const legacy = legacyRouting.filter((key) => Object.hasOwn(props, key));
   if (service === undefined) {
@@ -233,31 +227,4 @@ export function planHerdrLayout({ source, sourcePath, before, path, waystationSe
   }
 
   return edited ? Buffer.from(`${JSON.stringify(layout, null, 2)}\n`).toString("base64") : (before ?? source);
-}
-
-export function planHerdr({ artifact, herdrHome, waystationService }) {
-  if (!cleanAbsolute(artifact)) fail(artifactError, null, "Expected an absolute release path.");
-  if (!cleanAbsolute(herdrHome)) fail(targetError, null, "Expected an absolute Herdr profile path.");
-  if (artifact === herdrHome || artifact.startsWith(`${herdrHome}/`) || herdrHome.startsWith(`${artifact}/`)) {
-    fail(targetError, herdrHome, "The Herdr profile and release must not overlap.");
-  }
-  if (waystationService !== undefined &&
-      (!validClientService(waystationService) || !cleanAbsolute(waystationService.command) ||
-        !isDeepStrictEqual(waystationService.args, [join(artifact, "app/bin/waystation-herdr.mjs")]) ||
-        Object.keys(waystationService).some((key) => !["command", "args", "url", "project"].includes(key)))) {
-    fail(targetError, herdrHome, "Expected waystationService with an HTTPS origin, absolute Node command and staged Herdr client.");
-  }
-  const payload = join(artifact, "herdr");
-  const sourcePath = join(payload, layoutPath);
-  const path = join(herdrHome, layoutPath);
-  const source = managedFile(sourcePath);
-  const before = managedFile(path, herdrHome);
-  const nextBytes = planHerdrLayout({ source: source.bytes, sourcePath, before: before?.bytes, path, waystationService });
-  const changes = [];
-  for (const modFile of managedMods) {
-    const targetPath = join(herdrHome, modFile);
-    addChange(changes, targetPath, managedFile(targetPath, herdrHome), managedFile(join(payload, modFile)));
-  }
-  addChange(changes, path, before, source, nextBytes);
-  return { changes };
 }

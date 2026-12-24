@@ -9,7 +9,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { appBins, cleanAbsolute, inspectPath, layoutPath, managedMods, runInstaller } from "./waystation-install.mjs";
+import { inspectArtifact, stageArtifact } from "./waystation-artifact.mjs";
+import { appBins, cleanAbsolute, inspectPath, layoutPath, managedMods } from "./waystation-paths.mjs";
 
 const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const extractor = fileURLToPath(new URL("./waystation-release-extract.py", import.meta.url));
@@ -125,9 +126,19 @@ async function validate(archive, checksum, scratch, smoke) {
   const unpacked = join(scratch, "unpacked");
   run("python3", ["-I", extractor, snapshot, unpacked], scratch, "archive_invalid");
   const staged = join(scratch, "staged");
-  const { artifact: { version, digest } } = await runInstaller([
-    "stage", "--artifact", unpacked, "--destination", staged,
-  ]);
+  // Preserve the deleted installer's stage checks and failure codes
+  // (stage_destination_invalid here; artifact_incompatible, artifact_missing,
+  // stage_conflict, stage_busy and stage_io bubble up from stageArtifact and
+  // its complete inspection). Passing `true` keeps the complete validation
+  // (packaged files, production dependencies and every managed Herdr file)
+  // that the old stage command performed.
+  const parent = dirname(staged);
+  const parentStat = inspectPath(parent, "directory", { code: "stage_destination_invalid" });
+  if (parentStat.uid !== process.geteuid() || (parentStat.mode & 0o022) !== 0) {
+    fail("stage_destination_invalid", "The destination parent must be owned by and writable only by the publishing user.");
+  }
+  const { artifact } = stageArtifact(unpacked, staged, (path) => inspectArtifact(path, true));
+  const { version, digest } = artifact;
   if (basename(archive) !== archiveName(version)) {
     fail("archive_version_mismatch", "Archive basename does not match the staged package version.");
   }

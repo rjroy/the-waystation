@@ -6,7 +6,7 @@ import { isBuiltin } from "node:module";
 import { dirname, join, posix, win32 } from "node:path";
 import { gzipSync } from "node:zlib";
 import { installedHerdrRouting, layoutPath, managedMods, planHerdrLayout } from "./waystation-herdr.mjs";
-import { cleanAbsolute, validClientService } from "./waystation-install.mjs";
+import { cleanAbsolute, validClientService } from "./waystation-paths.mjs";
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const hash = /^[a-f0-9]{64}$/;

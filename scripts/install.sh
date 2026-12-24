@@ -148,9 +148,11 @@ stage_source() {
   else
     [ -f "$SOURCE" ] || die "release not found: $SOURCE"
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
-    tar -xzf "$SOURCE" -C "$WORK" --strip-components=1 2>/dev/null \
-      || tar -xzf "$SOURCE" -C "$WORK"
+    # A release archive has app/ and herdr/ at its root, like an expanded
+    # release. Extract as it is; do not strip a leading path component.
+    tar -xzf "$SOURCE" -C "$WORK"
     [ -d "$WORK/app" ] || die "archive does not contain app/ at its root"
+    [ -d "$WORK/herdr" ] || die "archive does not contain herdr/ at its root"
   fi
   [ -f "$WORK/app/bin/waystation-service.mjs" ] || die "release has no app/bin/waystation-service.mjs"
   [ -f "$WORK/app/bin/waystation.mjs" ] || die "release has no app/bin/waystation.mjs"
@@ -497,6 +499,8 @@ if [ "$NO_START" = 1 ]; then
   printf 'not starting service (--no-start)\n'
 else
   printf 'starting service\n'
+  # Enable so the daemon survives a logout or reboot, then start it now.
+  systemctl --user enable waystation-service.service || FAILED=1
   systemctl --user start waystation-service.service || FAILED=1
 
   if [ "$FAILED" = 0 ]; then

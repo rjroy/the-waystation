@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync,
-  readSync, readdirSync, renameSync, rmSync, rmdirSync, symlinkSync, writeSync,
+  chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  readlinkSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, symlinkSync, writeSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { appBins, appExports, herdrFiles, inspectPath, isObject, layoutPath, modNames, versionPattern } from "./waystation-paths.mjs";
 
 const payloadTrees = ["app", "herdr"];
 const unsafePathBytes = /[\x00-\x1f\x7f]/;
+
+function pathIsLiteral(path) {
+  return path.length > 0 && !unsafePathBytes.test(path);
+}
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 export class ArtifactError extends Error {
@@ -271,4 +276,97 @@ export function stageArtifact(directory, destination, validate) {
       fail("stage_io", destination, "Cannot remove staging work files or release the destination lock.");
     }
   }
+}
+
+// ------------------------------------------------------------ inspection --
+
+// The release artifact contract. A staged release has exactly two payload
+// trees: the expanded npm application and the Herdr layout and mods.
+function appManifest(app, code, withDigest = false) {
+  const path = join(app, "package.json");
+  // Read the manifest without following links, so a symlinked manifest cannot
+  // stand in for the real one.
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    fail(code, path, "Expected an application manifest.");
+  }
+  let text;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) fail(code, path, "Expected an application manifest.");
+    const bytes = readFileSync(fd);
+    text = bytes.toString("utf8");
+    if (!Buffer.from(text).equals(bytes)) fail(code, path, "Expected a UTF-8 manifest.");
+  } catch (error) {
+    if (error instanceof ArtifactError) throw error;
+    fail(code, path, "Expected an application manifest.");
+  } finally {
+    closeSync(fd);
+  }
+  let pkg;
+  try {
+    pkg = JSON.parse(text);
+  } catch {
+    fail(code, path, "Expected a JSON application manifest.");
+  }
+  const version = typeof pkg?.version === "string" && versionPattern.exec(pkg.version);
+  if (pkg?.name !== "the-waystation" || !version || version[4]?.split(".").some((part) => /^0\d+$/.test(part))) {
+    fail(code, path, "Expected a versioned the-waystation package.");
+  }
+  return withDigest ? { pkg, manifestDigest: createHash("sha256").update(text).digest("hex") } : pkg;
+}
+
+function inspectCompleteArtifact(app, herdr, pkg) {
+  const code = "artifact_incompatible";
+  const manifest = join(app, "package.json");
+  if (pkg.files !== undefined) {
+    if (!Array.isArray(pkg.files)) fail(code, manifest, "Expected a list of packaged application files.");
+    for (const file of pkg.files) {
+      if (typeof file !== "string" || !pathIsLiteral(file) || normalize(file) !== file ||
+          isAbsolute(file) || file === "." || file === ".." || file.startsWith("../") || /[*?[\]{}]/.test(file)) {
+        fail(code, manifest, "Expected literal paths in the packaged application files list.");
+      }
+      inspectPath(join(app, file), "file", { code });
+    }
+  }
+  if (pkg.dependencies !== undefined) {
+    if (!isObject(pkg.dependencies)) fail(code, manifest, "Expected a production dependency map.");
+    for (const name of Object.keys(pkg.dependencies)) {
+      if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)) {
+        fail(code, manifest, "Expected named production dependencies in the expanded application.");
+      }
+      inspectPath(join(app, "node_modules", name, "package.json"), "file", { code });
+    }
+  }
+  for (const file of herdrFiles) inspectPath(join(herdr, file), "file", { code });
+}
+
+// Validate a release directory and return its manifest identity. `complete`
+// additionally checks the packaged file list, production dependencies and
+// every managed Herdr file.
+export function inspectArtifact(directory, complete = false) {
+  const code = "artifact_incompatible";
+  inspectPath(directory, "directory", { code, missing: "artifact_missing" });
+  const app = join(directory, "app");
+  const { pkg, manifestDigest } = appManifest(app, code, true);
+  if (pkg.type !== "module") fail(code, join(app, "package.json"), "Expected an ES module application.");
+  for (const [field, entries] of [["bin", appBins], ["exports", appExports]]) {
+    for (const [key, relative] of Object.entries(entries)) {
+      if (pkg[field]?.[key] !== relative) {
+        fail(code, join(app, "package.json"), `Expected ${field} entry ${key} to point to ${relative}.`);
+      }
+      inspectPath(join(app, relative), "file", { code });
+    }
+  }
+  const herdr = join(directory, "herdr");
+  inspectPath(join(herdr, layoutPath), "file", { code });
+  for (const name of modNames) {
+    for (const file of ["mod.json", "main.js"]) {
+      inspectPath(join(herdr, "mods", name, file), "file", { code });
+    }
+  }
+  if (complete) inspectCompleteArtifact(app, herdr, pkg);
+  return { directory, version: pkg.version, manifest: pkg, manifestDigest };
 }

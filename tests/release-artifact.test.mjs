@@ -9,7 +9,7 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { planHerdr } from "../scripts/waystation-herdr.mjs";
+import { managedFile, managedMods, planHerdrLayout } from "../scripts/waystation-herdr.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const entrypoint = "scripts/waystation-release.mjs";
@@ -72,6 +72,32 @@ function workBottom(layout) {
 
 function hash(path, algorithm, encoding) {
   return createHash(algorithm).update(readFileSync(path)).digest(encoding);
+}
+
+// The old whole-profile planner was removed with the installer; rebuild the
+// same change list from the remaining exports: managedFile for source/target
+// bytes and planHerdrLayout for the layout bytes (no waystationService here).
+function planHerdrChanges(artifact, herdrHome) {
+  const payload = join(artifact, "herdr");
+  const sourcePath = join(payload, herdrLayout);
+  const path = join(herdrHome, herdrLayout);
+  const source = managedFile(sourcePath);
+  const before = managedFile(path, herdrHome);
+  const nextBytes = planHerdrLayout({ source: source.bytes, sourcePath, before: before?.bytes, path });
+  const changes = [];
+  for (const modFile of managedMods) {
+    const targetPath = join(herdrHome, modFile);
+    const targetBefore = managedFile(targetPath, herdrHome);
+    const targetAfter = managedFile(join(payload, modFile));
+    if (targetBefore?.bytes !== targetAfter.bytes) {
+      changes.push({ path: targetPath, before: targetBefore, after: targetAfter });
+    }
+  }
+  if (before?.bytes !== nextBytes) {
+    const { mode, uid, gid } = before ?? source;
+    changes.push({ path, before, after: { bytes: nextBytes, mode, uid, gid } });
+  }
+  return changes;
 }
 
 function fixture(t) {
@@ -273,7 +299,7 @@ test("build packages the versioned npm app, locked dependencies, and Wick Magazi
   requireSuccess(validate(f, archive, checksum, checkout));
 
   function assertPlansWick(herdrHome) {
-    const { changes } = planHerdr({ artifact: expanded, herdrHome });
+    const changes = planHerdrChanges(expanded, herdrHome);
     for (const path of [...wickModFiles, wickIcon]) {
       const change = changes.find(entry => entry.path === join(herdrHome, path));
       assert.ok(change, `the Herdr installer must plan ${path} for ${basename(herdrHome)}`);
@@ -323,13 +349,13 @@ test("build packages the versioned npm app, locked dependencies, and Wick Magazi
   for (const change of changes) write(change.path, Buffer.from(change.after.bytes, "base64"));
   assert.deepEqual(json(upgradedLayout), localLayout);
   assert.deepEqual(readFileSync(join(upgraded, "settings.json")), settingsBefore);
-  assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, []);
+  assert.deepEqual(planHerdrChanges(expanded, upgraded), []);
 
   workBottom(localLayout).children = [{
     id: "local-footer", type: "block", content: { mod: "my-notes", props: { text: "Keep me" } },
   }];
   writeJson(upgradedLayout, localLayout);
-  assert.deepEqual(planHerdr({ artifact: expanded, herdrHome: upgraded }).changes, [],
+  assert.deepEqual(planHerdrChanges(expanded, upgraded), [],
     "an occupied work-bottom spacer must be left alone");
 });
 

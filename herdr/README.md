@@ -90,9 +90,10 @@ its matching mods together when rolling back to an earlier revision; use
 Creations, Observations, What’s next?, and the native Wick Magazine reader get
 their adapter, default URL, and optional project pin from `waystationService`
 on the installed layout’s `spaces` block. The checked-in layout does not
-supply those values. Use the
-[standalone installer](../docs/waystation-installer.md#describe-the-host)
-where applicable. If configuring the installed layout yourself, use the
+supply those values. The
+[standalone installer](../docs/waystation-installer.md#what-it-installs)
+writes them when you pass `--url`. If configuring the installed layout
+yourself, use the
 absolute path to the local Node executable as `command`. Set `args` to the
 one absolute path to the packaged `bin/waystation-herdr.mjs` on that machine.
 For example, on Linux:
@@ -417,20 +418,23 @@ The repository's sidebar behavior tests can also be run from the root:
 node --experimental-vm-modules --test herdr/tests/waystation-sidebar.test.mjs
 ```
 
-For an **installed profile update**, do not repeat the fresh-profile layout
-copy: that would overwrite live layout properties. First confirm the
-[reader-first rollout guard](../README.md#observation-reader-rollout). Use the
-[standalone installer](../docs/waystation-installer.md) and review its Herdr
-plan before applying it. The installer moves the consecutive `spaces`,
-`agents`, and `observations` blocks of a standard flat `sidebar-lists` into
-the weighted `sidebar-upper` column. It keeps `wick` immediately after that
-column, adding it if missing. It updates the managed `spaces` routing to
-`waystationService`; the local URL override remains in its separate profile
-file. Unrelated props, existing block sizes, and Herdr session and state files
-are preserved. If the installer rejects
+For an **installed profile update**, first confirm the
+[reader-first rollout guard](../README.md#observation-reader-rollout). The
+[standalone installer](../docs/waystation-installer.md) copies the packaged
+layout and the managed mods over the installed ones, so it **overwrites live
+layout properties**. Back up a customized profile with the
+[migration backup](#migrate-an-existing-custom-profile) procedure before
+installing over it. The installer keeps only the `waystationService.project`
+pin from the installed layout; the local URL override remains in its separate
+profile file. Herdr session and state files are outside the managed paths and
+are not touched. If the installer rejects
 your custom layout as ambiguous, back it up using the
 [migration backup](#migrate-an-existing-custom-profile) procedure and reconcile
 the sidebar structure in a sandbox before updating it.
+
+The remote updater takes a different path: it plans a change against the
+installed profile and preserves unrelated props, existing block sizes, and
+session state. Use it when the layout must survive an update.
 
 On Herdr-app 0.1.21, a running window may see the copied layout before
 it discovers the new mod. If `status` reports `no mod folder` despite

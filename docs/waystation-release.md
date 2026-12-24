@@ -36,11 +36,12 @@ the same `app/`. No credentials, source approvals, or saved editions belong in
 the artifact. Packaging does not run Wick Daily or activate a timer.
 npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
-checksum, validates and stages the artifact through the installer, and
-checks the staged candidate in scratch space. The fresh-install plan covers
-OpenCode and Herdr HTTPS settings and the Wick Daily unit and reader targets
-with `scheduled: false`. Smoke probes the staged daemon over its private Unix
-socket; it does not apply the plan, contact the configured HTTPS origin,
+checksum, validates and stages the artifact, and then installs it with
+`scripts/install.sh` into a scratch home. It checks that the install produced
+the CLI link, the service unit, the Herdr layout with its `waystationService`
+routing, and the Wick Daily unit and timer, and that the timer is not
+enabled. Smoke probes the staged daemon over its private Unix
+socket; it does not contact the configured HTTPS origin,
 start Wick Daily, or exercise a live user manager. Keep the archive and
 checksum together.
 

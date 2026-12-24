@@ -76,17 +76,15 @@ paid usage and credit overages are off; login status cannot verify billing.
 ## Prepare the host and private inputs
 
 Install Wick Daily through the [standalone Waystation installer](../docs/waystation-installer.md),
-with `activation.herdr: true` and `activation.wickDaily: true` in the
-[host settings](../docs/waystation-installer.md#host-settings-reference).
-One release supplies the Waystation daemon, OpenCode plugin, Herdr
-layout and mods, and Wick Daily. In the same transaction, the installer
+with the `--wick-daily` flag. One release supplies the Waystation daemon,
+OpenCode plugin, Herdr layout and mods, and Wick Daily. The same run
 registers the Wick Daily units beside `waystation-service.service` and
 installs the reader in the managed Herdr profile. The units use
-`app/wick-daily/` in the staged release. Do not install a separate Wick
+`app/wick-daily/` in the installed release. Do not install a separate Wick
 package, link the units by hand, or copy the reader from another deployment.
-Apply does not generate an issue or enable the timer. After verification,
-the installer's separate [`schedule` command](../docs/waystation-installer.md#schedule-wick-daily)
-can enable the timer with explicit consent to daily publication.
+The install does not generate an issue or enable the timer. After
+verification, [scheduling the timer](../docs/waystation-installer.md#schedule-wick-daily)
+is a separate, explicit act with consent to daily publication.
 
 On the Linux service host, prepare these inputs as the Waystation service
 owner, without `sudo`. Keep them outside the staged release and out of source
@@ -149,8 +147,8 @@ control.
    restoring onto a different host, check that its registered projects still
    resolve to the intended checkouts before using the restored policy.
 
-Use the installer's [plan, apply, and verify steps](../docs/waystation-installer.md#activate-and-verify)
-to review and install the units. Keep the timer disabled through verification.
+Use the installer's [install and verify steps](../docs/waystation-installer.md#the-install-sequence)
+to install the units. Keep the timer disabled through verification.
 Do not edit managed units or add timer drop-ins; the installer treats those
 as deployment conflicts. The Herdr reader
 opens files on the host with the local library; it does not serve the archive
@@ -199,24 +197,18 @@ journalctl --user -u wick-daily.service -n 50
 readlink "$HOME/.local/share/wick/latest.html"
 ```
 
-After reviewing verification and separately approving daily publication, run
-the installer's `schedule` command from the trusted installer checkout. Use
-the original host config, completed apply receipt, and approved plan digest.
-The command rechecks readiness. The timer can catch up immediately, so consent
-must cover possible publication now as well as future runs.
+After reviewing verification and separately approving daily publication, enable
+the timer from the deployment host. The timer can catch up immediately, so
+consent must cover possible publication now as well as future runs.
 
 ```sh
-node scripts/waystation-install.mjs schedule \
-  --config "$host" --receipt "$receipt" --approve "$digest" \
-  --consent daily-publication
-node scripts/waystation-install.mjs verify \
-  --config "$host" --receipt "$receipt" --approve "$digest"
+systemctl --user enable --now wick-daily.timer
+systemctl --user list-timers --all wick-daily.timer
 ```
 
-There is no prompt. When the timer is enabled and waiting, `verify` reports
-`wickDaily.scheduled: true` and the future `wickDaily.nextRun` from systemd.
-When it is cleanly disabled, `verify` reports `scheduled: false` with an
-`enableCommand` and `warning`, but no `nextRun`. If a catch-up run is active,
+There is no prompt. When the timer is enabled and waiting, `list-timers`
+reports the future run from systemd. When it is cleanly disabled, the timer
+is absent from the list. If a catch-up run is active,
 scheduling or verification can report an error even though the timer is
 enabled. Check the journal and verify again after the run finishes instead
 of retrying scheduling. Use the journal to confirm any resulting publication.
@@ -227,7 +219,7 @@ The timer runs at **05:00 Pacific** (`America/Los_Angeles`, including
 daylight saving). `Persistent=true` can trigger a catch-up immediately when
 the user manager or timer comes back. A catch-up uses today's Pacific date, not a
 backfill of missed editions. An existing date reservation prevents another
-assignment. Before planning or applying a new upgrade, rolling back, or doing
+assignment. Before installing a new release, rolling back, or doing
 other maintenance that changes the managed deployment, disable and stop the
 timer and inspect both units. There is no installer command to pause it.
 
@@ -248,7 +240,7 @@ could start either unit. If the service is
 `failed`, inspect its journal before clearing the failure with
 `systemctl --user reset-failed wick-daily.service`. Leave the timer disabled
 until maintenance is complete and scheduling is approved again. A normal
-`verify` or unchanged reapply of the same deployment does not require pausing
+install of the same release does not require pausing
 a timer that is enabled and waiting for its next run.
 
 ## Logs and recovery
