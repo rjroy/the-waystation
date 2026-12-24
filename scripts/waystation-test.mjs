@@ -15,7 +15,6 @@ const tests = [
   "tests/herdr-identity.test.mjs",
   "tests/release-artifact.test.mjs",
   "tests/release-publish.test.mjs",
-  "tests/waystation-nightly.test.mjs",
   "tests/allocator-continuity.test.mjs",
   "tests/doctor.test.mjs",
   "tests/service-client.test.mjs",

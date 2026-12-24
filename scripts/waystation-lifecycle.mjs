@@ -1023,11 +1023,11 @@ async function rotatePredecessor(transaction, journal, runtime) {
     try { pins = await runtime.deploymentPins(paths); } catch (error) {
       const detail = error instanceof PlanError && error.code === "runtime_pin_unavailable" &&
         /^\/proc\/<pid>\/(?:cmdline|cwd|exe|environ|maps|fd)$/.test(error.path) ? ` (${error.path})` : "";
-      retentionCheck(false, `Could not inspect the effective nightly or Wick Daily units or running processes${detail}.`);
+      retentionCheck(false, `Could not inspect the effective Wick Daily units or running processes${detail}.`);
     }
     retentionCheck(Array.isArray(pins) && pins.every(cleanAbsolute), "Deployment pin discovery returned invalid paths.");
     retentionCheck(!pins.some((pin) => referencesRetirement(pin, paths) ||
-      referencesRetirement(realpathSync(pin), paths)), "The nightly job, Wick Daily or a running process pins the retirement pair.");
+      referencesRetirement(realpathSync(pin), paths)), "Wick Daily or a running process pins the retirement pair.");
     liveRetirementReferences(host, home, root, paths, predecessors);
 
     // Recheck the evidence after awaited probes, before crossing the deletion boundary.

@@ -73,7 +73,6 @@
     "bin/waystation-magazine.mjs",
     "docs/wick-editor-assignment.md",
     "docs/wick-editorial-brief.md",
-    "scripts/waystation-nightly.mjs",
     "wick-daily/README.md",
     "wick-daily/archive.mjs",
     "wick-daily/editor.mjs",

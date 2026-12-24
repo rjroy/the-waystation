@@ -318,7 +318,7 @@ git commit --only -m "Save Waystation data" -- data ':(top,exclude)data/dashboar
 
 Publish explicitly with `git push origin HEAD:refs/heads/master` if that is the intended destination. Recovery uses ordinary Git (`git checkout`, `git revert`, `git log`). Git history also records issue ID reservations. Creation and project rename refuse to proceed if a historical reservation is missing from the live ledger. Reconcile a rolled-back ledger with Git history, not by deleting IDs.
 
-The [nightly runbook](docs/waystation-nightly.md) replaces the retired `waystation-backup` job. The job requires a local store and passing integrity checks before staging. It uses the same archive exclusion, preserves unrelated staged files, and pushes to `origin/master` even on an unchanged run so failed pushes can be retried. Installing Waystation does not activate the timer.
+The `waystation-backup` job and its nightly script are retired. Backups are ordinary Git commits of `data/` made by hand, as described above.
 
 ### Historical Wick Dashboard data
 

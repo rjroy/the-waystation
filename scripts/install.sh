@@ -324,22 +324,6 @@ install_wick_daily() {
   printf '  note   Wick Daily installed but NOT scheduled. Run: systemctl --user enable --now wick-daily.timer\n'
 }
 
-# The nightly backup drop-in pins a script inside the release. If the release
-# moves, the drop-in must move with it or the backup breaks.
-install_backup_dropin() {
-  [ -f "$RELEASE_DIR/app/scripts/waystation-nightly.mjs" ] || return 0
-  dropin_dir="$UNIT_DIR/waystation-backup.service.d"
-  dropin="$dropin_dir/10-plain-git.conf"
-  mkdir -p "$dropin_dir"
-  write_if_changed "$dropin" "$(cat <<EOF
-[Service]
-Environment="WAYSTATION_STORE=$STORE"
-ExecStart=
-ExecStart="$NODE_BIN" "$RELEASE_DIR/app/scripts/waystation-nightly.mjs"
-EOF
-)"
-}
-
 render_wick_unit() {
   cat <<EOF
 [Unit]
@@ -462,7 +446,6 @@ ln -sfn -- "$RELEASE_DIR/app/bin/waystation.mjs" "$CLI"
 install_herdr
 update_opencode
 install_wick_daily
-install_backup_dropin
 
 systemctl --user daemon-reload
 

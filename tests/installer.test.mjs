@@ -35,7 +35,7 @@ function writePackage(dir, packageVersion) {
   writeJson(join(dir, "package.json"), {
     name: "the-waystation", version: packageVersion, type: "module", bin, exports,
   });
-  for (const path of [...Object.values(bin), ...Object.values(exports), "scripts/waystation-nightly.mjs"]) {
+  for (const path of [...Object.values(bin), ...Object.values(exports)]) {
     write(join(dir, path), [
       'import { writeFileSync } from "node:fs";',
       'writeFileSync(new URL("./unexpected-command", import.meta.url), "Waystation app executed during plan");',

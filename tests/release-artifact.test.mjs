@@ -27,7 +27,7 @@ const manifest = {
   },
   exports: { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" },
   files: ["bin/waystation.mjs", "bin/waystation-service.mjs",
-    "bin/waystation-migrate.mjs", herdrClient, nightlyScript, "src/server.mjs", "src/tui.tsx"],
+    "bin/waystation-migrate.mjs", herdrClient, "src/server.mjs", "src/tui.tsx"],
   dependencies: { "release-fixture-prod": "^1.0.0" },
   devDependencies: { "release-fixture-dev": "^1.0.0" },
 };
@@ -211,13 +211,14 @@ test("the source package ships the Herdr client at its installed application pat
   assert.ok(pack.files.some(({ path }) => path === herdrClient), `npm pack must include ${herdrClient}`);
 });
 
-test("the source package ships the nightly script and excludes the retired backup entrypoint", (t) => {
+test("the source package excludes the retired backup entrypoint and nightly script", (t) => {
   const f = fixture(t);
   const result = run(f, "npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], repo);
   requireSuccess(result);
   const [pack] = JSON.parse(result.stdout);
-  assert.ok(pack.files.some(({ path }) => path === nightlyScript), `npm pack must include ${nightlyScript}`);
   assert.ok(!pack.files.some(({ path }) => path === "bin/waystation-backup.mjs"));
+  assert.ok(!pack.files.some(({ path }) => path === nightlyScript),
+    `npm pack must not include ${nightlyScript}`);
 });
 
 test("build packages the versioned npm app, locked dependencies, and Wick Magazine for clean and upgraded Herdr profiles", (t) => {

@@ -50,7 +50,7 @@ function packPlugin(fixture, env, probe) {
     for (const entry of manifest.files) {
       const parts = entry.split("/");
       const markdownDoc = parts[0] === "docs" && parts.length === 2 && extname(entry) === ".md";
-      const fileOnly = markdownDoc || entry === "scripts/waystation-nightly.mjs";
+      const fileOnly = markdownDoc;
       assert.ok((["src", "bin", "dist"].includes(parts[0]) || fileOnly) &&
         parts.every((part) => /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(part)),
         `unsafe or unsupported package files entry: ${entry}`);

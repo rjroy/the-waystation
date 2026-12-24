@@ -40,8 +40,7 @@ function writeApp(dir, version, marker, { magazineCli = false } = {}) {
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   writeJson(join(dir, "package.json"), { name: "the-waystation", version, type: "module", bin, exports });
-  const scripts = version === nextVersion ? ["scripts/waystation-nightly.mjs"] : [];
-  for (const entry of [...Object.values(bin), ...Object.values(exports), ...scripts]) {
+  for (const entry of [...Object.values(bin), ...Object.values(exports)]) {
     write(join(dir, entry), `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(marker)}, "executed fixture app");
@@ -448,7 +447,7 @@ function lifecycleDriver(f, command, {
             oldPairPresent: rotation.every((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
           });
         }
-        if (${failDeploymentPins}) throw new Error("fixture: nightly deployment pin unavailable");
+        if (${failDeploymentPins}) throw new Error("fixture: deployment pin unavailable");
         return ${JSON.stringify(deploymentPins)};
       },
       ` : ""}
@@ -1496,13 +1495,13 @@ test("rotation keeps A when its old CLI still points to A outside the current CL
   assert.equal(realpathSync(c.cli), join(c.nextAppDir, "bin/waystation.mjs"));
 });
 
-for (const reason of ["nightly pin", "unavailable pin data", "missing A receipt", "extra backup", "ambiguous B receipt"]) {
+for (const reason of ["deployment pin", "unavailable pin data", "missing A receipt", "extra backup", "ambiguous B receipt"]) {
   test(`a successful C apply does not retire A with ${reason}`, (t) => {
     const { root, a, b, c } = rotationFixture(t);
     const preserved = [a.artifact, a.transaction, b.transaction];
     let options;
-    if (reason === "nightly pin") {
-      options = { deploymentPins: [join(a.nextAppDir, "scripts/waystation-nightly.mjs")] };
+    if (reason === "deployment pin") {
+      options = { deploymentPins: [join(a.nextAppDir, "scripts/waystation-backup.mjs")] };
     } else if (reason === "unavailable pin data") {
       options = { failDeploymentPins: true };
     } else if (reason === "missing A receipt") {

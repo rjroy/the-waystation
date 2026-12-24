@@ -30,12 +30,10 @@ node scripts/waystation-release.mjs smoke --archive "$archive" --checksum "$arch
 ```
 
 The build uses the package's npm file selection and lockfile and bundles the
-Herdr payload. The staged application includes the [nightly Git script](waystation-nightly.md)
-under `app/scripts/` and [Wick Daily](../wick-daily/README.md) under
+Herdr payload. The staged application includes [Wick Daily](../wick-daily/README.md) under
 `app/wick-daily/`, with the editorial documents and production dependencies in
 the same `app/`. No credentials, source approvals, or saved editions belong in
-the artifact. Packaging does not run the nightly script, run Wick Daily, or
-activate a timer.
+the artifact. Packaging does not run Wick Daily or activate a timer.
 npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
 checksum, validates and stages the artifact through the installer, and

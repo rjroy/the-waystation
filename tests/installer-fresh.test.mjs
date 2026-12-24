@@ -35,7 +35,7 @@ function writeArtifact(path, marker) {
   };
   const exports = { ".": "./src/server.mjs", "./tui": "./src/tui.tsx" };
   write(join(path, "app/package.json"), JSON.stringify({ name: "the-waystation", version: "3.1.0", type: "module", bin, exports }));
-  for (const entry of [...Object.values(bin), ...Object.values(exports), "scripts/waystation-nightly.mjs"]) {
+  for (const entry of [...Object.values(bin), ...Object.values(exports)]) {
     write(join(path, "app", entry), `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(marker)}, "unexpected execution");\n`, 0o700);
   }

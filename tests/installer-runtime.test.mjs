@@ -339,24 +339,18 @@ function systemdExecStart(node, script) {
 }
 
 function deploymentPinFixture(t, {
-  procArgs, inaccessibleLinks = false, nightlyLoaded = true, hook, workingDirectory = "", wickLoaded = false,
+  procArgs, inaccessibleLinks = false, wickLoaded = false,
   wickWorkingDirectoryBang = false, wickTimerPinsOldRelease = false,
 } = {}) {
   const { directory, node } = fixture(t, { registered: false });
   const procRoot = join(directory, "proc");
   const proc = join(procRoot, String(mainPid));
   const oldRelease = join(directory, "releases", "old");
-  const nightly = join(directory, "releases/nightly/app/scripts/waystation-nightly.mjs");
-  const backup = "waystation-backup.service";
-  const hookFields = ["ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"];
-  const fields = ["LoadState", "NeedDaemonReload", "WorkingDirectory", "ExecStart", ...hookFields];
-  const expected = ["systemctl", "--user", "show", "--all", `--property=${fields.join(",")}`, "--", backup];
   const wickPath = join(directory, "config/systemd/user", wickService);
   const timerFragment = wickTimerPinsOldRelease ? join(oldRelease, "app/systemd/user", wickTimer) : undefined;
   const wickCwd = join(oldRelease, "app/wick-daily");
   const wickWorkingDirectory = wickWorkingDirectoryBang ? `!${wickCwd}` : wickCwd;
   const calls = [];
-  const cwd = typeof workingDirectory === "function" ? workingDirectory(oldRelease) : workingDirectory;
   mkdirSync(procRoot, { mode: 0o700 });
   if (procArgs) {
     const args = typeof procArgs === "function" ? procArgs(oldRelease, directory) : procArgs;
@@ -368,8 +362,6 @@ function deploymentPinFixture(t, {
     symlinkSync(directory, join(proc, "cwd"));
     symlinkSync(node, join(proc, "exe"));
   }
-  mkdirSync(dirname(nightly), { recursive: true, mode: 0o700 });
-  writeFileSync(nightly, "", { mode: 0o600, flag: "wx" });
   if (wickLoaded) {
     mkdirSync(wickCwd, { recursive: true, mode: 0o700 });
     writeFileSync(join(wickCwd, "editor.mjs"), "", { mode: 0o600 });
@@ -403,31 +395,22 @@ function deploymentPinFixture(t, {
           ExecStart: wickLoaded ? systemdExecStart(node, "editor.mjs") : undefined,
         }));
       }
-      assert.deepEqual(call, expected);
-      // systemctl show --all does not print empty Exec* arrays for a loaded unit.
-      const lines = nightlyLoaded ? [
-        "LoadState=loaded",
-        `ExecStart=${systemdExecStart(node, nightly)}`,
-        `WorkingDirectory=${cwd}`,
-        "NeedDaemonReload=no",
-        ...(hook ? [`${hook}={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`] : []),
-      ] : ["LoadState=not-found"];
-      return { stdout: `${lines.join("\n")}\n`, stderr: "" };
+      throw new Error(`unexpected command: ${call.join(" ")}`);
     },
   });
   function assertShow() {
     const wickCalls = calls.filter((call) => [wickService, wickTimer].includes(call.at(-1)));
-    assert.deepEqual(calls.filter((call) => !wickCalls.includes(call)), [expected]);
+    assert.deepEqual(calls.filter((call) => !wickCalls.includes(call)), []);
     for (const call of wickCalls) assertReadOnlyShow(call, call.at(-1));
     if (wickLoaded) assert.equal(wickCalls.filter((call) => call.at(-1) === wickService).length, 1);
     if (timerFragment) assert.equal(wickCalls.filter((call) => call.at(-1) === wickTimer).length, 1);
   }
-  return { runtime, oldRelease, node, nightly, timerFragment, assertShow };
+  return { runtime, oldRelease, node, timerFragment, assertShow };
 }
 
-test("runtime deployment pins accept omitted empty nightly hooks in real systemctl output", async (t) => {
-  const { runtime, oldRelease, node, nightly, assertShow } = deploymentPinFixture(t);
-  assert.deepEqual(await runtime.deploymentPins([oldRelease]), [node, nightly]);
+test("runtime deployment pins report no pins when nothing references a release", async (t) => {
+  const { runtime, oldRelease, assertShow } = deploymentPinFixture(t);
+  assert.deepEqual(await runtime.deploymentPins([oldRelease]), []);
   assertShow();
 });
 
@@ -435,7 +418,7 @@ test("runtime deployment pins retain an app used by the dormant Wick Daily servi
   for (const [name, wickWorkingDirectoryBang] of [["absolute WorkingDirectory", false], ["! prefix", true]]) {
     await t.test(name, async (subtest) => {
       const { runtime, oldRelease, assertShow } = deploymentPinFixture(subtest, {
-        nightlyLoaded: false, wickLoaded: true, wickWorkingDirectoryBang,
+        wickLoaded: true, wickWorkingDirectoryBang,
       });
       const pins = await runtime.deploymentPins([oldRelease]);
       assert.ok(pins.some((pin) => pin === oldRelease || pin.startsWith(`${oldRelease}/`)));
@@ -446,7 +429,7 @@ test("runtime deployment pins retain an app used by the dormant Wick Daily servi
 
 test("runtime deployment pins keep the effective Wick Daily timer fragment from another unit root", async (t) => {
   const { runtime, oldRelease, timerFragment, assertShow } = deploymentPinFixture(t, {
-    nightlyLoaded: false, wickTimerPinsOldRelease: true,
+    wickTimerPinsOldRelease: true,
   });
   assert.ok((await runtime.deploymentPins([oldRelease])).includes(timerFragment));
   assertShow();
@@ -454,30 +437,17 @@ test("runtime deployment pins keep the effective Wick Daily timer fragment from 
 
 test("runtime deployment pins normalize a single systemd WorkingDirectory bang", async (t) => {
   const home = deploymentPinFixture(t, { workingDirectory: "!/home/operator" });
-  assert.deepEqual(await home.runtime.deploymentPins([home.oldRelease]), [home.node, home.nightly, "/home/operator"]);
+  assert.deepEqual(await home.runtime.deploymentPins([home.oldRelease]), []);
   home.assertShow();
 
   const inside = deploymentPinFixture(t, { workingDirectory: (release) => `!${join(release, "app")}` });
-  assert.deepEqual(await inside.runtime.deploymentPins([inside.oldRelease]),
-    [inside.node, inside.nightly, join(inside.oldRelease, "app")]);
+  assert.deepEqual(await inside.runtime.deploymentPins([inside.oldRelease]), []);
   inside.assertShow();
-
-  const malformed = deploymentPinFixture(t, { workingDirectory: "!!/home/operator" });
-  await assert.rejects(malformed.runtime.deploymentPins([malformed.oldRelease]), { code: "runtime_pin_unavailable" });
-  malformed.assertShow();
 });
-
-for (const hook of ["ExecCondition", "ExecStartPre"]) {
-  test(`runtime deployment pins reject a populated nightly ${hook}`, async (t) => {
-    const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, { hook });
-    await assert.rejects(runtime.deploymentPins([oldRelease]), { code: "runtime_pin_unavailable" });
-    assertShow();
-  });
-}
 
 test("runtime deployment pins do not block on an unrelated absolute command with inaccessible proc links", async (t) => {
   const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
-    nightlyLoaded: false, procArgs: ["/usr/lib/systemd/systemd", "--user"], inaccessibleLinks: true,
+    procArgs: ["/usr/lib/systemd/systemd", "--user"], inaccessibleLinks: true,
   });
   assert.deepEqual(await runtime.deploymentPins([oldRelease]), []);
   assertShow();
@@ -485,7 +455,7 @@ test("runtime deployment pins do not block on an unrelated absolute command with
 
 test("runtime deployment pins retain a visible absolute release argument despite inaccessible proc links", async (t) => {
   const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
-    nightlyLoaded: false, procArgs: (release) => ["/usr/bin/node", `${release}/app/bin/waystation-service.mjs`],
+    procArgs: (release) => ["/usr/bin/node", `${release}/app/bin/waystation-service.mjs`],
     inaccessibleLinks: true,
   });
   const pins = await runtime.deploymentPins([oldRelease]);
@@ -496,7 +466,6 @@ test("runtime deployment pins retain a visible absolute release argument despite
 
 test("runtime deployment pins retain a release referenced only by a symlinked process argument", async (t) => {
   const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
-    nightlyLoaded: false,
     procArgs(release) {
       const script = join(release, "app/bin/waystation-service.mjs");
       const link = join(dirname(release), "service-alias.mjs");
@@ -513,7 +482,6 @@ test("runtime deployment pins retain a release referenced only by a symlinked pr
 
 test("runtime deployment pins resolve a bare extensionless Node script from the process working directory", async (t) => {
   const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
-    nightlyLoaded: false,
     procArgs(release, cwd) {
       symlinkSync(join(release, "app/bin/waystation-service.mjs"), join(cwd, "service"));
       return [process.execPath, "service"];
@@ -531,7 +499,7 @@ for (const [description, procArgs, diagnostic] of [
 ]) {
   test(`runtime deployment pins fail closed for ${description}`, async (t) => {
     const { runtime, oldRelease, assertShow } = deploymentPinFixture(t, {
-      nightlyLoaded: false, procArgs, inaccessibleLinks: true,
+      procArgs, inaccessibleLinks: true,
     });
     await assert.rejects(runtime.deploymentPins([oldRelease]), { code: "runtime_pin_unavailable", message: diagnostic });
     assertShow();

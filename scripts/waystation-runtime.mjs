@@ -796,34 +796,7 @@ export function createUserServiceRuntime({
   }
 
   async function deploymentPins(directories) {
-    const nightly = "waystation-backup.service";
-    const fields = ["LoadState", "NeedDaemonReload", "WorkingDirectory", "ExecStart", ...serviceHooks];
-    const { stdout } = await systemctl(nightly, ["show", "--all", `--property=${fields.join(",")}`, "--", nightly]);
-    const values = new Map();
-    const unavailable = () => fail("runtime_pin_unavailable", nightly, "Cannot determine the effective nightly deployment pin.");
-    for (const line of stdout.trimEnd().split("\n")) {
-      const index = line.indexOf("=");
-      const field = line.slice(0, index);
-      if (index < 0 || !fields.includes(field) || values.has(field)) unavailable();
-      values.set(field, line.slice(index + 1));
-    }
     const pins = [];
-    if (values.get("LoadState") !== "not-found") {
-      if (values.get("LoadState") !== "loaded" || values.get("NeedDaemonReload") !== "no" ||
-          serviceHooks.some((field) => (values.get(field) ?? "") !== "")) unavailable();
-      // Recognize the documented plain-Node cutover, not arbitrary wrappers or shell commands.
-      const command = /^\{ path=([^ ;]+) ; argv\[\]=([^ ;]+) ([^ ;]+) ; [^{}]*\}$/.exec(values.get("ExecStart") ?? "");
-      if (!command || command[1] !== command[2] || !cleanAbsolute(command[1]) ||
-          !["node", "nodejs"].includes(basename(command[1])) || !cleanAbsolute(command[3]) ||
-          basename(command[3]) !== "waystation-nightly.mjs") unavailable();
-      pins.push(command[1], command[3]);
-      const workingDirectory = values.get("WorkingDirectory");
-      if (workingDirectory !== "") {
-        const cwd = workingDirectory?.replace(/^!(?=\/)/, "");
-        if (!cleanAbsolute(cwd)) unavailable();
-        pins.push(cwd);
-      }
-    }
     pins.push(...await wickDeploymentPins());
     pins.push(...await wickTimerDeploymentPins());
     const running = await runningDeploymentPin(directories, procRoot, readProcLink);

@@ -29,7 +29,7 @@ function writeArtifact(directory, source, { packageVersion, validShape = true, m
   write(join(source, "app/package.json"), JSON.stringify({
     name: "the-waystation", type: "module", version: packageVersion, bin, exports,
   }));
-  for (const path of [...Object.values(bin), ...Object.values(exports), "scripts/waystation-nightly.mjs"]) {
+  for (const path of [...Object.values(bin), ...Object.values(exports)]) {
     write(join(source, "app", path), `import { writeFileSync } from "node:fs";
 // ${variant} payload
 writeFileSync(${JSON.stringify(marker)}, "unexpected execution");
