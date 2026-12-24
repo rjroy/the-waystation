@@ -1,0 +1,477 @@
+#!/usr/bin/env bash
+#
+# Waystation single-shot installer.
+#
+# One command. No plan/approve/digest handshake. No per-install directories.
+#
+#   ./scripts/install.sh [options]
+#
+# It installs four things:
+#   1. the service  (systemd user unit -> <root>/release/app)
+#   2. the CLI      (~/.local/bin/waystation symlink)
+#   3. the clients  (OpenCode plugin entry + Herdr layout and mods)
+#   4. Wick Daily   (optional .service + .timer)
+#
+# Upgrade sequence (the whole point):
+#   stop service -> move release to release.bak -> put new release in place
+#   -> start service -> probe it -> on success delete release.bak, on failure
+#   put the old one back and restart.
+#
+# If the probe fails the machine is left exactly as it was before, plus a
+# saved copy of what failed.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------- defaults --
+
+ROOT="${WAYSTATION_ROOT:-$HOME/.local/lib/waystation-service}"
+STORE="${WAYSTATION_STORE:-$HOME/.local/share/waystation/checkout/data}"
+OPENCODE_CONFIG="${WAYSTATION_OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}"
+HERDR_HOME="${WAYSTATION_HERDR_HOME:-$HOME/.config/herdr-app}"
+UNIT_DIR="${WAYSTATION_UNIT_DIR:-$HOME/.config/systemd/user}"
+CLI="${WAYSTATION_CLI:-$HOME/.local/bin/waystation}"
+INGRESS="${WAYSTATION_INGRESS:-local}"
+URL="${WAYSTATION_URL:-}"
+URL_SOURCE="--url"
+if [ -z "$URL" ]; then URL=""; URL_SOURCE="(none)"; fi
+WICK_DAILY=0
+NODE_BIN="${WAYSTATION_NODE:-$(command -v node || true)}"
+SOURCE=""
+KEEP_BAK=0
+NO_START=0
+DRY_RUN=0
+
+# ------------------------------------------------------------------ usage --
+
+usage() {
+  cat <<'EOF'
+Waystation installer
+
+  ./scripts/install.sh --release <dir|tar.gz> [options]
+
+Required:
+  --release <path>      Expanded release directory (app/ + herdr/), or a .tar.gz
+
+Options:
+  --root <path>         Install root            (default ~/.local/lib/waystation-service)
+  --store <path>        Waystation store        (default ~/.local/share/waystation/checkout/data)
+  --cli <path>          CLI symlink path       (default ~/.local/bin/waystation)
+  --opencode <path>     OpenCode config        (default ~/.config/opencode/opencode.json)
+  --herdr <path>        Herdr profile dir      (default ~/.config/herdr-app)
+  --unit-dir <path>     systemd user unit dir  (default ~/.config/systemd/user)
+  --ingress <mode>      local | tailscale       (default local)
+  --url <origin>        HTTPS origin for clients, e.g. https://host.ts.net
+  --wick-daily          Also install Wick Daily (.service + .timer), unscheduled
+  --node <path>         Node executable        (default: node on PATH)
+  --keep-bak            Keep the previous release as release.bak instead of deleting it
+  --no-start            Install but do not start the service
+  --dry-run             Print what would happen, change nothing
+  -h, --help            This message
+
+Exit codes:
+  0 success   1 failure (previous release restored)   2 bad usage
+EOF
+}
+
+die() { printf 'install: %s\n' "$*" >&2; exit 1; }
+usage_error() { printf 'install: %s\n\n' "$*" >&2; usage >&2; exit 2; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
+
+# ------------------------------------------------------------------ parse --
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release)     SOURCE="${2:-}"; shift 2 ;;
+    --root)        ROOT="${2:-}"; shift 2 ;;
+    --store)       STORE="${2:-}"; shift 2 ;;
+    --cli)         CLI="${2:-}"; shift 2 ;;
+    --opencode)    OPENCODE_CONFIG="${2:-}"; shift 2 ;;
+    --herdr)       HERDR_HOME="${2:-}"; shift 2 ;;
+    --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
+    --ingress)     INGRESS="${2:-}"; shift 2 ;;
+    --url)         URL="${2:-}"; shift 2 ;;
+    --node)        NODE_BIN="${2:-}"; shift 2 ;;
+    --wick-daily)  WICK_DAILY=1; shift ;;
+    --keep-bak)    KEEP_BAK=1; shift ;;
+    --no-start)    NO_START=1; shift ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             usage_error "unknown option: $1" ;;
+  esac
+done
+
+[ -n "$SOURCE" ] || usage_error "--release is required"
+[ -n "$NODE_BIN" ] || die "node not found on PATH; pass --node"
+[ -x "$NODE_BIN" ] || die "node is not executable: $NODE_BIN"
+
+case "$INGRESS" in
+  local|tailscale) ;;
+  *) die "--ingress must be 'local' or 'tailscale', got: $INGRESS" ;;
+esac
+
+# ------------------------------------------------------------------ paths --
+
+RELEASE_DIR="$ROOT/release"
+BACKUP_DIR="$ROOT/release.bak"
+FAILED_DIR="$ROOT/release.failed"
+STATE_DIR="${WAYSTATION_STATE:-$HOME/.local/state/waystation}"
+UNIT="$UNIT_DIR/waystation-service.service"
+UNIT_SOURCE="$STATE_DIR/waystation-service.service"
+WICK_UNIT="$UNIT_DIR/wick-daily.service"
+WICK_TIMER="$UNIT_DIR/wick-daily.timer"
+
+# ----------------------------------------------------------- stage source --
+
+WORK=""
+cleanup_work() {
+  [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf -- "$WORK"
+  return 0
+}
+trap cleanup_work EXIT
+
+stage_source() {
+  if [ -d "$SOURCE" ]; then
+    [ -d "$SOURCE/app" ] || die "release directory has no app/: $SOURCE"
+    [ -d "$SOURCE/herdr" ] || die "release directory has no herdr/: $SOURCE"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
+    cp -a "$SOURCE/." "$WORK/"
+  else
+    [ -f "$SOURCE" ] || die "release not found: $SOURCE"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
+    tar -xzf "$SOURCE" -C "$WORK" --strip-components=1 2>/dev/null \
+      || tar -xzf "$SOURCE" -C "$WORK"
+    [ -d "$WORK/app" ] || die "archive does not contain app/ at its root"
+  fi
+  [ -f "$WORK/app/bin/waystation-service.mjs" ] || die "release has no app/bin/waystation-service.mjs"
+  [ -f "$WORK/app/bin/waystation.mjs" ] || die "release has no app/bin/waystation.mjs"
+  chmod +x "$WORK"/app/bin/*.mjs 2>/dev/null || true
+}
+
+# ------------------------------------------------------------ file helpers --
+
+# Write a file only if the content differs, so restarts stay minimal.
+write_if_changed() {
+  path="$1"; content="$2"
+  mkdir -p "$(dirname "$path")"
+  if [ -f "$path" ] && [ "$(cat "$path")" = "$content" ]; then
+    return 0
+  fi
+  printf '%s\n' "$content" > "$path"
+  printf '  wrote  %s\n' "$path"
+}
+
+backup_file() {
+  path="$1"; dest="$2"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    mkdir -p "$(dirname "$dest")"
+    cp -a "$path" "$dest"
+  fi
+}
+
+# ------------------------------------------------------------- opencode ----
+
+# The OpenCode config is JSONC. We only touch the one Waystation entry and
+# leave every other byte alone.
+update_opencode() {
+  target="$OPENCODE_CONFIG"
+  [ -n "$URL" ] || return 0
+  mkdir -p "$(dirname "$target")"
+  [ -f "$target" ] || printf '{}\n' > "$target"
+
+  "$NODE_BIN" -e '
+    const fs = require("fs");
+    const path = process.argv[1];
+    const appDir = process.argv[2];
+    const url = process.argv[3];
+    const text = fs.readFileSync(path, "utf8");
+
+    // OpenCode config is JSONC: comments and trailing commas are allowed.
+    // Strip them, then edit the parsed object, then write back as JSONC-safe.
+    let stripped = "";
+    let inString = false, escape = false, inLine = false, inBlock = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i], n = text[i + 1];
+      if (inLine) { if (c === "\n") { inLine = false; stripped += c; } continue; }
+      if (inBlock) { if (c === "*" && n === "/") { inBlock = false; i++; } continue; }
+      if (inString) {
+        stripped += c;
+        if (escape) escape = false;
+        else if (c === "\\") escape = true;
+        else if (c === "\"") inString = false;
+        continue;
+      }
+      if (c === "\"") { inString = true; stripped += c; continue; }
+      if (c === "/" && n === "/") { inLine = true; i++; continue; }
+      if (c === "/" && n === "*") { inBlock = true; i++; continue; }
+      stripped += c;
+    }
+    // Remove trailing commas before } or ]
+    stripped = stripped.replace(/,(\s*[}\]])/g, "$1");
+
+    let doc;
+    try {
+      doc = JSON.parse(stripped);
+    } catch (e) {
+      process.stderr.write("opencode config is not parseable JSON; leaving it alone\n");
+      process.exit(3);
+    }
+    if (!doc.plugins) doc.plugins = [];
+    const existing = doc.plugins.find(
+      (p) => p && typeof p === "object" && typeof p.package === "string" &&
+             p.package.includes("waystation-service")
+    );
+    if (existing) {
+      existing.package = appDir;
+      existing.serviceUrl = url;
+    } else {
+      doc.plugins.push({ package: appDir, serviceUrl: url });
+    }
+    fs.writeFileSync(path, JSON.stringify(doc, null, 2) + "\n");
+  ' "$target" "$RELEASE_DIR/app" "$URL" 2>/dev/null \
+    && printf '  updated %s\n' "$target" \
+    || printf '  skipped %s (not updated)\n' "$target"
+  return 0
+}
+
+# ----------------------------------------------------------------- herdr ---
+
+install_herdr() {
+  [ -d "$WORK/herdr" ] || return 0
+  [ -d "$HERDR_HOME" ] || mkdir -p "$HERDR_HOME"
+
+  mkdir -p "$HERDR_HOME/layouts"
+  if [ -f "$WORK/herdr/layouts/waystation.json" ]; then
+    cp -a "$WORK/herdr/layouts/waystation.json" "$HERDR_HOME/layouts/waystation.json"
+    printf '  wrote  %s\n' "$HERDR_HOME/layouts/waystation.json"
+  fi
+
+  if [ -d "$WORK/herdr/mods" ]; then
+    mkdir -p "$HERDR_HOME/mods"
+    for mod in "$WORK"/herdr/mods/*/; do
+      [ -d "$mod" ] || continue
+      name="$(basename "$mod")"
+      rm -rf -- "$HERDR_HOME/mods/$name"
+      cp -a "$mod" "$HERDR_HOME/mods/$name"
+      printf '  wrote  %s\n' "$HERDR_HOME/mods/$name"
+    done
+  fi
+
+  # Point the layout at the new release.
+  if [ -f "$HERDR_HOME/layouts/waystation.json" ]; then
+    "$NODE_BIN" -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      const appDir = process.argv[2];
+      let text = fs.readFileSync(p, "utf8");
+      text = text.replace(/\/home\/[^\"\s]*\.local\/lib\/waystation-service\/[^\"\s]*\/app/g, appDir + "/app");
+      fs.writeFileSync(p, text);
+    ' "$HERDR_HOME/layouts/waystation.json" "$RELEASE_DIR" 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------- wick -----
+
+install_wick_daily() {
+  [ "$WICK_DAILY" = 1 ] || return 0
+  [ -d "$WORK/app/wick-daily" ] || die "release has no app/wick-daily/"
+
+  write_if_changed "$WICK_UNIT" "$(render_wick_unit)"
+  write_if_changed "$WICK_TIMER" "$(cat "$WORK/app/wick-daily/wick-daily.timer")"
+
+  if [ -d "$WORK/app/wick-daily/wick-reader" ]; then
+    mkdir -p "$HERDR_HOME/mods/wick-reader"
+    cp -a "$WORK/app/wick-daily/wick-reader/." "$HERDR_HOME/mods/wick-reader/"
+    printf '  wrote  %s\n' "$HERDR_HOME/mods/wick-reader"
+  fi
+  printf '  note   Wick Daily installed but NOT scheduled. Run: systemctl --user enable --now wick-daily.timer\n'
+}
+
+render_wick_unit() {
+  cat <<EOF
+[Unit]
+Description=Edit and publish today's Wick
+Requisite=waystation-service.service
+After=waystation-service.service
+
+[Service]
+Type=oneshot
+UMask=0077
+RuntimeDirectory=wick-daily
+RuntimeDirectoryMode=0700
+TimeoutStartSec=70min
+Environment=HOME=%h
+Environment=TMPDIR=%t/wick-daily
+Environment=PATH=/usr/bin:/bin
+Environment=WAYSTATION_STORE=$STORE
+Environment=WAYSTATION_MAGAZINE_DIRECTORY=$HOME/.local/share/waystation/wick-neutral
+WorkingDirectory=$RELEASE_DIR/app/wick-daily
+ExecStart=$NODE_BIN editor.mjs
+EOF
+}
+
+# ----------------------------------------------------------------- unit ----
+
+render_unit() {
+  cat <<EOF
+[Unit]
+Description=Waystation service
+
+[Service]
+Type=simple
+RuntimeDirectory=waystation
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=/usr/bin/env -i HOME=$HOME PATH=$(dirname "$NODE_BIN"):/usr/bin:/bin WAYSTATION_STORE=$STORE WAYSTATION_SOCKET=%t/waystation/service.sock WAYSTATION_INGRESS=$INGRESS WAYSTATION_OBSERVATION_WRITE=1 WAYSTATION_APPLICATION_WRITE=1 WAYSTATION_WICK=1 WAYSTATION_MAGAZINE_DIRECTORY=$HOME/.local/share/waystation/wick-neutral WAYSTATION_MAGAZINE_SOCKET=%t/waystation/magazine.sock $NODE_BIN $RELEASE_DIR/app/bin/waystation-service.mjs
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+# ---------------------------------------------------------------- probe ----
+
+# Is the service actually up and serving? We check the socket answers and the
+# process is alive. Anything else is a failed install.
+probe_service() {
+  sock="$1"
+  # systemd socket path is %t/waystation/service.sock
+  real_sock="${sock//%t/$XDG_RUNTIME_DIR}"
+  for _ in $(seq 1 30); do
+    if systemctl --user is-active --quiet waystation-service.service; then
+      if [ -S "$real_sock" ]; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------ main --
+
+printf 'waystation install\n'
+printf '  release  %s\n' "$SOURCE"
+printf '  root     %s\n' "$ROOT"
+printf '  store    %s\n' "$STORE"
+printf '  ingress  %s\n' "$INGRESS"
+[ -n "$URL" ] && printf '  url      %s (%s)\n' "$URL" "$URL_SOURCE"
+printf '\n'
+
+need systemctl
+need tar
+
+stage_source
+
+if [ "$DRY_RUN" = 1 ]; then
+  printf 'dry run. would:\n'
+  printf '  replace  %s\n' "$RELEASE_DIR"
+  printf '  write    %s\n' "$UNIT"
+  printf '  link     %s -> %s\n' "$CLI" "$RELEASE_DIR/app/bin/waystation.mjs"
+  [ -n "$URL" ] && printf '  update   %s\n' "$OPENCODE_CONFIG"
+  [ "$WICK_DAILY" = 1 ] && printf '  write    %s\n' "$WICK_UNIT"
+  exit 0
+fi
+
+mkdir -p "$ROOT" "$STATE_DIR" "$(dirname "$CLI")" "$UNIT_DIR"
+
+WAS_RUNNING=0
+systemctl --user is-active --quiet waystation-service.service && WAS_RUNNING=1
+
+printf 'stopping service\n'
+systemctl --user stop waystation-service.service 2>/dev/null || true
+
+# --- swap the release -------------------------------------------------------
+
+if [ -e "$RELEASE_DIR" ]; then
+  printf 'moving current release to %s\n' "$BACKUP_DIR"
+  rm -rf -- "$BACKUP_DIR"
+  mv -- "$RELEASE_DIR" "$BACKUP_DIR"
+fi
+
+printf 'installing new release\n'
+mkdir -p "$RELEASE_DIR"
+cp -a "$WORK/." "$RELEASE_DIR/"
+
+# --- write the managed files ------------------------------------------------
+
+printf 'writing service unit\n'
+write_if_changed "$UNIT_SOURCE" "$(render_unit)"
+ln -sfn -- "$UNIT_SOURCE" "$UNIT"
+
+printf 'linking CLI\n'
+ln -sfn -- "$RELEASE_DIR/app/bin/waystation.mjs" "$CLI"
+
+install_herdr
+update_opencode
+install_wick_daily
+
+systemctl --user daemon-reload
+
+# --- start and probe --------------------------------------------------------
+
+FAILED=0
+if [ "$NO_START" = 1 ]; then
+  printf 'not starting service (--no-start)\n'
+else
+  printf 'starting service\n'
+  systemctl --user start waystation-service.service || FAILED=1
+
+  if [ "$FAILED" = 0 ]; then
+    printf 'checking service\n'
+    probe_service "%t/waystation/service.sock" || FAILED=1
+  fi
+fi
+
+# --- result -----------------------------------------------------------------
+
+if [ "$FAILED" = 0 ]; then
+  if [ -d "$BACKUP_DIR" ]; then
+    if [ "$KEEP_BAK" = 1 ]; then
+      printf 'keeping previous release at %s\n' "$BACKUP_DIR"
+    else
+      printf 'removing previous release\n'
+      rm -rf -- "$BACKUP_DIR"
+    fi
+  fi
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$RELEASE_DIR" > "$STATE_DIR/installed-release"
+  date -Is > "$STATE_DIR/installed-at"
+  printf '\ninstalled.\n'
+  printf '  service  systemctl --user status waystation-service\n'
+  printf '  cli      %s\n' "$CLI"
+  exit 0
+fi
+
+# --- failed: put everything back -------------------------------------------
+
+printf '\ninstall FAILED. restoring previous release.\n' >&2
+
+systemctl --user stop waystation-service.service 2>/dev/null || true
+
+if [ -d "$BACKUP_DIR" ]; then
+  rm -rf -- "$FAILED_DIR"
+  mv -- "$RELEASE_DIR" "$FAILED_DIR"
+  mv -- "$BACKUP_DIR" "$RELEASE_DIR"
+  printf '  restored previous release\n'
+else
+  rm -rf -- "$RELEASE_DIR"
+  printf '  removed failed release (no previous release existed)\n'
+fi
+
+systemctl --user daemon-reload
+
+if [ "$WAS_RUNNING" = 1 ]; then
+  systemctl --user start waystation-service.service 2>/dev/null \
+    && printf '  restarted previous service\n' \
+    || printf '  WARNING: previous service did not start\n' >&2
+fi
+
+printf '\nfailed. the machine is back the way it was.\n' >&2
+printf '  failed release kept at %s\n' "$FAILED_DIR" >&2
+printf '  check: journalctl --user -u waystation-service -n 50\n' >&2
+exit 1

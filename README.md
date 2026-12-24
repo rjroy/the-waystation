@@ -6,11 +6,19 @@ The Waystation is a personal creative engineering environment. The Waystation se
 
 ### Standalone Waystation
 
-Use the [standalone installer](docs/waystation-installer.md) to deploy a versioned Waystation release on Linux. One artifact includes the daemon and CLI, the OpenCode plugin for the TUI, the Herdr layout and mods, and Wick Daily. Both clients use the Waystation daemon. Set `activation.herdr` and `activation.wickDaily` to `true` to install the optional Wick Daily service, timer, and reader with Herdr. Installation does not start Wick Daily or enable its timer.
+One script installs the service, the CLI, the OpenCode plugin, the Herdr layout and mods, and optionally Wick Daily:
 
-See the [command reference](docs/waystation-installer.md#command-reference), [host settings](docs/waystation-installer.md#host-settings-reference), and [fresh-host recovery checklist](docs/waystation-installer.md#recover-on-a-fresh-host-without-an-agent).
+```sh
+./scripts/install.sh --release <expanded-release-dir-or-tar.gz> \
+  --ingress tailscale --url https://<host>.<tailnet>.ts.net --wick-daily
+```
 
-For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md).
+The release is installed to `~/.local/lib/waystation-service/release`, and every client points at that fixed path. An upgrade stops the service, moves the old release aside, installs the new one, starts the service, and probes it. If the probe fails the previous release is put back and the service restarted. The old release is deleted only after the new one answers. Run `--help` for all options, `--dry-run` to preview, or `--keep-bak` to retain the previous release.
+
+Wick Daily is installed unscheduled. Enable it explicitly when you want it:
+`systemctl --user enable --now wick-daily.timer`.
+
+For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md). The older staged-release installer, its plan and approval digest, and the rollback receipt format remain in `docs/waystation-installer.md` for deployments that already use them.
 
 ### OpenCode client only
 
