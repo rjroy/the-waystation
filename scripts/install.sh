@@ -276,8 +276,28 @@ update_opencode() {
 install_herdr() {
   [ -d "$WORK/herdr" ] || return 0
   [ -d "$HERDR_HOME" ] || mkdir -p "$HERDR_HOME"
-
   mkdir -p "$HERDR_HOME/layouts"
+
+  # Keep a configured project pin; the packaged layout never ships one.
+  PRIOR_PROJECT=""
+  if [ -f "$HERDR_HOME/layouts/waystation.json" ]; then
+    PRIOR_PROJECT="$("$NODE_BIN" -e '
+      const fs = require("fs");
+      const find = (node) => {
+        if (!node || typeof node !== "object") return null;
+        if (node.content && node.content.props && node.content.props.part === "spaces") return node.content.props;
+        for (const value of Object.values(node)) {
+          const found = find(value);
+          if (found) return found;
+        }
+        return null;
+      };
+      try {
+        const layout = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        process.stdout.write(find(layout)?.waystationService?.project ?? "");
+      } catch {}
+    ' "$HERDR_HOME/layouts/waystation.json" 2>/dev/null || true)"
+  fi
   if [ -f "$WORK/herdr/layouts/waystation.json" ]; then
     cp -a "$WORK/herdr/layouts/waystation.json" "$HERDR_HOME/layouts/waystation.json"
     printf '  wrote  %s\n' "$HERDR_HOME/layouts/waystation.json"
@@ -294,16 +314,37 @@ install_herdr() {
     done
   fi
 
-  # Point the layout at the new release.
-  if [ -f "$HERDR_HOME/layouts/waystation.json" ]; then
+  # Configure the Waystation adapter in the layout's spaces block.
+  if [ -f "$HERDR_HOME/layouts/waystation.json" ] && [ -n "$URL" ] &&
+     [ -f "$RELEASE_DIR/app/bin/waystation-herdr.mjs" ]; then
     "$NODE_BIN" -e '
       const fs = require("fs");
       const p = process.argv[1];
-      const appDir = process.argv[2];
-      let text = fs.readFileSync(p, "utf8");
-      text = text.replace(/\/home\/[^\"\s]*\.local\/lib\/waystation-service\/[^\"\s]*\/app/g, appDir + "/app");
-      fs.writeFileSync(p, text);
-    ' "$HERDR_HOME/layouts/waystation.json" "$RELEASE_DIR" 2>/dev/null || true
+      const command = process.argv[2];
+      const args = [process.argv[3] + "/app/bin/waystation-herdr.mjs"];
+      const url = process.argv[4];
+      const project = process.argv[5];
+      const layout = JSON.parse(fs.readFileSync(p, "utf8"));
+      const find = (node) => {
+        if (!node || typeof node !== "object") return null;
+        if (node.content && node.content.props && node.content.props.part === "spaces") return node.content.props;
+        for (const value of Object.values(node)) {
+          const found = find(value);
+          if (found) return found;
+        }
+        return null;
+      };
+      const props = find(layout);
+      if (!props) throw new Error("layout has no spaces block");
+      props.waystationService = {
+        command,
+        args,
+        url,
+        ...(project ? { project } : {}),
+      };
+      fs.writeFileSync(p, JSON.stringify(layout, null, 2) + "\n");
+    ' "$HERDR_HOME/layouts/waystation.json" "$NODE_BIN" "$RELEASE_DIR" "$URL" "$PRIOR_PROJECT"
+    printf '  wrote  %s (waystationService)\n' "$HERDR_HOME/layouts/waystation.json"
   fi
 }
 
