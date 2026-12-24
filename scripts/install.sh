@@ -4,7 +4,8 @@
 #
 # One command. No plan/approve/digest handshake. No per-install directories.
 #
-#   ./scripts/install.sh [options]
+#   ./scripts/install.sh --release <dir|tar.gz> [options]
+#   ./scripts/install.sh --build [options]
 #
 # It installs four things:
 #   1. the service  (systemd user unit -> <root>/release/app)
@@ -37,6 +38,7 @@ if [ -z "$URL" ]; then URL=""; URL_SOURCE="(none)"; fi
 WICK_DAILY=0
 NODE_BIN="${WAYSTATION_NODE:-$(command -v node || true)}"
 SOURCE=""
+BUILD=0
 KEEP_BAK=0
 NO_START=0
 DRY_RUN=0
@@ -48,9 +50,12 @@ usage() {
 Waystation installer
 
   ./scripts/install.sh --release <dir|tar.gz> [options]
+  ./scripts/install.sh --build [options]
 
 Required:
   --release <path>      Expanded release directory (app/ + herdr/), or a .tar.gz
+  --build               Build the release from this checkout instead of using
+                        --release. Runs the project's release build first.
 
 Options:
   --root <path>         Install root            (default ~/.local/lib/waystation-service)
@@ -83,6 +88,7 @@ need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; 
 while [ $# -gt 0 ]; do
   case "$1" in
     --release)     SOURCE="${2:-}"; shift 2 ;;
+    --build)       BUILD=1; shift ;;
     --root)        ROOT="${2:-}"; shift 2 ;;
     --store)       STORE="${2:-}"; shift 2 ;;
     --cli)         CLI="${2:-}"; shift 2 ;;
@@ -101,7 +107,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$SOURCE" ] || usage_error "--release is required"
+[ -n "$SOURCE" ] || [ "$BUILD" = 1 ] || usage_error "--release or --build is required"
+[ -n "$SOURCE" ] && [ "$BUILD" = 1 ] && usage_error "use either --release or --build, not both"
 [ -n "$NODE_BIN" ] || die "node not found on PATH; pass --node"
 [ -x "$NODE_BIN" ] || die "node is not executable: $NODE_BIN"
 
@@ -131,7 +138,9 @@ cleanup_work() {
 trap cleanup_work EXIT
 
 stage_source() {
-  if [ -d "$SOURCE" ]; then
+  if [ "$BUILD" = 1 ]; then
+    build_release
+  elif [ -d "$SOURCE" ]; then
     [ -d "$SOURCE/app" ] || die "release directory has no app/: $SOURCE"
     [ -d "$SOURCE/herdr" ] || die "release directory has no herdr/: $SOURCE"
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
@@ -146,6 +155,21 @@ stage_source() {
   [ -f "$WORK/app/bin/waystation-service.mjs" ] || die "release has no app/bin/waystation-service.mjs"
   [ -f "$WORK/app/bin/waystation.mjs" ] || die "release has no app/bin/waystation.mjs"
   chmod +x "$WORK"/app/bin/*.mjs 2>/dev/null || true
+}
+
+# Build the release artifact from this checkout and install the result.
+build_release() {
+  checkout="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  [ -f "$checkout/package.json" ] || die "no package.json in $checkout"
+  printf 'building release from %s\n' "$checkout"
+  out="$(mktemp -d "${TMPDIR:-/tmp}/waystation-build-XXXXXX")"
+  ( cd "$checkout" && "$NODE_BIN" scripts/waystation-release.mjs build --output "$out" ) \
+    || die "release build failed"
+  archive="$(ls "$out"/the-waystation-*.tar.gz 2>/dev/null | head -1)"
+  [ -n "$archive" ] || die "release build produced no archive"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
+  tar -xzf "$archive" -C "$WORK"
+  rm -rf -- "$out"
 }
 
 # ------------------------------------------------------------ file helpers --
@@ -179,55 +203,68 @@ update_opencode() {
   mkdir -p "$(dirname "$target")"
   [ -f "$target" ] || printf '{}\n' > "$target"
 
+  # Surgical edit. The OpenCode config is JSONC with comments and trailing
+  # commas, and it may be managed by chezmoi. Re-serialising it would drop
+  # those and create drift, so we rewrite only the two string values we own
+  # and leave every other byte alone.
   "$NODE_BIN" -e '
     const fs = require("fs");
     const path = process.argv[1];
     const appDir = process.argv[2];
     const url = process.argv[3];
-    const text = fs.readFileSync(path, "utf8");
+    let text = fs.readFileSync(path, "utf8");
 
-    // OpenCode config is JSONC: comments and trailing commas are allowed.
-    // Strip them, then edit the parsed object, then write back as JSONC-safe.
-    let stripped = "";
-    let inString = false, escape = false, inLine = false, inBlock = false;
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i], n = text[i + 1];
-      if (inLine) { if (c === "\n") { inLine = false; stripped += c; } continue; }
-      if (inBlock) { if (c === "*" && n === "/") { inBlock = false; i++; } continue; }
-      if (inString) {
-        stripped += c;
-        if (escape) escape = false;
-        else if (c === "\\") escape = true;
-        else if (c === "\"") inString = false;
-        continue;
-      }
-      if (c === "\"") { inString = true; stripped += c; continue; }
-      if (c === "/" && n === "/") { inLine = true; i++; continue; }
-      if (c === "/" && n === "*") { inBlock = true; i++; continue; }
-      stripped += c;
-    }
-    // Remove trailing commas before } or ]
-    stripped = stripped.replace(/,(\s*[}\]])/g, "$1");
-
-    let doc;
-    try {
-      doc = JSON.parse(stripped);
-    } catch (e) {
-      process.stderr.write("opencode config is not parseable JSON; leaving it alone\n");
+    // Locate the Waystation plugin entry. The entry is an object in the
+    // plugins array whose "package" value mentions waystation-service.
+    // Find the value, then walk outwards to the enclosing object by matching
+    // braces, so nested "options" objects do not confuse the search.
+    const value = /"package"\s*:\s*"([^"]*waystation-service[^"]*)"/.exec(text);
+    if (!value) {
+      process.stderr.write("no Waystation plugin entry found in the OpenCode config\n");
       process.exit(3);
     }
-    if (!doc.plugins) doc.plugins = [];
-    const existing = doc.plugins.find(
-      (p) => p && typeof p === "object" && typeof p.package === "string" &&
-             p.package.includes("waystation-service")
-    );
-    if (existing) {
-      existing.package = appDir;
-      existing.serviceUrl = url;
-    } else {
-      doc.plugins.push({ package: appDir, serviceUrl: url });
+    const valueStart = value.index + value[0].length - value[1].length;
+
+    // Find the enclosing object: scan back for the opening brace of the
+    // entry, then forward to its matching close.
+    let depth = 0;
+    let start = -1;
+    for (let i = valueStart; i >= 0; i--) {
+      if (text[i] === "}") depth++;
+      else if (text[i] === "{") {
+        if (depth === 0) { start = i; break; }
+        depth--;
+      }
     }
-    fs.writeFileSync(path, JSON.stringify(doc, null, 2) + "\n");
+    if (start < 0) { process.stderr.write("could not locate the plugin entry\n"); process.exit(3); }
+
+    depth = 0;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      if (text[i] === "{") depth++;
+      else if (text[i] === "}") {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+    if (end < 0) { process.stderr.write("could not locate the end of the plugin entry\n"); process.exit(3); }
+
+    let block = text.slice(start, end);
+
+    // The plugin reads the origin from options.serviceUrl. Set it there.
+    block = block.replace(/("package"\s*:\s*")[^"]*(")/, "$1" + appDir + "$2");
+    if (/"options"\s*:\s*\{/.test(block)) {
+      if (/"serviceUrl"\s*:\s*"[^"]*"/.test(block)) {
+        block = block.replace(/("serviceUrl"\s*:\s*")[^"]*(")/, "$1" + url + "$2");
+      } else {
+        block = block.replace(/("options"\s*:\s*\{)/, "$1\n        \"serviceUrl\": \"" + url + "\"");
+      }
+    } else {
+      block = block.replace(/(\})$/, ",\n      \"options\": {\n        \"serviceUrl\": \"" + url + "\"\n      }\n    }");
+    }
+
+    text = text.slice(0, start) + block + text.slice(end);
+    fs.writeFileSync(path, text);
   ' "$target" "$RELEASE_DIR/app" "$URL" 2>/dev/null \
     && printf '  updated %s\n' "$target" \
     || printf '  skipped %s (not updated)\n' "$target"
@@ -285,6 +322,22 @@ install_wick_daily() {
     printf '  wrote  %s\n' "$HERDR_HOME/mods/wick-reader"
   fi
   printf '  note   Wick Daily installed but NOT scheduled. Run: systemctl --user enable --now wick-daily.timer\n'
+}
+
+# The nightly backup drop-in pins a script inside the release. If the release
+# moves, the drop-in must move with it or the backup breaks.
+install_backup_dropin() {
+  [ -f "$RELEASE_DIR/app/scripts/waystation-nightly.mjs" ] || return 0
+  dropin_dir="$UNIT_DIR/waystation-backup.service.d"
+  dropin="$dropin_dir/10-plain-git.conf"
+  mkdir -p "$dropin_dir"
+  write_if_changed "$dropin" "$(cat <<EOF
+[Service]
+Environment="WAYSTATION_STORE=$STORE"
+ExecStart=
+ExecStart="$NODE_BIN" "$RELEASE_DIR/app/scripts/waystation-nightly.mjs"
+EOF
+)"
 }
 
 render_wick_unit() {
@@ -409,6 +462,7 @@ ln -sfn -- "$RELEASE_DIR/app/bin/waystation.mjs" "$CLI"
 install_herdr
 update_opencode
 install_wick_daily
+install_backup_dropin
 
 systemctl --user daemon-reload
 

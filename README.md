@@ -9,9 +9,11 @@ The Waystation is a personal creative engineering environment. The Waystation se
 One script installs the service, the CLI, the OpenCode plugin, the Herdr layout and mods, and optionally Wick Daily:
 
 ```sh
-./scripts/install.sh --release <expanded-release-dir-or-tar.gz> \
+./scripts/install.sh --build \
   --ingress tailscale --url https://<host>.<tailnet>.ts.net --wick-daily
 ```
+
+`--build` builds the release from this checkout. Use `--release <dir-or-tar.gz>` instead to install a release you already have.
 
 The release is installed to `~/.local/lib/waystation-service/release`, and every client points at that fixed path. An upgrade stops the service, moves the old release aside, installs the new one, starts the service, and probes it. If the probe fails the previous release is put back and the service restarted. The old release is deleted only after the new one answers. Run `--help` for all options, `--dry-run` to preview, or `--keep-bak` to retain the previous release.
 

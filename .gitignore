@@ -15,6 +15,7 @@ node_modules
 /build
 /dist
 /out
+/release
 
 # python
 __pycache__/
