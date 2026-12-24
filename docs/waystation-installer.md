@@ -168,7 +168,12 @@ Use `--release <dir-or-tar.gz>` instead to install a release you already have.
 The installer installs the Wick Daily service, timer and reader but leaves the
 timer disabled. Scheduling is a separate, explicit act, because the persistent
 timer can catch up immediately and publish an edition without another prompt.
-Approval to install is not consent to publish.
+Approval to install is not consent to publish. On a just-booted host, a
+catch-up run waits only the remaining part of the editor's 10-minute
+(600-second) local post-boot grace before reserving an unused date; that
+local uptime-based mitigation is not an Internet or provider availability
+guarantee. See the
+[operator guide](../wick-daily/README.md#how-it-works).
 
 ```sh
 systemctl --user enable --now wick-daily.timer

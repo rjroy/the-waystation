@@ -46,16 +46,17 @@ After validation, the publisher installs the dated file without overwriting
 an edition and switches `latest.html` atomically. The agent does not publish.
 
 There is at most one assignment per Pacific day and a 60-minute Codex limit.
-Before collecting editorial inputs or reserving an unused date, the launcher
-checks that it can establish verified TLS to `chatgpt.com`. It makes up to 12
-probes, each limited to five seconds including DNS, with five seconds between
-probes. The check takes at most about two minutes within the 70-minute service
-limit. It sends no HTTP request, credentials, or editorial data and does not
-check subscription or Codex availability. If the network check fails, the
-launcher logs the failure without reserving the date or starting Codex. A
-later authorized start can still use that date. An existing reservation skips
-the network check. After preflight, the launcher rechecks the Pacific date
-before reserving it.
+Before reserving an unused date, the launcher applies a fixed 10-minute
+(600-second) post-boot grace based only on local host uptime: if the host has
+been up for less than 10 minutes, it waits only the remaining time, once,
+before collecting editorial inputs and reserving the date. An existing
+reservation skips the grace, and `--check` mode does not wait. This local
+uptime-based delay is a mitigation for immediate post-reboot startup races,
+but it is not an Internet or provider availability check or guarantee. If
+Codex then starts and fails, the one-attempt-per-day recovery behavior
+remains: the reserved date is not automatically retried,
+and saved work is preserved for manual recovery. After preflight, the
+launcher rechecks the Pacific date before reserving it.
 
 It uses `gpt-6.2-sol` with the existing ChatGPT subscription only: no API key,
 paid fallback, or automatic retry. The editor must attempt the cover with
@@ -177,13 +178,15 @@ Verify the Waystation deployment through the installer first. Check the
 managed units with `systemctl --user cat wick-daily.service wick-daily.timer`.
 Confirm the source policy and the paid-usage settings before authorizing a
 run. The editor's `--check` mode checks inputs and isolated login on a date
-later than the archive head, if any. It skips the network readiness probes
-and does not reserve a date, test the browser, generate an issue, or publish.
+later than the archive head, if any. It skips the post-boot grace wait and
+does not reserve a date, test the browser, generate an issue, or publish.
 
 If you want a supervised trial before scheduling, get explicit authorization
 to generate **and publish** on an unused Pacific date later than the archive
 head, if any. Starting the service may publish immediately after validation;
-it is not draft-only.
+it is not draft-only. A manual service start within the first ten minutes
+after host boot also waits only for the remaining boot grace, with the
+journal reporting `stage=boot_grace` while waiting.
 Check the journal for `published issue.html`, not just a zero exit status.
 Review the work and source references privately, confirm the agent inspected
 the actual draft, and open the resulting issue offline with art intact. If you

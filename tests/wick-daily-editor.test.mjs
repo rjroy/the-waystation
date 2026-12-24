@@ -82,8 +82,9 @@ async function fixture(t) {
   const calls = { gather: 0, agent: [], publish: [] };
   const options = {
     stateDir, day, library,
-    async probeNetwork() { return true; },
-    async waitForNetworkRetry() {},
+    // Default to a boot at the grace so unrelated tests never wait.
+    getBootAgeMs: () => 600_000,
+    async waitForBootGrace() {},
     async gatherInputs() {
       calls.gather += 1;
       return { assignment, brief, evidence, ...archive(library, day) };
@@ -99,43 +100,23 @@ async function fixture(t) {
   return { options, calls, archiveDir, workspace, reservation, candidate, draft };
 }
 
-test("bounded network readiness leaves an offline Pacific date unreserved", async (t) => {
+test("a recent boot waits only the remaining grace before reserving or starting the agent", async (t) => {
   const f = await fixture(t);
-  let probes = 0;
-  let waits = 0;
-  // Recover well after a reasonable startup window so a missing bound fails
-  // the test rather than spinning indefinitely.
-  const recoverAtProbe = 100;
-  const result = await runEditor({
-    ...f.options,
-    async probeNetwork() {
-      probes += 1;
-      return probes >= recoverAtProbe;
-    },
-    async waitForNetworkRetry() { waits += 1; },
-  });
-
-  assert.equal(result.status, "blocked");
-  assert.ok(probes > 1 && probes < recoverAtProbe, `expected bounded retries, got ${probes} probes`);
-  assert.equal(waits, probes - 1);
-  await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
-  assert.deepEqual(f.calls.agent, []);
-  assert.deepEqual(f.calls.publish, []);
-});
-
-test("a transient startup network delay does not reserve the date until ready and runs once", async (t) => {
-  const f = await fixture(t);
-  const network = [];
+  const waits = [];
   const options = {
     ...f.options,
-    async probeNetwork() {
+    // 45 seconds after boot: only the remaining 555 seconds of the
+    // 10-minute (600_000ms) boot-age grace may be waited, exactly once.
+    getBootAgeMs: () => 45_000,
+    async waitForBootGrace(remainingMs) {
+      waits.push(remainingMs);
+      // Neither the date nor the agent may start before the wait completes.
       await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
-      const ready = network.length > 0;
-      network.push(ready ? "online" : "offline");
-      return ready;
+      assert.deepEqual(f.calls.agent, []);
+      assert.deepEqual(f.calls.publish, []);
     },
-    async waitForNetworkRetry() { network.push("wait"); },
     async invokeAgent(request) {
+      assert.deepEqual(waits, [555_000]);
       await readFile(f.reservation);
       await writeFile(f.candidate, issue);
       return f.options.invokeAgent(request);
@@ -143,23 +124,52 @@ test("a transient startup network delay does not reserve the date until ready an
   };
 
   assert.equal((await runEditor(options)).status, "ready");
-  assert.deepEqual(network, ["offline", "wait", "online"]);
-  assert.equal((await runEditor(options)).status, "already_attempted");
+  assert.deepEqual(waits, [555_000]);
+  assert.equal(f.calls.gather, 1);
   assert.equal(f.calls.agent.length, 1);
   assert.deepEqual(f.calls.publish, [{ candidate: f.candidate, library: f.options.library, day }]);
+
+  // A started editorial attempt is never retried, and the retry guard
+  // short-circuits before any further boot-grace wait.
+  assert.equal((await runEditor(options)).status, "already_attempted");
+  assert.deepEqual(waits, [555_000]);
+  assert.equal(f.calls.agent.length, 1);
 });
 
-test("check mode gathers preflight inputs without probing the network or reserving a date", async (t) => {
+for (const bootAgeMs of [600_000, 3_600_000]) {
+  test(`a boot at or older than the grace (${bootAgeMs}ms) proceeds without waiting`, async (t) => {
+    const f = await fixture(t);
+    const waits = [];
+    const result = await runEditor({
+      ...f.options,
+      getBootAgeMs: () => bootAgeMs,
+      async waitForBootGrace(remainingMs) { waits.push(remainingMs); },
+      async invokeAgent(request) {
+        await writeFile(f.candidate, issue);
+        return f.options.invokeAgent(request);
+      },
+    });
+
+    assert.equal(result.status, "ready");
+    assert.deepEqual(waits, []);
+    assert.equal(f.calls.agent.length, 1);
+    assert.deepEqual(f.calls.publish, [{ candidate: f.candidate, library: f.options.library, day }]);
+  });
+}
+
+test("check mode gathers preflight inputs without waiting for the boot grace or reserving a date", async (t) => {
   const f = await fixture(t);
-  let probes = 0;
+  const waits = [];
   const result = await runEditor({
     ...f.options,
     check: true,
-    async probeNetwork() { probes += 1; return false; },
+    // Even on a very recent boot, --check must not wait.
+    getBootAgeMs: () => 1_000,
+    async waitForBootGrace(remainingMs) { waits.push(remainingMs); },
   });
 
   assert.equal(result.status, "checked");
-  assert.equal(probes, 0);
+  assert.deepEqual(waits, []);
   assert.equal(f.calls.gather, 1);
   await assert.rejects(lstat(f.reservation), { code: "ENOENT" });
   assert.deepEqual(f.calls.agent, []);
@@ -214,10 +224,17 @@ test("an existing day reservation prevents a new assignment or publication", asy
   const f = await fixture(t);
   await writeFile(f.reservation, "Existing reservation");
   await writeFile(f.candidate, issue);
+  const waits = [];
 
-  const result = await runEditor(f.options);
+  const result = await runEditor({
+    ...f.options,
+    // Even on a very recent boot, an already-reserved date must not wait.
+    getBootAgeMs: () => 1_000,
+    async waitForBootGrace(remainingMs) { waits.push(remainingMs); },
+  });
 
   assert.equal(result.status, "already_attempted");
+  assert.deepEqual(waits, []);
   assert.equal(f.calls.gather, 0);
   assert.deepEqual(f.calls.agent, []);
   assert.deepEqual(f.calls.publish, []);

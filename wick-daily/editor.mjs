@@ -4,7 +4,7 @@ import {
   mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,10 +14,7 @@ export { archive };
 
 const uid = process.getuid();
 const timeoutMs = 60 * 60_000;
-const chatgptHost = "chatgpt.com";
-const networkAttempts = 12;
-const networkProbeTimeoutMs = 5_000;
-const networkRetryDelayMs = 5_000;
+const bootGraceMs = 600_000;
 const pacificDay = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" }).format();
 const csp = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 const fail = (reason) => { throw new EditorError(reason); };
@@ -58,32 +55,11 @@ function reserve(path, contents) {
   return true;
 }
 
-function probeChatgptNetwork() {
-  // A child deadline covers DNS as well as TCP and TLS, even if the host resolver stalls.
-  const { status } = spawnSync(process.execPath, ["--input-type=module", "-e", `
-    import { connect } from "node:tls";
-    process.exitCode = 1;
-    const host = process.argv[1];
-    const socket = connect({ host, port: 443, servername: host, rejectUnauthorized: true }, () => {
-      if (socket.authorized) process.exitCode = 0;
-      socket.destroy();
-    });
-  `, chatgptHost], {
-    env: {}, stdio: "ignore", timeout: networkProbeTimeoutMs, killSignal: "SIGKILL",
-  });
-  return status === 0;
-}
-
-async function requireNetwork(probe, wait, record) {
-  record(`checking verified TLS to ${chatgptHost} (up to ${networkAttempts} probes)`);
-  for (let attempt = 1; attempt <= networkAttempts; attempt += 1) {
-    if (await probe()) {
-      record(`verified TLS to ${chatgptHost} on probe ${attempt}`);
-      return;
-    }
-    if (attempt < networkAttempts) await wait();
-  }
-  fail(`Could not verify TLS to ${chatgptHost} after ${networkAttempts} probes; no daily attempt reserved`);
+async function applyBootGrace(getBootAgeMs, wait, record) {
+  const remainingMs = bootGraceMs - getBootAgeMs();
+  if (remainingMs <= 0) return;
+  record(`waiting ${remainingMs}ms of post-boot grace before reserving this date`);
+  await wait(remainingMs);
 }
 
 function promptFor({ day, workspace, candidatePath, assignment, brief, evidence, archiveDir, latest }) {
@@ -144,7 +120,7 @@ ${evidence}
 }
 
 export async function runEditor({ stateDir, library, day = pacificDay(), check = false,
-  probeNetwork, waitForNetworkRetry = () => delay(networkRetryDelayMs),
+  getBootAgeMs = () => uptime() * 1000, waitForBootGrace = (remainingMs) => delay(remainingMs),
   gatherInputs, invokeAgent, publish, journal = () => {} }) {
   if (!isDay(day)) fail("Invalid Pacific issue date");
   const workspace = join(stateDir, "workspace", day);
@@ -163,8 +139,8 @@ export async function runEditor({ stateDir, library, day = pacificDay(), check =
       return { status: "already_attempted", workspace };
     }
     if (!check) {
-      stage = "network";
-      await requireNetwork(probeNetwork, waitForNetworkRetry, record);
+      stage = "boot_grace";
+      await applyBootGrace(getBootAgeMs, waitForBootGrace, record);
     }
     stage = "preflight";
     const inputs = await gatherInputs({ workspace, check, stage(name) { stage = name; record("started"); } });
@@ -411,7 +387,7 @@ async function main() {
   const day = pacificDay();
   const options = { runtime, auth, packages, preview, previewConfigPath, node };
   let publish;
-  return runEditor({ stateDir, library, day, check, probeNetwork: probeChatgptNetwork, journal: console.log,
+  return runEditor({ stateDir, library, day, check, journal: console.log,
     async gatherInputs({ workspace, stage }) {
       if (pacificDay() !== day) fail("Pacific date changed before preflight; no daily attempt reserved");
       stage("paths");
