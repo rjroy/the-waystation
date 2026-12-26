@@ -1,7 +1,8 @@
 # Waystation service pilot: guarded read-only smoke test
 
-This is a read-only rehearsal guide, not an installation recipe or
-authorization to use real machines. Leave `WAYSTATION_APPLICATION_WRITE` and
+This is a read-only rehearsal guide, not authorization to use real machines.
+For installation, use the [standalone installer](waystation-installer.md).
+Leave `WAYSTATION_APPLICATION_WRITE` and
 `WAYSTATION_OBSERVATION_WRITE` unset for this rehearsal. They separately opt in
 to application writes (including issue claims and new Creations history
 entries) and observation writes.
@@ -145,15 +146,16 @@ fall back to local data.
 
 ## Optional OpenCode client check
 
-In [normal OpenCode use](ai-install.md), Waystation can match a session’s
+In [normal OpenCode use](waystation-installer.md#what-it-installs), Waystation can match a session’s
 GitHub repository to a registered project. This disposable fixture instead
 pins an explicit registered project. Load only one Waystation plugin entry
 in the fixture, not a second copy alongside the installed plugin.
 
 Only after the independent HTTPS smoke succeeds, a Windows OpenCode check may
 use a disposable OpenCode config that loads the reviewed local Waystation
-plugin. Do not edit the live OpenCode config or copy live credentials into the
-fixture. Set `serviceUrl` and `project` on the plugin entry:
+plugin. This is not a native Windows installer procedure. Do not edit the
+live OpenCode config or copy live credentials into the fixture. Set
+`serviceUrl` and `project` on the plugin entry:
 
 ```json
 {

@@ -2,39 +2,22 @@
 #
 # Waystation single-shot installer.
 #
-# One command. No plan/approve/digest handshake. No per-install directories.
-#
-#   ./scripts/install.sh --release <dir|tar.gz> [options]
-#   ./scripts/install.sh --build [options]
-#
-# It installs four things:
-#   1. the service  (systemd user unit -> <root>/release/app)
-#   2. the CLI      (~/.local/bin/waystation symlink)
-#   3. the clients  (OpenCode plugin entry + Herdr layout and mods)
-#   4. Wick Daily   (optional .service + .timer)
-#
-# Upgrade sequence (the whole point):
-#   stop service -> move release to release.bak -> put new release in place
-#   -> start service -> probe it -> on success delete release.bak, on failure
-#   put the old one back and restart.
-#
-# If the probe fails the machine is left exactly as it was before, plus a
-# saved copy of what failed.
+# The service and clients use one fixed release directory per install.
+# --clients-only installs both plugins without configuring local authority.
 
 set -euo pipefail
 
 # ---------------------------------------------------------------- defaults --
 
-ROOT="${WAYSTATION_ROOT:-$HOME/.local/lib/waystation-service}"
+SERVICE_ROOT="$HOME/.local/lib/waystation-service"
+ROOT=""
 STORE="${WAYSTATION_STORE:-$HOME/.local/share/waystation/checkout/data}"
-OPENCODE_CONFIG="${WAYSTATION_OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}"
+OPENCODE_CONFIG="${WAYSTATION_OPENCODE_CONFIG:-}"
 HERDR_HOME="${WAYSTATION_HERDR_HOME:-$HOME/.config/herdr-app}"
 UNIT_DIR="${WAYSTATION_UNIT_DIR:-$HOME/.config/systemd/user}"
 CLI="${WAYSTATION_CLI:-$HOME/.local/bin/waystation}"
 INGRESS="${WAYSTATION_INGRESS:-local}"
 URL="${WAYSTATION_URL:-}"
-URL_SOURCE="--url"
-if [ -z "$URL" ]; then URL=""; URL_SOURCE="(none)"; fi
 WICK_DAILY=0
 NODE_BIN="${WAYSTATION_NODE:-$(command -v node || true)}"
 SOURCE=""
@@ -42,6 +25,8 @@ BUILD=0
 KEEP_BAK=0
 NO_START=0
 DRY_RUN=0
+CLIENTS_ONLY=0
+AUTHORITY_OPTION=""
 
 # ------------------------------------------------------------------ usage --
 
@@ -49,32 +34,39 @@ usage() {
   cat <<'EOF'
 Waystation installer
 
-  ./scripts/install.sh --release <dir|tar.gz> [options]
-  ./scripts/install.sh --build [options]
+  bash app/scripts/install.sh --release . --url <origin> [options]
+  bash scripts/install.sh --release <dir|tar.gz> --url <origin> [options]
+  bash scripts/install.sh --build --url <origin> [options]
 
 Required:
   --release <path>      Expanded release directory (app/ + herdr/), or a .tar.gz
   --build               Build the release from this checkout instead of using
                         --release. Runs the project's release build first.
+  --url <origin>        HTTPS origin for both clients (or set WAYSTATION_URL)
 
 Options:
-  --root <path>         Install root            (default ~/.local/lib/waystation-service)
-  --store <path>        Waystation store        (default ~/.local/share/waystation/checkout/data)
-  --cli <path>          CLI symlink path       (default ~/.local/bin/waystation)
-  --opencode <path>     OpenCode config        (default ~/.config/opencode/opencode.json)
-  --herdr <path>        Herdr profile dir      (default ~/.config/herdr-app)
-  --unit-dir <path>     systemd user unit dir  (default ~/.config/systemd/user)
-  --ingress <mode>      local | tailscale       (default local)
-  --url <origin>        HTTPS origin for clients, e.g. https://host.ts.net
-  --wick-daily          Also install Wick Daily (.service + .timer), unscheduled
-  --node <path>         Node executable        (default: node on PATH)
-  --keep-bak            Keep the previous release as release.bak instead of deleting it
-  --no-start            Install but do not start the service
-  --dry-run             Print what would happen, change nothing
+  --clients-only       Install only the OpenCode and Herdr clients; no systemctl
+  --root <path>        Install root (defaults: ~/.local/lib/waystation-service
+                       or ~/.local/lib/waystation-client with --clients-only)
+  --opencode <path>    OpenCode config (default: existing opencode.jsonc, then
+                       opencode.json, under ${XDG_CONFIG_HOME:-~/.config}/opencode;
+                       creates opencode.json if neither exists)
+  --herdr <path>       Herdr profile dir (default ~/.config/herdr-app)
+  --node <path>        Node executable (default: node on PATH)
+  --keep-bak           Retain the previous release as release.bak
+  --dry-run            Preview without installing; --build still builds
   -h, --help            This message
 
+Service-only options:
+  --store <path>       Waystation store (default ~/.local/share/waystation/checkout/data)
+  --cli <path>         CLI symlink path (default ~/.local/bin/waystation)
+  --unit-dir <path>    systemd user unit dir (default ~/.config/systemd/user)
+  --ingress <mode>     local | tailscale (default local; does not provision HTTPS)
+  --no-start          Stop an existing service but do not start the new one
+  --wick-daily         Also install Wick Daily (.service + .timer), unscheduled
+
 Exit codes:
-  0 success   1 failure (previous release restored)   2 bad usage
+  0 success   1 failure   2 bad usage
 EOF
 }
 
@@ -87,6 +79,13 @@ need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; 
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --release|--root|--store|--cli|--opencode|--herdr|--unit-dir|--ingress|--url|--node)
+      [[ -n "${2:-}" && "$2" != --* ]] || usage_error "$1 requires a value" ;;
+  esac
+  case "$1" in
+    --store|--cli|--unit-dir|--ingress|--wick-daily|--no-start) AUTHORITY_OPTION="$1" ;;
+  esac
+  case "$1" in
     --release)     SOURCE="${2:-}"; shift 2 ;;
     --build)       BUILD=1; shift ;;
     --root)        ROOT="${2:-}"; shift 2 ;;
@@ -98,12 +97,13 @@ while [ $# -gt 0 ]; do
     --ingress)     INGRESS="${2:-}"; shift 2 ;;
     --url)         URL="${2:-}"; shift 2 ;;
     --node)        NODE_BIN="${2:-}"; shift 2 ;;
+    --clients-only) CLIENTS_ONLY=1; shift ;;
     --wick-daily)  WICK_DAILY=1; shift ;;
     --keep-bak)    KEEP_BAK=1; shift ;;
     --no-start)    NO_START=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
-    *)             usage_error "unknown option: $1" ;;
+    *)             usage_error "unknown option or unexpected argument" ;;
   esac
 done
 
@@ -111,22 +111,83 @@ done
 [ -n "$SOURCE" ] && [ "$BUILD" = 1 ] && usage_error "use either --release or --build, not both"
 [ -n "$NODE_BIN" ] || die "node not found on PATH; pass --node"
 [ -x "$NODE_BIN" ] || die "node is not executable: $NODE_BIN"
+NODE_BIN="$(cd -- "$(dirname -- "$NODE_BIN")" && pwd)/$(basename -- "$NODE_BIN")"
 
-case "$INGRESS" in
-  local|tailscale) ;;
-  *) die "--ingress must be 'local' or 'tailscale', got: $INGRESS" ;;
-esac
+[ -n "$URL" ] || usage_error "--url or WAYSTATION_URL is required"
+# Validate the origin both clients will receive before staging or building.
+URL="$(WAYSTATION_URL="$URL" "$NODE_BIN" -e '
+  const raw = process.env.WAYSTATION_URL;
+  if (!/^https:\/\/[^/?#\\\s@]+\/?$/i.test(raw)) process.exit(1);
+  let url;
+  try { url = new URL(raw); } catch { process.exit(1); }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) process.exit(1);
+  // Herdr requires a nonzero port and valid DNS labels on non-IPv6 hosts.
+  const host = url.hostname;
+  if (url.port === "0" || (!host.startsWith("[") && (host.length > 253 ||
+      !host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))))) process.exit(1);
+  process.stdout.write(url.origin);
+')" || die "--url or WAYSTATION_URL must be an HTTPS origin with a valid host and nonzero port, without credentials, path, query or fragment"
+
+if [ "$CLIENTS_ONLY" = 1 ]; then
+  [ -z "$AUTHORITY_OPTION" ] || usage_error "$AUTHORITY_OPTION is not valid with --clients-only"
+  ROOT="${ROOT:-$HOME/.local/lib/waystation-client}"
+else
+  ROOT="${ROOT:-${WAYSTATION_ROOT:-$SERVICE_ROOT}}"
+  case "$INGRESS" in
+    local|tailscale) ;;
+    *) die "--ingress must be 'local' or 'tailscale'" ;;
+  esac
+fi
 
 # ------------------------------------------------------------------ paths --
 
+ROOT="$(realpath -m -- "$ROOT")"
 RELEASE_DIR="$ROOT/release"
 BACKUP_DIR="$ROOT/release.bak"
 FAILED_DIR="$ROOT/release.failed"
 STATE_DIR="${WAYSTATION_STATE:-$HOME/.local/state/waystation}"
+INSTALLED_RELEASE="$STATE_DIR/installed-release"
+RECORDED_RELEASE=""
+if [ -e "$INSTALLED_RELEASE" ] || [ -L "$INSTALLED_RELEASE" ]; then
+  [ -f "$INSTALLED_RELEASE" ] || die "invalid installed service release record: $INSTALLED_RELEASE"
+  RECORDED_RELEASE="$(cat -- "$INSTALLED_RELEASE")" || die "cannot read installed service release record: $INSTALLED_RELEASE"
+  [[ "$RECORDED_RELEASE" = /* && "$RECORDED_RELEASE" != *$'\n'* ]] ||
+    die "invalid installed service release record: $INSTALLED_RELEASE"
+fi
 UNIT="$UNIT_DIR/waystation-service.service"
 UNIT_SOURCE="$STATE_DIR/waystation-service.service"
 WICK_UNIT="$UNIT_DIR/wick-daily.service"
 WICK_TIMER="$UNIT_DIR/wick-daily.timer"
+if [ -z "$OPENCODE_CONFIG" ]; then
+  opencode_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  OPENCODE_CONFIG="$opencode_dir/opencode.json"
+  if [ -e "$opencode_dir/opencode.jsonc" ] || [ -L "$opencode_dir/opencode.jsonc" ]; then
+    OPENCODE_CONFIG="$opencode_dir/opencode.jsonc"
+  fi
+fi
+HERDR_LAYOUT="$HERDR_HOME/layouts/waystation.json"
+HERDR_MODS=(waystation-activity waystation-chrome waystation-creations wick-dashboard)
+
+if [ "$CLIENTS_ONLY" = 1 ]; then
+  # A prior service install may have used --root without exporting WAYSTATION_ROOT.
+  service_releases=("$SERVICE_ROOT/release" "${WAYSTATION_ROOT:-$SERVICE_ROOT}/release")
+  [ -z "$RECORDED_RELEASE" ] || service_releases+=("$RECORDED_RELEASE")
+  client_paths=("$RELEASE_DIR" "$BACKUP_DIR" "$OPENCODE_CONFIG" "$HERDR_LAYOUT")
+  for mod in "${HERDR_MODS[@]}"; do client_paths+=("$HERDR_HOME/mods/$mod"); done
+  for service_release in "${service_releases[@]}"; do
+    service_release="$(realpath -m -- "$service_release")"
+    for client_path in "${client_paths[@]}"; do
+      resolved_path="$(realpath -m -- "$client_path")"
+      resolved_parent="$(realpath -m -- "$(dirname -- "$client_path")")"
+      # Writes may follow a symlink, while replacement may remove the link itself.
+      for destination in "$resolved_path" "${resolved_parent%/}/$(basename -- "$client_path")"; do
+        case "${destination%/}/" in "${service_release%/}/"*) die "client path overlaps a service release: $client_path" ;; esac
+        case "${service_release%/}/" in "${destination%/}/"*) die "client path overlaps a service release: $client_path" ;; esac
+      done
+    done
+  done
+fi
 
 # ----------------------------------------------------------- stage source --
 
@@ -138,40 +199,63 @@ cleanup_work() {
 trap cleanup_work EXIT
 
 stage_source() {
+  WORK="$(mktemp -d "$(realpath -m -- "${TMPDIR:-/tmp}")/waystation-release-XXXXXX")"
   if [ "$BUILD" = 1 ]; then
     build_release
   elif [ -d "$SOURCE" ]; then
     [ -d "$SOURCE/app" ] || die "release directory has no app/: $SOURCE"
     [ -d "$SOURCE/herdr" ] || die "release directory has no herdr/: $SOURCE"
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
-    cp -a "$SOURCE/." "$WORK/"
+    cp -a -- "$SOURCE/app/." "$WORK/app"
+    cp -a -- "$SOURCE/herdr/." "$WORK/herdr"
   else
     [ -f "$SOURCE" ] || die "release not found: $SOURCE"
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
     # A release archive has app/ and herdr/ at its root, like an expanded
     # release. Extract as it is; do not strip a leading path component.
     tar -xzf "$SOURCE" -C "$WORK"
     [ -d "$WORK/app" ] || die "archive does not contain app/ at its root"
     [ -d "$WORK/herdr" ] || die "archive does not contain herdr/ at its root"
   fi
-  [ -f "$WORK/app/bin/waystation-service.mjs" ] || die "release has no app/bin/waystation-service.mjs"
-  [ -f "$WORK/app/bin/waystation.mjs" ] || die "release has no app/bin/waystation.mjs"
-  chmod +x "$WORK"/app/bin/*.mjs 2>/dev/null || true
+  local file mod
+  for file in app/package.json app/src/{server.mjs,tui.tsx,service-client.mjs} \
+    app/bin/waystation-herdr.mjs herdr/layouts/waystation.json; do
+    [ -f "$WORK/$file" ] || die "release has no $file"
+  done
+  # Keep the inventory in sync with managedMods in waystation-paths.mjs.
+  for mod in "${HERDR_MODS[@]}"; do
+    for file in mod.json main.js; do
+      [ -f "$WORK/herdr/mods/$mod/$file" ] || die "release has no herdr/mods/$mod/$file"
+    done
+  done
+  for file in \
+    waystation-activity/{activity.js,cached-icons.js,icons/{inbox,play}.svg} \
+    waystation-chrome/{approved-a5.svg,fonts/{IMFellEnglishSC-Regular.ttf,OFL-IMFellEnglishSC.txt,OFL-SourceSans3.txt}} \
+    waystation-chrome/fonts/SourceSans3-{Bold,Medium,Regular,SemiBold}.ttf \
+    waystation-creations/{LICENSE,PROVENANCE.md,agents.js,cached-icons.js,creation-cli.js,linked-projects.js,menus.js} \
+    waystation-creations/{observation-cli.js,observation-sidebar.js,observations.js,project-icon.js,sidebar.js,spaces.js,wick-cli.js,wick-sidebar.js} \
+    waystation-creations/icons/{cube,binoculars,compass-star,book-open}.svg; do
+    [ -f "$WORK/herdr/mods/$file" ] || die "release has no herdr/mods/$file"
+  done
+  if [ "$CLIENTS_ONLY" = 0 ]; then
+    for file in app/bin/{waystation-service,waystation}.mjs; do
+      [ -f "$WORK/$file" ] || die "release has no $file"
+    done
+    chmod +x "$WORK/app/bin/waystation.mjs"
+  fi
 }
 
 # Build the release artifact from this checkout and install the result.
 build_release() {
+  local checkout archive
   checkout="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  [ -f "$checkout/package.json" ] || die "no package.json in $checkout"
+  [ -f "$checkout/scripts/waystation-release.mjs" ] || die "--build requires a Waystation checkout"
   printf 'building release from %s\n' "$checkout"
-  out="$(mktemp -d "${TMPDIR:-/tmp}/waystation-build-XXXXXX")"
-  ( cd "$checkout" && "$NODE_BIN" scripts/waystation-release.mjs build --output "$out" ) \
+  mkdir -- "$WORK/build"
+  ( cd "$checkout" && "$NODE_BIN" scripts/waystation-release.mjs build --output "$WORK/build" ) \
     || die "release build failed"
-  archive="$(ls "$out"/the-waystation-*.tar.gz 2>/dev/null | head -1)"
-  [ -n "$archive" ] || die "release build produced no archive"
-  WORK="$(mktemp -d "${TMPDIR:-/tmp}/waystation-release-XXXXXX")"
+  local archives=("$WORK"/build/the-waystation-*.tar.gz)
+  [ "${#archives[@]}" = 1 ] && [ -f "${archives[0]}" ] || die "expected one release archive from build"
+  archive="${archives[0]}"
   tar -xzf "$archive" -C "$WORK"
-  rm -rf -- "$out"
 }
 
 # ------------------------------------------------------------ file helpers --
@@ -187,167 +271,202 @@ write_if_changed() {
   printf '  wrote  %s\n' "$path"
 }
 
-backup_file() {
-  path="$1"; dest="$2"
-  if [ -e "$path" ] || [ -L "$path" ]; then
-    mkdir -p "$(dirname "$dest")"
-    cp -a "$path" "$dest"
+# --------------------------------------------------------------- clients ---
+
+# Prepare both configurations before stopping the service or replacing files.
+prepare_clients() {
+  WAYSTATION_URL="$URL" "$NODE_BIN" - "$WORK" "$RELEASE_DIR" "$OPENCODE_CONFIG" \
+    "$HERDR_LAYOUT" "$NODE_BIN" "${WAYSTATION_ROOT:-$SERVICE_ROOT}" "$RECORDED_RELEASE" <<'NODE'
+const fs = require("node:fs");
+const { dirname, isAbsolute, join, resolve } = require("node:path");
+const [work, release, configPath, layoutPath, command, serviceRoot, recordedRelease] = process.argv.slice(2);
+const url = process.env.WAYSTATION_URL;
+const app = join(release, "app");
+const stagedApp = join(work, "app");
+try {
+  const manifest = JSON.parse(fs.readFileSync(join(stagedApp, "package.json"), "utf8"));
+  if (manifest.name !== "the-waystation" || manifest.exports?.["."] !== "./src/server.mjs" ||
+      manifest.exports?.["./tui"] !== "./src/tui.tsx") throw new Error("invalid app/package.json");
+  const sources = (manifest.files ?? []).filter(file => file.startsWith("src/"));
+  const dependencies = Object.keys(manifest.dependencies ?? {}).map(name => `node_modules/${name}/package.json`);
+  for (const file of [...sources, ...dependencies]) {
+    if (!fs.statSync(join(stagedApp, file), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`release has no app/${file}`);
+    }
+  }
+} catch (error) {
+  console.error(`install: ${error instanceof SyntaxError ? "invalid app/package.json" : error.message}`);
+  process.exit(1);
+}
+
+let jsonc;
+try {
+  jsonc = require(join(stagedApp, "node_modules/jsonc-parser"));
+} catch {
+  console.error("install: release is missing a working app/node_modules/jsonc-parser");
+  process.exit(1);
+}
+const { applyEdits, createScanner, findNodeAtLocation, modify, parseTree, printParseErrorCode, SyntaxKind } = jsonc;
+
+function readOptional(path, fallback) {
+  try {
+    return fs.readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return fallback;
+  }
+}
+
+function configTree(text) {
+  const errors = [];
+  const root = parseTree(text, errors, { allowTrailingComma: true });
+  if (errors.length) {
+    const { error, offset } = errors[0];
+    throw new Error(`invalid JSONC at offset ${offset}: ${printParseErrorCode(error)}`);
+  }
+  if (root?.type !== "object") throw new Error("expected a JSONC object");
+  return root;
+}
+
+function property(object, key) {
+  const matches = object?.children?.filter(node => node.children?.[0].value === key) ?? [];
+  if (matches.length > 1) throw new Error(`duplicate "${key}" properties`);
+  return matches[0]?.children[1];
+}
+
+function isWaystation(specifier) {
+  if (typeof specifier !== "string") return false;
+  if (/^(?:npm:)?the-waystation(?:@.+)?$/.test(specifier) ||
+      /^(?:github:|(?:git\+)?https:\/\/github\.com\/)?rjroy\/the-waystation(?:\.git)?(?:#.+)?$/.test(specifier)) return true;
+  if (!isAbsolute(specifier)) return false;
+  const path = resolve(specifier);
+  if (path === app || (recordedRelease && path === resolve(recordedRelease, "app"))) return true;
+  const legacyPath = path === join(dirname(release), "app") ||
+    path === resolve(serviceRoot, "release/app") || path === resolve(serviceRoot, "app") ||
+    /\/waystation-(?:service|client)\/(?:[^/]+\/)*app$/.test(path);
+  if (!legacyPath && !path.endsWith("/release/app")) return false;
+  // A previous custom root is identifiable by its package metadata, not by
+  // its directory name. Read the manifest without loading the plugin.
+  try {
+    const manifest = join(path, "package.json");
+    const stat = fs.statSync(manifest, { throwIfNoEntry: false });
+    if (!stat) return legacyPath;
+    return stat.isFile() && JSON.parse(fs.readFileSync(manifest, "utf8"))?.name === "the-waystation";
+  } catch {
+    return false;
+  }
+}
+
+// Remove the property and its separator, not the surrounding comments.
+function removeProperty(text, path) {
+  const value = findNodeAtLocation(configTree(text), path);
+  if (!value) return text;
+  const { parent: entry } = value;
+  const end = entry.offset + entry.length;
+  const scanner = createScanner(text, true);
+  scanner.setPosition(end);
+  if (scanner.scan() !== SyntaxKind.CommaToken) {
+    const siblings = entry.parent.children;
+    const previous = siblings[siblings.indexOf(entry) - 1];
+    if (previous) {
+      scanner.setPosition(previous.offset + previous.length);
+      scanner.scan();
+    }
+  }
+  const edits = [{ offset: entry.offset, length: entry.length, content: "" }];
+  if (scanner.getToken() === SyntaxKind.CommaToken) {
+    edits.push({ offset: scanner.getTokenOffset(), length: 1, content: "" });
+  }
+  return applyEdits(text, edits);
+}
+
+function opencodeConfig(text) {
+  const plugins = property(configTree(text), "plugins");
+  if (plugins && plugins.type !== "array") throw new Error('"plugins" must be an array');
+  const matches = [];
+  for (const [index, entry] of (plugins?.children ?? []).entries()) {
+    const specifier = entry.type === "object" ? property(entry, "package") : entry;
+    if (isWaystation(specifier?.value)) matches.push(index);
+  }
+  if (matches.length > 1) throw new Error("multiple Waystation plugin entries");
+  const formattingOptions = { insertSpaces: true, tabSize: 2, eol: text.includes("\r\n") ? "\r\n" : "\n" };
+  function set(path, value) {
+    if (findNodeAtLocation(configTree(text), path)?.value === value) return;
+    text = applyEdits(text, modify(text, path, value, { formattingOptions }));
+  }
+  const plugin = { package: app, options: { serviceUrl: url } };
+  const index = matches[0];
+  if (!plugins) set(["plugins"], [plugin]);
+  else if (index === undefined) set(["plugins", -1], plugin);
+  else if (plugins.children[index].type === "string") set(["plugins", index], plugin);
+  else {
+    const options = property(plugins.children[index], "options");
+    if (options && options.type !== "object") throw new Error("Waystation plugin options must be an object");
+    for (const key of ["serviceUrl", "store", "serviceSocket"]) property(options, key);
+    const route = ["plugins", index];
+    set([...route, "package"], app);
+    set([...route, "options", "serviceUrl"], url);
+    for (const key of ["store", "serviceSocket"]) text = removeProperty(text, [...route, "options", key]);
+  }
+  configTree(text);
+  return text;
+}
+
+function findSpaces(node) {
+  if (node?.content?.props?.part === "spaces") return node.content.props;
+  for (const child of node?.children ?? []) {
+    const props = findSpaces(child);
+    if (props) return props;
+  }
+}
+
+try {
+  fs.writeFileSync(join(work, "opencode.config"), opencodeConfig(readOptional(configPath, "{}\n")));
+} catch (error) {
+  console.error(`install: OpenCode config ${configPath}: ${error.message}`);
+  process.exit(1);
+}
+
+try {
+  const layout = JSON.parse(fs.readFileSync(join(work, "herdr/layouts/waystation.json"), "utf8"));
+  const prior = JSON.parse(readOptional(layoutPath, "{}"));
+  const props = findSpaces(layout);
+  if (!props) throw new Error("packaged layout has no spaces block");
+  const project = findSpaces(prior)?.waystationService?.project;
+  props.waystationService = {
+    command, args: [join(app, "bin/waystation-herdr.mjs")], url,
+    ...(project === undefined ? {} : { project }),
+  };
+  fs.writeFileSync(join(work, "herdr.layout"), JSON.stringify(layout, null, 2) + "\n");
+} catch (error) {
+  console.error(`install: Herdr layout ${layoutPath}: ${error.code ?? "invalid or unusable layout"}`);
+  process.exit(1);
+}
+NODE
+  local override="$HERDR_HOME/waystation-local-service.json"
+  if [ -e "$override" ] || [ -L "$override" ]; then
+    printf 'install: warning: %s was left unchanged and may override the Herdr URL\n' "$override" >&2
   fi
 }
 
-# ------------------------------------------------------------- opencode ----
-
-# The OpenCode config is JSONC. We only touch the one Waystation entry and
-# leave every other byte alone.
-update_opencode() {
-  target="$OPENCODE_CONFIG"
-  [ -n "$URL" ] || return 0
-  mkdir -p "$(dirname "$target")"
-  [ -f "$target" ] || printf '{}\n' > "$target"
-
-  # Surgical edit. The OpenCode config is JSONC with comments and trailing
-  # commas, and it may be managed by chezmoi. Re-serialising it would drop
-  # those and create drift, so we rewrite only the two string values we own
-  # and leave every other byte alone.
-  "$NODE_BIN" -e '
-    const fs = require("fs");
-    const path = process.argv[1];
-    const appDir = process.argv[2];
-    const url = process.argv[3];
-    let text = fs.readFileSync(path, "utf8");
-
-    // Locate the Waystation plugin entry. The entry is an object in the
-    // plugins array whose "package" value mentions waystation-service.
-    // Find the value, then walk outwards to the enclosing object by matching
-    // braces, so nested "options" objects do not confuse the search.
-    const value = /"package"\s*:\s*"([^"]*waystation-service[^"]*)"/.exec(text);
-    if (!value) {
-      process.stderr.write("no Waystation plugin entry found in the OpenCode config\n");
-      process.exit(3);
-    }
-    const valueStart = value.index + value[0].length - value[1].length;
-
-    // Find the enclosing object: scan back for the opening brace of the
-    // entry, then forward to its matching close.
-    let depth = 0;
-    let start = -1;
-    for (let i = valueStart; i >= 0; i--) {
-      if (text[i] === "}") depth++;
-      else if (text[i] === "{") {
-        if (depth === 0) { start = i; break; }
-        depth--;
-      }
-    }
-    if (start < 0) { process.stderr.write("could not locate the plugin entry\n"); process.exit(3); }
-
-    depth = 0;
-    let end = -1;
-    for (let i = start; i < text.length; i++) {
-      if (text[i] === "{") depth++;
-      else if (text[i] === "}") {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) { process.stderr.write("could not locate the end of the plugin entry\n"); process.exit(3); }
-
-    let block = text.slice(start, end);
-
-    // The plugin reads the origin from options.serviceUrl. Set it there.
-    block = block.replace(/("package"\s*:\s*")[^"]*(")/, "$1" + appDir + "$2");
-    if (/"options"\s*:\s*\{/.test(block)) {
-      if (/"serviceUrl"\s*:\s*"[^"]*"/.test(block)) {
-        block = block.replace(/("serviceUrl"\s*:\s*")[^"]*(")/, "$1" + url + "$2");
-      } else {
-        block = block.replace(/("options"\s*:\s*\{)/, "$1\n        \"serviceUrl\": \"" + url + "\"");
-      }
-    } else {
-      block = block.replace(/(\})$/, ",\n      \"options\": {\n        \"serviceUrl\": \"" + url + "\"\n      }\n    }");
-    }
-
-    text = text.slice(0, start) + block + text.slice(end);
-    fs.writeFileSync(path, text);
-  ' "$target" "$RELEASE_DIR/app" "$URL" 2>/dev/null \
-    && printf '  updated %s\n' "$target" \
-    || printf '  skipped %s (not updated)\n' "$target"
-  return 0
+install_clients() {
+  local mod
+  install_config "$WORK/opencode.config" "$OPENCODE_CONFIG"
+  install_config "$WORK/herdr.layout" "$HERDR_LAYOUT"
+  mkdir -p -- "$HERDR_HOME/mods"
+  for mod in "${HERDR_MODS[@]}"; do
+    rm -rf -- "$HERDR_HOME/mods/$mod"
+    cp -a -- "$WORK/herdr/mods/$mod" "$HERDR_HOME/mods/$mod"
+    printf '  wrote  %s\n' "$HERDR_HOME/mods/$mod"
+  done
 }
 
-# ----------------------------------------------------------------- herdr ---
-
-install_herdr() {
-  [ -d "$WORK/herdr" ] || return 0
-  [ -d "$HERDR_HOME" ] || mkdir -p "$HERDR_HOME"
-  mkdir -p "$HERDR_HOME/layouts"
-
-  # Keep a configured project pin; the packaged layout never ships one.
-  PRIOR_PROJECT=""
-  if [ -f "$HERDR_HOME/layouts/waystation.json" ]; then
-    PRIOR_PROJECT="$("$NODE_BIN" -e '
-      const fs = require("fs");
-      const find = (node) => {
-        if (!node || typeof node !== "object") return null;
-        if (node.content && node.content.props && node.content.props.part === "spaces") return node.content.props;
-        for (const value of Object.values(node)) {
-          const found = find(value);
-          if (found) return found;
-        }
-        return null;
-      };
-      try {
-        const layout = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-        process.stdout.write(find(layout)?.waystationService?.project ?? "");
-      } catch {}
-    ' "$HERDR_HOME/layouts/waystation.json" 2>/dev/null || true)"
-  fi
-  if [ -f "$WORK/herdr/layouts/waystation.json" ]; then
-    cp -a "$WORK/herdr/layouts/waystation.json" "$HERDR_HOME/layouts/waystation.json"
-    printf '  wrote  %s\n' "$HERDR_HOME/layouts/waystation.json"
-  fi
-
-  if [ -d "$WORK/herdr/mods" ]; then
-    mkdir -p "$HERDR_HOME/mods"
-    for mod in "$WORK"/herdr/mods/*/; do
-      [ -d "$mod" ] || continue
-      name="$(basename "$mod")"
-      rm -rf -- "$HERDR_HOME/mods/$name"
-      cp -a "$mod" "$HERDR_HOME/mods/$name"
-      printf '  wrote  %s\n' "$HERDR_HOME/mods/$name"
-    done
-  fi
-
-  # Configure the Waystation adapter in the layout's spaces block.
-  if [ -f "$HERDR_HOME/layouts/waystation.json" ] && [ -n "$URL" ] &&
-     [ -f "$RELEASE_DIR/app/bin/waystation-herdr.mjs" ]; then
-    "$NODE_BIN" -e '
-      const fs = require("fs");
-      const p = process.argv[1];
-      const command = process.argv[2];
-      const args = [process.argv[3] + "/app/bin/waystation-herdr.mjs"];
-      const url = process.argv[4];
-      const project = process.argv[5];
-      const layout = JSON.parse(fs.readFileSync(p, "utf8"));
-      const find = (node) => {
-        if (!node || typeof node !== "object") return null;
-        if (node.content && node.content.props && node.content.props.part === "spaces") return node.content.props;
-        for (const value of Object.values(node)) {
-          const found = find(value);
-          if (found) return found;
-        }
-        return null;
-      };
-      const props = find(layout);
-      if (!props) throw new Error("layout has no spaces block");
-      props.waystationService = {
-        command,
-        args,
-        url,
-        ...(project ? { project } : {}),
-      };
-      fs.writeFileSync(p, JSON.stringify(layout, null, 2) + "\n");
-    ' "$HERDR_HOME/layouts/waystation.json" "$NODE_BIN" "$RELEASE_DIR" "$URL" "$PRIOR_PROJECT"
-    printf '  wrote  %s (waystationService)\n' "$HERDR_HOME/layouts/waystation.json"
-  fi
+install_config() {
+  local source="$1" destination="$2"
+  if [ -f "$destination" ] && cmp -s -- "$source" "$destination"; then return 0; fi
+  mkdir -p -- "$(dirname -- "$destination")"
+  cat -- "$source" > "$destination"
+  printf '  wrote  %s\n' "$destination"
 }
 
 # ---------------------------------------------------------------- wick -----
@@ -418,9 +537,8 @@ EOF
 # Is the service actually up and serving? We check the socket answers and the
 # process is alive. Anything else is a failed install.
 probe_service() {
-  sock="$1"
-  # systemd socket path is %t/waystation/service.sock
-  real_sock="${sock//%t/$XDG_RUNTIME_DIR}"
+  local runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  local real_sock="$runtime_dir/waystation/service.sock"
   for _ in $(seq 1 30); do
     if systemctl --user is-active --quiet waystation-service.service; then
       if [ -S "$real_sock" ]; then
@@ -435,59 +553,90 @@ probe_service() {
 # ------------------------------------------------------------------ main --
 
 printf 'waystation install\n'
-printf '  release  %s\n' "$SOURCE"
+printf '  release  %s\n' "${SOURCE:-(build from checkout)}"
 printf '  root     %s\n' "$ROOT"
-printf '  store    %s\n' "$STORE"
-printf '  ingress  %s\n' "$INGRESS"
-[ -n "$URL" ] && printf '  url      %s (%s)\n' "$URL" "$URL_SOURCE"
+if [ "$CLIENTS_ONLY" = 1 ]; then
+  printf '  mode     clients only\n'
+else
+  printf '  store    %s\n' "$STORE"
+  printf '  ingress  %s\n' "$INGRESS"
+  need systemctl
+fi
 printf '\n'
 
-need systemctl
-need tar
+if [ "$BUILD" = 1 ] || [ ! -d "$SOURCE" ]; then need tar; fi
 
+[ ! -L "$RELEASE_DIR" ] || die "refusing to replace symlinked install destination: $RELEASE_DIR"
 stage_source
+prepare_clients
 
 if [ "$DRY_RUN" = 1 ]; then
   printf 'dry run. would:\n'
   printf '  replace  %s\n' "$RELEASE_DIR"
-  printf '  write    %s\n' "$UNIT"
-  printf '  link     %s -> %s\n' "$CLI" "$RELEASE_DIR/app/bin/waystation.mjs"
-  [ -n "$URL" ] && printf '  update   %s\n' "$OPENCODE_CONFIG"
-  [ "$WICK_DAILY" = 1 ] && printf '  write    %s\n' "$WICK_UNIT"
+  printf '  update   %s\n' "$OPENCODE_CONFIG" "$HERDR_LAYOUT" "$HERDR_HOME/mods (managed mods only)"
+  if [ "$CLIENTS_ONLY" = 0 ]; then
+    printf '  stop     waystation-service.service\n'
+    printf '  write    %s\n' "$UNIT"
+    printf '  link     %s -> %s\n' "$CLI" "$RELEASE_DIR/app/bin/waystation.mjs"
+    [ "$WICK_DAILY" = 0 ] || printf '  write    %s\n' "$WICK_UNIT" "$WICK_TIMER"
+    [ "$NO_START" = 1 ] || printf '  start    waystation-service.service\n'
+  fi
   exit 0
 fi
 
-mkdir -p "$ROOT" "$STATE_DIR" "$(dirname "$CLI")" "$UNIT_DIR"
+mkdir -p -- "$ROOT"
 
 WAS_RUNNING=0
-systemctl --user is-active --quiet waystation-service.service && WAS_RUNNING=1
-
-printf 'stopping service\n'
-systemctl --user stop waystation-service.service 2>/dev/null || true
+if [ "$CLIENTS_ONLY" = 0 ]; then
+  mkdir -p -- "$STATE_DIR" "$(dirname -- "$CLI")" "$UNIT_DIR"
+  systemctl --user is-active --quiet waystation-service.service && WAS_RUNNING=1
+  printf 'stopping service\n'
+  if [ "$WAS_RUNNING" = 1 ]; then
+    systemctl --user stop waystation-service.service
+  else
+    systemctl --user stop waystation-service.service 2>/dev/null || true
+  fi
+fi
 
 # --- swap the release -------------------------------------------------------
 
+HAVE_BACKUP=0
 if [ -e "$RELEASE_DIR" ]; then
   printf 'moving current release to %s\n' "$BACKUP_DIR"
   rm -rf -- "$BACKUP_DIR"
-  mv -- "$RELEASE_DIR" "$BACKUP_DIR"
+  mv -T -- "$RELEASE_DIR" "$BACKUP_DIR"
+  HAVE_BACKUP=1
 fi
 
 printf 'installing new release\n'
-mkdir -p "$RELEASE_DIR"
-cp -a "$WORK/." "$RELEASE_DIR/"
+mkdir -- "$RELEASE_DIR"
+cp -a -- "$WORK/app" "$WORK/herdr" "$RELEASE_DIR/"
 
-# --- write the managed files ------------------------------------------------
+install_clients
+
+finish_release() {
+  [ "$HAVE_BACKUP" = 1 ] || return 0
+  if [ "$KEEP_BAK" = 1 ]; then
+    printf 'keeping previous release at %s\n' "$BACKUP_DIR"
+  else
+    printf 'removing previous release\n'
+    rm -rf -- "$BACKUP_DIR"
+  fi
+}
+
+if [ "$CLIENTS_ONLY" = 1 ]; then
+  finish_release
+  printf '\nclients installed.\n'
+  exit 0
+fi
 
 printf 'writing service unit\n'
 write_if_changed "$UNIT_SOURCE" "$(render_unit)"
-ln -sfn -- "$UNIT_SOURCE" "$UNIT"
+ln -sfnT -- "$UNIT_SOURCE" "$UNIT"
 
 printf 'linking CLI\n'
-ln -sfn -- "$RELEASE_DIR/app/bin/waystation.mjs" "$CLI"
+ln -sfnT -- "$RELEASE_DIR/app/bin/waystation.mjs" "$CLI"
 
-install_herdr
-update_opencode
 install_wick_daily
 
 systemctl --user daemon-reload
@@ -505,23 +654,15 @@ else
 
   if [ "$FAILED" = 0 ]; then
     printf 'checking service\n'
-    probe_service "%t/waystation/service.sock" || FAILED=1
+    probe_service || FAILED=1
   fi
 fi
 
 # --- result -----------------------------------------------------------------
 
 if [ "$FAILED" = 0 ]; then
-  if [ -d "$BACKUP_DIR" ]; then
-    if [ "$KEEP_BAK" = 1 ]; then
-      printf 'keeping previous release at %s\n' "$BACKUP_DIR"
-    else
-      printf 'removing previous release\n'
-      rm -rf -- "$BACKUP_DIR"
-    fi
-  fi
-  mkdir -p "$STATE_DIR"
-  printf '%s\n' "$RELEASE_DIR" > "$STATE_DIR/installed-release"
+  finish_release
+  printf '%s\n' "$RELEASE_DIR" > "$INSTALLED_RELEASE"
   date -Is > "$STATE_DIR/installed-at"
   printf '\ninstalled.\n'
   printf '  service  systemctl --user status waystation-service\n'
@@ -529,31 +670,25 @@ if [ "$FAILED" = 0 ]; then
   exit 0
 fi
 
-# --- failed: put everything back -------------------------------------------
+# --- failed activation: restore only the previous release ------------------
 
-printf '\ninstall FAILED. restoring previous release.\n' >&2
+printf '\ninstall FAILED during activation.\n' >&2
 
 systemctl --user stop waystation-service.service 2>/dev/null || true
 
-if [ -d "$BACKUP_DIR" ]; then
-  rm -rf -- "$FAILED_DIR"
-  mv -- "$RELEASE_DIR" "$FAILED_DIR"
-  mv -- "$BACKUP_DIR" "$RELEASE_DIR"
+rm -rf -- "$FAILED_DIR"
+mv -T -- "$RELEASE_DIR" "$FAILED_DIR"
+if [ "$HAVE_BACKUP" = 1 ]; then
+  mv -T -- "$BACKUP_DIR" "$RELEASE_DIR"
   printf '  restored previous release\n'
-else
-  rm -rf -- "$RELEASE_DIR"
-  printf '  removed failed release (no previous release existed)\n'
+  if [ "$WAS_RUNNING" = 1 ]; then
+    systemctl --user start waystation-service.service \
+      && printf '  restarted previous service\n' \
+      || printf '  WARNING: previous service did not start\n' >&2
+  fi
 fi
 
-systemctl --user daemon-reload
-
-if [ "$WAS_RUNNING" = 1 ]; then
-  systemctl --user start waystation-service.service 2>/dev/null \
-    && printf '  restarted previous service\n' \
-    || printf '  WARNING: previous service did not start\n' >&2
-fi
-
-printf '\nfailed. the machine is back the way it was.\n' >&2
+printf '  unit files, links and client configurations were not rolled back\n' >&2
 printf '  failed release kept at %s\n' "$FAILED_DIR" >&2
 printf '  check: journalctl --user -u waystation-service -n 50\n' >&2
 exit 1

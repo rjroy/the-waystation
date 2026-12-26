@@ -229,12 +229,14 @@ function uploadedPair(f, kind) {
   return { archive, checksum };
 }
 
-test("the source package ships the Herdr client at its installed application path", (t) => {
+test("the source package ships the Herdr client and standalone installer", (t) => {
   const f = fixture(t);
   const result = run(f, "npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], repo);
   requireSuccess(result);
   const [pack] = JSON.parse(result.stdout);
-  assert.ok(pack.files.some(({ path }) => path === herdrClient), `npm pack must include ${herdrClient}`);
+  for (const entry of [herdrClient, "scripts/install.sh"]) {
+    assert.ok(pack.files.some(({ path }) => path === entry), `npm pack must include ${entry}`);
+  }
 });
 
 test("the source package excludes the retired backup entrypoint and nightly script", (t) => {

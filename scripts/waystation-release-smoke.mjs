@@ -1,11 +1,10 @@
+import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 
-const installer = fileURLToPath(new URL("./install.sh", import.meta.url));
 const project = "releasesmoke";
 
 // The Herdr layout carries the client routing on its `spaces` block.
@@ -17,6 +16,43 @@ function findSpaces(node) {
     if (found) return found;
   }
   return undefined;
+}
+
+function clientPaths(configHome) {
+  return {
+    openCodeConfig: join(configHome, "opencode/opencode.json"),
+    herdrHome: join(configHome, "herdr-app"),
+  };
+}
+
+function assertClients(configHome, release, origin) {
+  const { openCodeConfig, herdrHome } = clientPaths(configHome);
+  const config = JSON.parse(readFileSync(openCodeConfig, "utf8"));
+  assert.deepEqual(config.plugins, [{
+    package: join(release, "app"),
+    options: { serviceUrl: origin },
+  }], `Expected one local Waystation plugin in ${openCodeConfig}`);
+
+  const layout = JSON.parse(readFileSync(join(herdrHome, "layouts/waystation.json"), "utf8"));
+  const service = findSpaces(layout)?.waystationService;
+  if (!service || service.url !== origin ||
+      service.args?.[0] !== join(release, "app/bin/waystation-herdr.mjs") || !service.command) {
+    throw new Error(`Installed Herdr layout does not carry the expected waystationService routing in ${herdrHome}`);
+  }
+  assert.ok(lstatSync(join(herdrHome, "mods/waystation-creations/mod.json")).isFile(),
+    `Expected the Waystation creations mod in ${herdrHome}`);
+}
+
+function scratchEnvironment(workDir) {
+  const home = join(workDir, "home");
+  return {
+    PATH: "/usr/bin:/bin", HOME: home, TMPDIR: join(workDir, "tmp"),
+    XDG_CONFIG_HOME: join(home, ".config"), XDG_RUNTIME_DIR: join(workDir, "run"),
+    XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_STATE_HOME: join(home, ".local/state"),
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
+    GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "",
+  };
 }
 
 function run(label, executable, args, options) {
@@ -129,35 +165,28 @@ async function probeDaemon(node, entrypoint, socket, options) {
 
 export async function smokeStagedRelease(staged, workDir) {
   const app = join(staged, "app");
-  const home = join(workDir, "home");
+  const installer = join(app, "scripts/install.sh");
+  if (!lstatSync(installer, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("Staged release is missing app/scripts/install.sh");
+  }
+  const store = join(workDir, "store");
+  const env = { ...scratchEnvironment(workDir), WAYSTATION_STORE: store, WAYSTATION_MODE: "local" };
   const cwd = join(workDir, "cwd");
-  const configHome = join(home, ".config");
-  const cli = join(home, ".local/bin/waystation");
-  const openCodeConfig = join(configHome, "opencode/opencode.json");
-  const herdrHome = join(configHome, "herdr-app");
+  const configHome = env.XDG_CONFIG_HOME;
+  const cli = join(env.HOME, ".local/bin/waystation");
+  const { openCodeConfig, herdrHome } = clientPaths(configHome);
   const repo = join(cwd, "repo");
   const unitName = "waystation-service.service";
   const unitDir = join(configHome, "systemd/user");
-  const runtimeDir = join(workDir, "run");
   const node = realpathSync(process.execPath);
   const root = join(workDir, "root");
-  const store = join(workDir, "store");
-  const socket = join(runtimeDir, "w/s");
+  const socket = join(env.XDG_RUNTIME_DIR, "w/s");
   if (Buffer.byteLength(socket) > 107) {
     throw new Error("Release smoke needs a shorter scratch path for the Unix socket");
   }
   const wickUnits = ["wick-daily.service", "wick-daily.timer"];
   const [wickService, wickTimer] = wickUnits.map((name) => join(unitDir, name));
   const wickReader = ["main.js", "mod.json"].map((name) => join(herdrHome, "mods/wick-reader", name));
-  const env = {
-    PATH: "/usr/bin:/bin", HOME: home, TMPDIR: join(workDir, "tmp"),
-    XDG_CONFIG_HOME: configHome, XDG_RUNTIME_DIR: runtimeDir,
-    XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"),
-    XDG_STATE_HOME: join(home, ".local/state"),
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
-    GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "",
-    WAYSTATION_STORE: store, WAYSTATION_MODE: "local",
-  };
   const options = { cwd, env };
   for (const path of [cwd, env.TMPDIR, dirname(cli), dirname(openCodeConfig), dirname(unitDir),
     dirname(socket), dirname(root), dirname(store)]) {
@@ -172,8 +201,9 @@ export async function smokeStagedRelease(staged, workDir) {
   const stubBin = join(workDir, "bin");
   mkdirSync(stubBin, { recursive: true, mode: 0o700 });
   const systemctlStub = join(stubBin, "systemctl");
+  const logPath = join(workDir, "systemctl.log");
   writeFileSync(systemctlStub, `#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "${join(workDir, "systemctl.log")}"
+printf '%s\\n' "$*" >> "${logPath}"
 case "$*" in
   *"is-active"*) exit 1 ;;
   *) exit 0 ;;
@@ -199,11 +229,10 @@ esac
     "--no-start",
   ], { ...options, env: { ...env, PATH: `${stubBin}:${env.PATH}` } });
 
-  // The install must have produced the service unit, the CLI link, the Herdr
-  // layout with its routing, and the Wick Daily units, and the timer must not
-  // be scheduled.
+  // The install must have produced the service, CLI link, both clients, and
+  // the Wick Daily files without scheduling the timer.
   const unit = join(unitDir, unitName);
-  for (const path of [unit, wickService, wickTimer, ...wickReader, join(herdrHome, "layouts/waystation.json")]) {
+  for (const path of [unit, wickService, wickTimer, ...wickReader]) {
     if (!lstatSync(path, { throwIfNoEntry: false })) throw new Error(`Install did not create ${path}`);
   }
   const cliLink = lstatSync(cli, { throwIfNoEntry: false });
@@ -215,17 +244,33 @@ esac
       !unitText.includes("WAYSTATION_INGRESS=local") || !unitText.includes(store)) {
     throw new Error("Installed service unit does not point at the installed release");
   }
-  const layout = JSON.parse(readFileSync(join(herdrHome, "layouts/waystation.json"), "utf8"));
-  const spaces = findSpaces(layout);
-  const service = spaces?.waystationService;
-  if (!service || service.url !== origin ||
-      service.args?.[0] !== join(root, "release/app/bin/waystation-herdr.mjs") ||
-      !service.command) {
-    throw new Error("Installed Herdr layout does not carry the expected waystationService routing");
-  }
-  const systemctlLog = readFileSync(join(workDir, "systemctl.log"), "utf8");
+  assertClients(configHome, join(root, "release"), origin);
+  const systemctlLog = readFileSync(logPath, "utf8");
   if (/enable\b|start\s+wick-daily/.test(systemctlLog)) {
     throw new Error("Install scheduled the Wick Daily timer");
+  }
+
+  const desktop = join(workDir, "desktop");
+  const desktopEnv = scratchEnvironment(desktop);
+  for (const path of [desktopEnv.HOME, desktopEnv.TMPDIR, desktopEnv.XDG_RUNTIME_DIR]) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+  }
+  run("Install staged release clients on clean desktop", "bash", [
+    installer, "--clients-only", "--release", staged, "--node", node,
+  ], {
+    cwd: desktop,
+    env: { ...desktopEnv, PATH: `${stubBin}:${desktopEnv.PATH}`, WAYSTATION_URL: origin },
+  });
+  assertClients(desktopEnv.XDG_CONFIG_HOME, join(desktopEnv.HOME, ".local/lib/waystation-client/release"), origin);
+  assert.equal(readFileSync(logPath, "utf8"), systemctlLog, "--clients-only must not call systemctl");
+  for (const path of [
+    join(desktopEnv.HOME, ".local/lib/waystation-service"),
+    join(desktopEnv.HOME, ".local/bin/waystation"),
+    join(desktopEnv.XDG_CONFIG_HOME, "systemd/user"),
+    join(desktopEnv.XDG_DATA_HOME, "waystation"),
+    join(desktopEnv.XDG_STATE_HOME, "waystation"),
+  ]) {
+    assert.equal(lstatSync(path, { throwIfNoEntry: false }), undefined, `--clients-only must not create ${path}`);
   }
 
   run("Initialize scratch Git project", "git", ["init", "--quiet", "--template=", repo], options);

@@ -4,6 +4,8 @@ Use this runbook for an explicitly authorized upgrade of an existing Herdr
 desktop over its `hc` connection. It does not install Herdr or change the
 Waystation daemon, store, HTTPS ingress, CLI, or OpenCode. Do not switch
 layouts, restart the desktop, or close terminals to make an upgrade pass.
+For a new install of both the Herdr and OpenCode clients on Linux, use the
+[standalone installer in client-only mode](waystation-installer.md#install-clients-on-another-linux-desktop).
 
 ## Confirm the target and stage the release
 

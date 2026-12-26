@@ -7,6 +7,7 @@
     "./tui": "./src/tui.tsx"
   },
   "files": [
+    "scripts/install.sh",
     "src/agents-setup.mjs",
     "src/cli-args.mjs",
     "src/cli-help.mjs",

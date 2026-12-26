@@ -4,37 +4,23 @@ The Waystation is a personal creative engineering environment. The Waystation se
 
 ## Install
 
-### Standalone Waystation
-
-One script installs the service, the CLI, the OpenCode plugin, the Herdr layout and mods, and optionally Wick Daily:
+On the Linux service host, one command builds and installs the service, CLI, OpenCode plugin, and Herdr layout and mods:
 
 ```sh
-./scripts/install.sh --build \
-  --ingress tailscale --url https://<host>.<tailnet>.ts.net --wick-daily
+./scripts/install.sh --build --ingress tailscale --url https://waystation.example.ts.net
 ```
 
-`--build` builds the release from this checkout. Use `--release <dir-or-tar.gz>` instead to install a release you already have.
+`--build` requires a checkout. Use `--release` to install a verified release instead. The release lives at `~/.local/lib/waystation-service/release`. Upgrades stop the service while replacing that directory. The installer does not initialize the store or provision HTTPS; see [first-time store setup](docs/waystation-installer.md#initialize-a-fresh-store) and the [HTTPS service pilot](docs/waystation-service-pilot.md).
 
-The release is installed to `~/.local/lib/waystation-service/release`, and every client points at that fixed path. An upgrade stops the service, moves the old release aside, installs the new one, starts the service, and probes it. If the probe fails the previous release is put back and the service restarted. The old release is deleted only after the new one answers. Run `--help` for all options, `--dry-run` to preview, or `--keep-bak` to retain the previous release.
+### Connect another Linux desktop
 
-Wick Daily is installed unscheduled. Enable it explicitly when you want it:
-`systemctl --user enable --now wick-daily.timer`.
-
-For CI, local artifact build and smoke tests, and GitHub publication, see the [release runbook](docs/waystation-release.md). The [installer runbook](docs/waystation-installer.md) covers the install sequence, the payload contract, host recovery, and rollback.
-
-### OpenCode client only
-
-If you already have a Waystation service and only need the OpenCode plugin, let OpenCode install and manage its own client package. This does not install the daemon, Herdr, or Wick Daily. Set `WAYSTATION_RELEASE_TAG` to the approved tag for a compatible build before running:
+From a verified release expanded on the target desktop, run the same installer in client-only mode:
 
 ```sh
-opencode plugin add "github:rjroy/the-waystation#${WAYSTATION_RELEASE_TAG:?Set the approved release tag}"
+bash app/scripts/install.sh --clients-only --release . --url https://waystation.example.ts.net
 ```
 
-An existing tag does not include later working-tree changes. The [OpenCode setup runbook](docs/ai-install.md) describes the HTTPS configuration for a compatible build. Use `serviceUrl` in the OpenCode plugin options and `WAYSTATION_URL` for application CLI commands. Use an HTTPS origin with a trusted certificate, without credentials, a path, a query, or a fragment. There is no socket or direct-store fallback.
-
-Only the daemon and authority-local commands need store access. On the authority, set `WAYSTATION_STORE` to the absolute store path alongside `WAYSTATION_URL` and leave `WAYSTATION_MODE` and `WAYSTATION_SOCKET` unset. Administration (`waystation init`, `register`, `setup`, and related commands) uses the explicit local store. A URL-only shell cannot run those commands, and explicit `WAYSTATION_MODE=service` blocks them even when a store is set. Application commands use HTTPS only and ignore the store setting. `waystation-migrate` remains a separate local rehearsal command with its own staging safeguards. See [Waystation doctor](docs/waystation-doctor.md) for read-only checks of the local store.
-
-The daemon's private Unix socket is for ingress and operator readiness checks, not application configuration. Configuring a client URL does not provision ingress; see the [service pilot](docs/waystation-service-pilot.md) for the separate approval and verification steps.
+This installs both clients under `~/.local/lib/waystation-client/release` without installing the daemon or CLI or touching the service store. `--root` overrides the path in either mode; `WAYSTATION_ROOT` only selects the service-mode root. Omit service-only flags such as `--no-start` and `--ingress` in client-only mode. Both modes require an HTTPS origin via `--url` or `WAYSTATION_URL`. The [installer runbook](docs/waystation-installer.md) covers remote installation over `hc`, verification, and rollback. The [release runbook](docs/waystation-release.md) covers building and publishing artifacts.
 
 ## Development
 
@@ -44,37 +30,11 @@ Develop against the suite. It loads the working tree itself, drives a real OpenC
 node --test tests/*.test.mjs
 ```
 
-The released plugin stays installed and untouched while you work, so a change in progress cannot reach the shared store. OpenCode keeps the first plugin it loads under a given id and reads the global configuration before the project's, so a project-local entry cannot displace the release: a second entry loads alongside it and is reported as a duplicate. Running the working copy in an interactive session would take a separate configuration directory, which is a copy of the global configuration and goes stale. The suite is the development channel.
+Leave the released plugin untouched while you work. [OpenCode V2 merges plugin lists across applicable configuration scopes](https://opencode.ai/docs/plugins/#configure); a project entry does not replace the global list. Do not add a second Waystation entry. To try the working copy interactively, use an isolated OpenCode profile with only that Waystation entry and a disposable HTTPS authority.
 
-## Disposable local install
+## Project administration
 
-This rehearsal installs the packed artifact from the working tree and exercises local administration, not HTTPS connectivity. Use only disposable checkouts for the store and project A. Linux, Git 2.31 or newer, `flock` (util-linux), and Node.js are required. Registration uses `git rev-parse --path-format=absolute` (Git 2.31+); backup checkpoints use plain Git plumbing. The earlier npm-pack/install/bin rehearsal used Node.js `v26.13.1` and Git `2.56.1`; these are tested runtimes, not declared minimums.
-
-Pack the package from the source checkout and install its tarball under an isolated prefix (no publish step):
-
-```sh
-tarball="$(npm pack --ignore-scripts --pack-destination /tmp/opencode)"
-npm install --prefix /tmp/opencode/waystation-install --ignore-scripts --no-audit --no-fund \
-  "/tmp/opencode/$tarball"
-```
-
-Create a disposable Git checkout for the store and another Git repository for project A. In this scratch shell, unset any mode or socket override and set the absolute `WAYSTATION_STORE` path **before** initializing the store:
-
-```sh
-mkdir -p /tmp/opencode/waystation-checkout /tmp/opencode/project-A
-git -C /tmp/opencode/waystation-checkout init
-git -C /tmp/opencode/project-A init
-unset WAYSTATION_MODE WAYSTATION_SOCKET
-export WAYSTATION_STORE=/tmp/opencode/waystation-checkout/data
-export PATH="/tmp/opencode/waystation-install/node_modules/.bin:$PATH"
-cd /tmp/opencode/waystation-checkout
-waystation init
-waystation register alpha /tmp/opencode/project-A --name "Project Alpha"
-```
-
-This rehearsal exercises generic Waystation setup only. The synthetic `project-A` repository has no GitHub origin, so it cannot run Wick on its own. Use the [Wick prerequisites](#wick-whats-next) for that integration.
-
-The installed package creates npm shims `waystation`, `waystation-service`, `waystation-migrate`, and `waystation-herdr`. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
+Run [store administration](docs/waystation-installer.md#initialize-a-fresh-store) on the authority host. Registration requires a Git repository and an alphanumeric project ID (`global` is reserved). The ID is stored lowercase. `--name` sets a separate display name; without it, the ID is the display name. The store's `data/` directory is tracked content on the checkout's branch by design; keep credentials out of Git and out of the package.
 
 Run `waystation set-project-name <id> <display-name>` on the authority with `WAYSTATION_STORE` set to change only the display name. The command accepts the current project ID or a prior ID.
 
@@ -83,21 +43,6 @@ Use `waystation rename-project <old-id> <new-id> [--name <display-name>]` to cha
 ### Managed AGENTS.md block
 
 `waystation setup` installs a managed block into each registered project's root `AGENTS.md`, marked with `<!-- BEGIN/END WAYSTATION INTEGRATION -->` comments. The block is generated from the single content constant in `src/agents-setup.mjs`; running setup again replaces the marked region in place, keeps hand-written content before and after it, and appends to files that have no block yet. It is an explicit command, never run implicitly at session start.
-
-To continue with OpenCode, first make the disposable store available through an approved HTTPS origin. In a separate, isolated OpenCode configuration, use one plugin entry pointing to the installed package and that origin. Use an explicit `project` here because project A has no GitHub origin:
-
-```json
-{
-  "plugins": [
-    {
-      "package": "/tmp/opencode/waystation-install/node_modules/the-waystation",
-      "options": { "serviceUrl": "https://waystation.example.ts.net", "project": "alpha" }
-    }
-  ]
-}
-```
-
-Do not add `/tui` as a second plugin. Keep private data and credentials out of configuration and package contents.
 
 ## Issue workflows
 
