@@ -4,13 +4,13 @@ The Waystation is a personal creative engineering environment. The Waystation se
 
 ## Install
 
-On the Linux service host, one command builds and installs the service, CLI, OpenCode plugin, and Herdr layout and mods:
+On the Linux service host, one command builds and installs the service, CLI, OpenCode plugin, Herdr layout and mods, and Wick Daily:
 
 ```sh
 ./scripts/install.sh --build --ingress tailscale --url https://waystation.example.ts.net
 ```
 
-`--build` requires a checkout. Use `--release` to install a verified release instead. The release lives at `~/.local/lib/waystation-service/release`. Upgrades stop the service while replacing that directory. The installer does not initialize the store or provision HTTPS; see [first-time store setup](docs/waystation-installer.md#initialize-a-fresh-store) and the [HTTPS service pilot](docs/waystation-service-pilot.md).
+`--build` requires a checkout. Use `--release` to install a verified release instead. The release lives at `~/.local/lib/waystation-service/release`. Upgrades stop the service while replacing that directory. For a fresh host, first use `--no-start` to stage the release, then [initialize the store](docs/waystation-installer.md#initialize-a-fresh-store) and [prepare Wick Daily's private inputs](wick-daily/README.md#prepare-the-host-and-private-inputs) before rerunning without `--no-start`. The installer does not provision HTTPS; see the [HTTPS service pilot](docs/waystation-service-pilot.md).
 
 ### Connect another Linux desktop
 
@@ -20,7 +20,7 @@ From a verified release expanded on the target desktop, run the same installer i
 bash app/scripts/install.sh --clients-only --release . --url https://waystation.example.ts.net
 ```
 
-This installs both clients under `~/.local/lib/waystation-client/release` without installing the daemon or CLI or touching the service store. `--root` overrides the path in either mode; `WAYSTATION_ROOT` only selects the service-mode root. Omit service-only flags such as `--no-start` and `--ingress` in client-only mode. Both modes require an HTTPS origin via `--url` or `WAYSTATION_URL`. The [installer runbook](docs/waystation-installer.md) covers remote installation over `hc`, verification, and rollback. The [release runbook](docs/waystation-release.md) covers building and publishing artifacts.
+This installs both clients under `~/.local/lib/waystation-client/release` without configuring the daemon or CLI, touching the service store, or installing Wick Daily's generation service or host-local reader. `--root` overrides the path in either mode; `WAYSTATION_ROOT` only selects the service-mode root. Omit service-only flags such as `--no-start` and `--ingress` in client-only mode. Both modes require an HTTPS origin via `--url` or `WAYSTATION_URL`. The [installer runbook](docs/waystation-installer.md) covers remote installation over `hc`, verification, and rollback. The [release runbook](docs/waystation-release.md) covers building and publishing artifacts.
 
 ## Development
 
@@ -166,7 +166,7 @@ For the sidebar, see [Configure Wick in Herdr](herdr/README.md#configure-wick-in
 
 **The packaged daemon reads saved issues by default.** To publish an authored JSON manuscript without calling a model, [configure the private Magazine socket](docs/waystation-installer.md#optional-local-magazine-publishing) and use `waystation-magazine publish` on the service host. Never forward the socket through ingress.
 
-[Wick Daily](wick-daily/README.md) is Waystation's optional scheduled offline HTML edition. It does not use the JSON publisher. Installing it does not start a run or enable the timer. [Scheduling the timer](docs/waystation-installer.md#schedule-wick-daily) is a separate, explicit act that requires consent to daily publication, and it may start a catch-up run immediately.
+[Wick Daily](wick-daily/README.md) is Waystation's scheduled offline HTML edition. It does not use the JSON publisher. A normal service install [activates Wick Daily](docs/waystation-installer.md#wick-daily-activation) once the service is healthy and Wick passes preflight. Its 05:00 Pacific timer can catch up immediately.
 
 #### Commissioned Magazine
 

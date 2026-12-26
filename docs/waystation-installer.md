@@ -1,9 +1,9 @@
 # Standalone Waystation installer
 
 Run `scripts/install.sh` on Linux as the user who will run Waystation. It installs
-the service, CLI, OpenCode plugin, and Herdr layout and mods by default. Use
-`--clients-only` on a desktop that connects to an existing service. The installer
-does not install the OpenCode or Herdr applications.
+the service, CLI, OpenCode plugin, Herdr layout and mods, and Wick Daily. Use
+`--clients-only` on a desktop that connects to an existing service. The
+installer does not install the OpenCode or Herdr applications.
 
 Both modes require `--url` or `WAYSTATION_URL`. Use the approved HTTPS origin
 with a trusted certificate, without credentials, a path other than `/`, a query,
@@ -17,8 +17,10 @@ service, review the installed unit's application and observation write gates.
 
 Use a compatible Node.js (the [release gate](waystation-release.md#run-the-ci-gates-locally)
 uses 26.14.0) and a running systemd user manager. Building a release or
-installing from an archive also requires `tar`. For a new store, follow
-[first-time store setup](#initialize-a-fresh-store) before starting the service.
+installing from an archive also requires `tar`. On a fresh host, first stage
+with `--no-start`, [initialize the store](#initialize-a-fresh-store), and
+[prepare Wick Daily's private inputs](../wick-daily/README.md#prepare-the-host-and-private-inputs).
+Then run the service installer without `--no-start`.
 
 From a trusted checkout:
 
@@ -43,7 +45,8 @@ bash app/scripts/install.sh --clients-only --release . --url https://waystation.
 
 Client-only mode copies the full release locally, including the service and
 CLI code, but does not configure or run either, install service units, or
-create a CLI link.
+create a CLI link. It does not set up Wick Daily generation or install the
+host-local Wick Daily reader.
 
 With `hc`, first run `hc --skill` and `hc machine ls` on the controller.
 Set `machine` to the intended connected machine's exact name or ID, `artifact`
@@ -78,12 +81,12 @@ or the installer from an expanded verified release. Run `--help` for all options
 | `--cli <path>` | CLI symlink. Default `~/.local/bin/waystation`. |
 | `--unit-dir <path>` | systemd user unit directory. Default `~/.config/systemd/user`. |
 | `--ingress <mode>` | Service role: `local` by default, or `tailscale`. Never expose a `local` target with Serve. |
-| `--no-start` | In service mode, install but do not start or probe. An existing service is still stopped. |
+| `--no-start` | Stage the service install for bootstrap; do not provision Wick dependencies, run preflight, or activate the service or timer. An existing Waystation service is still stopped. |
 | `--keep-bak` | Retain the previous release as `release.bak`. |
 | `--dry-run` | Preview without installing. With `--build`, the release build still runs. |
 
 `--clients-only` rejects the service-only flags `--store`, `--cli`,
-`--unit-dir`, `--ingress`, `--no-start`, and `--wick-daily`. `--root` works
+`--unit-dir`, `--ingress`, and `--no-start`. `--root` works
 in either mode, but client and service release paths must not overlap.
 `WAYSTATION_ROOT` selects the service-mode root only; an inherited value
 does not redirect a client-only install.
@@ -104,6 +107,10 @@ the service unit source directory; the installed user unit links to it.
   store, private socket (`%t/waystation/service.sock`), ingress role, and write
   gates. Starting normally enables the unit; it does not enable linger. If
   the service must run without a session, check `loginctl show-user "$USER" -p Linger`.
+- **Wick Daily (service mode only):** The installer updates the service and
+  timer units and the host-local Herdr reader, and creates private state and
+  library directories. It preserves the source policy, reservations, editions,
+  and workspaces.
 - **OpenCode:** One object in `plugins`, with `package` pointing at
   `<root>/release/app` and `options.serviceUrl` set to the HTTPS origin.
   The installer updates or creates the config in `$XDG_CONFIG_HOME/opencode`
@@ -126,10 +133,11 @@ In service mode the installer stops the service, moves `release` to
 `release.bak`, puts the new release at the fixed path, and writes the managed
 files. It then starts the service and checks that the unit is active and the
 private socket exists. Expect downtime. That probe does not send an HTTPS or
-socket request. With `--no-start` the installer writes the files and reloads
-the user manager but skips enable, start, and probe; it does not disable an
-already enabled unit. Client-only mode replaces the release and updates only
-the client files.
+socket request. A normal install also runs [Wick Daily activation](#wick-daily-activation).
+With `--no-start`, the installer writes the files and reloads the user
+manager but does not activate either service or timer. It does not disable
+an already enabled unit and is not a way to pause Wick Daily. Client-only
+mode replaces the release and updates only the client files.
 
 Automatic rollback is limited to service activation and its readiness probe.
 The failed release is kept as `release.failed`. If a prior release is
@@ -187,12 +195,9 @@ Add more projects on the authority without reinstalling the plugin or
 reinitializing the store. A URL-only shell cannot administer the store;
 `WAYSTATION_MODE=service` also blocks administration and backups.
 Application commands use `WAYSTATION_URL` over HTTPS, even on the authority.
-Once the store is ready, enable and start the installed unit explicitly,
-then verify the deployment.
-
-```sh
-systemctl --user enable --now waystation-service.service
-```
+Once the store is ready, complete [Wick Daily's private input setup](../wick-daily/README.md#prepare-the-host-and-private-inputs)
+and rerun the same installer command without `--no-start`. Then verify the
+deployment.
 
 ## Verify the installation
 
@@ -204,6 +209,8 @@ systemctl --user show -p ExecStart -p WorkingDirectory waystation-service.servic
 command -v waystation && readlink -f "$(command -v waystation)"
 journalctl --user -u waystation-service.service -n 30
 ```
+
+For a normal service install, also [check the Wick Daily timer and reader](../wick-daily/README.md#verify-wick-daily).
 
 From each client, verify that the effective origin is reachable and trusted:
 
@@ -229,10 +236,12 @@ not verify or publish backups.
 
 ## Roll back
 
-If you retained `release.bak`, stop the service for a service-host rollback,
-move the current `release` to an unused recovery path, then move `release.bak`
-back to `release` under the same root. Start and verify the service again if
-it was running. For client-only rollback there is no service to stop or start.
+For a service-host rollback, [pause Wick Daily for maintenance](../wick-daily/README.md#pause-for-maintenance)
+before replacing the release. If you retained `release.bak`, stop the
+Waystation service in service mode, move the current `release` to an unused
+recovery path, then move `release.bak` back to `release` under the same root.
+Start and verify the Waystation service again if it was running. For
+client-only rollback there is no service to stop or start.
 Restore any changed unit or client configuration separately from your backups
 as needed; restoring the directory is not a store restore or an uninstall.
 
@@ -240,26 +249,21 @@ Creations history needs no manual migration. The first remember operation
 that changes history seeds `creation-checkouts-v2.json` from existing
 entries, if any; the legacy `creation-checkouts.json` is left unchanged.
 
-## Schedule Wick Daily
+## Wick Daily activation
 
-[Wick Daily](../wick-daily/README.md) is separate from the normal install.
-With `--wick-daily`, the service installer also writes the Wick Daily
-`.service` and `.timer` and installs its reader. It does not enable or start
-the timer, and it does not disable a previously enabled timer.
+Normal service activation provisions missing Node and Playwright runtimes via
+mise and runs `editor.mjs --check` with the Wick Daily service environment.
+After the Waystation service is healthy and preflight passes, the installer
+runs `systemctl --user enable --now wick-daily.timer` and checks that the timer
+is enabled and active. Its persistent **05:00 Pacific** schedule can catch up
+and publish immediately. A healthy timer does not prove publication.
 
-Scheduling is a separate, explicit act: the persistent timer can catch up
-and publish immediately. On a just-booted host, a catch-up run waits only the
-remaining part of the editor's 10-minute local post-boot grace; this is not
-an Internet or provider availability guarantee. Follow the [first-run
-instructions](../wick-daily/README.md#authorized-first-run-and-schedule)
-and only enable the timer after explicit approval:
-
-```sh
-systemctl --user enable --now wick-daily.timer
-systemctl --user list-timers --all wick-daily.timer
-```
-
-An enabled timer waiting for a future run proves scheduling, not publication.
+Missing dependencies, source policy, or ChatGPT login fail the install with
+an actionable error. Fix the reported prerequisite and rerun the normal
+installer; do not hand-enable the timer. The installer never invents
+`sources.json`. A preflight failure leaves an already running deployment
+unchanged; on a fresh install Waystation may be running even though Wick
+Daily activation failed.
 
 For recovery, preserve the approved `sources.json`, dated archive and its
 relative `latest.html` link, dated `.attempt` reservations, and recovery

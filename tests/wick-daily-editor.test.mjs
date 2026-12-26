@@ -40,6 +40,29 @@ test("a private dated edition with a relative latest link is available for conti
   assert.deepEqual(archive(library, day), { archiveDir, archiveFiles: [prior], latest: prior });
 });
 
+test("a valid same-day archive head is allowed only during check", async (t) => {
+  const { library, archiveDir, latest, prior } = await libraryFixture(t);
+  const today = join(archiveDir, `${day}.html`);
+  await writeFile(prior, issue, { mode: 0o600 });
+  await writeFile(today, issue, { mode: 0o600 });
+  await symlink(`editions/${day}.html`, latest);
+
+  assert.deepEqual(archive(library, day, { check: true }), {
+    archiveDir, archiveFiles: [prior, today], latest: today,
+  });
+  assert.throws(() => archive(library, day), /edition date|already exists/i);
+});
+
+test("archive check still rejects a future head and a stale same-day latest link", async (t) => {
+  const { library, archiveDir, latest } = await libraryFixture(t);
+  await writeFile(join(archiveDir, `${day}.html`), issue, { mode: 0o600 });
+  await symlink(`editions/${day}.html`, latest);
+  assert.throws(() => archive(library, priorDay, { check: true }), /edition date|future/i);
+
+  await writeFile(join(archiveDir, "2026-12-17.html"), issue, { mode: 0o600 });
+  assert.throws(() => archive(library, day, { check: true }), /latest.*newest/i);
+});
+
 for (const [name, corrupt] of [
   ["a missing library", ({ root, library }) => rename(library, join(root, "missing"))],
   ["a missing editions directory", ({ root, archiveDir }) => rename(archiveDir, join(root, "missing"))],

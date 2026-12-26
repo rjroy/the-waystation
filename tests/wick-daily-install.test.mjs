@@ -40,8 +40,20 @@ test("the unpacked release app supplies Wick Daily without a separate install", 
   assert.match(service, /^After=@WAYSTATION_UNIT@$/m);
   assert.match(service, /^Type=oneshot$/m);
   assert.match(service, /^WorkingDirectory=("?)@WAYSTATION_APP@\/wick-daily\1$/m);
-  assert.match(service, /^Environment=("?)WAYSTATION_STORE=@WAYSTATION_STORE@\1$/m);
-  assert.match(service, /^ExecStart=.+\beditor\.mjs"?$/m);
+  assert.match(service, /^RuntimeDirectory=wick-daily$/m);
+  const execStart = /^ExecStart=(.+)$/m.exec(service)?.[1] ?? "";
+  const args = execStart.split(/\s+/).map((arg) => arg.replace(/^"(.*)"$/, "$1"));
+  assert.deepEqual(args.slice(0, 2), ["/usr/bin/env", "-i"]);
+  assert.deepEqual(args.slice(-2), ["%h/.local/share/mise/installs/node/26.14.0/bin/node", "editor.mjs"]);
+  for (const setting of [
+    "HOME=%h",
+    "PATH=/usr/bin:/bin",
+    "TMPDIR=%t/wick-daily",
+    "WAYSTATION_STORE=@WAYSTATION_STORE@",
+    "WAYSTATION_MAGAZINE_DIRECTORY=%h/.local/share/waystation/wick-neutral",
+  ]) {
+    assert.ok(args.slice(2, -2).includes(setting), `ExecStart is missing ${setting}`);
+  }
   assert.match(timer, /^OnCalendar=\*-\*-\* 05:00:00 America\/Los_Angeles$/m);
   assert.match(timer, /^Persistent=true$/m);
   assert.match(timer, /^WantedBy=timers\.target$/m);

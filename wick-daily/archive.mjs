@@ -21,7 +21,7 @@ function requirePrivateDirectory(path, label) {
   accessSync(path, constants.W_OK);
 }
 
-export function archive(library, day) {
+export function archive(library, day, { check = false } = {}) {
   if (!isDay(day)) throw new ArchiveError("The edition day must be a valid YYYY-MM-DD date.");
   const archiveDir = join(library, "editions");
   requirePrivateDirectory(library, "The library");
@@ -42,8 +42,12 @@ export function archive(library, day) {
   if (!isDay(latestDay) || target !== `editions/${latestDay}.html`) {
     throw new ArchiveError("Latest must point to a dated file within editions.");
   }
-  if (day <= latestDay) throw new ArchiveError("The edition date must be later than latest.");
-  if (names.includes(`${day}.html`)) throw new ArchiveError("An edition already exists for that date.");
+  if (day < latestDay || (day === latestDay && !check)) {
+    throw new ArchiveError("The edition date must be later than latest.");
+  }
+  if (day !== latestDay && names.includes(`${day}.html`)) {
+    throw new ArchiveError("An edition already exists for that date.");
+  }
   if (names.at(-1) !== `${latestDay}.html`) {
     throw new ArchiveError("Latest must name the newest dated file in editions.");
   }

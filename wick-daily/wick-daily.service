@@ -9,11 +9,5 @@ UMask=0077
 RuntimeDirectory=wick-daily
 RuntimeDirectoryMode=0700
 TimeoutStartSec=70min
-Environment=HOME=%h
-Environment=TMPDIR=%t/wick-daily
-Environment=PATH=/usr/bin:/bin
-Environment=TZ=America/Los_Angeles
-Environment=WAYSTATION_STORE=@WAYSTATION_STORE@
-Environment=WAYSTATION_MAGAZINE_DIRECTORY=%h/.local/share/waystation/wick-neutral
 WorkingDirectory=@WAYSTATION_APP@/wick-daily
-ExecStart=%h/.local/share/mise/installs/node/26.14.0/bin/node editor.mjs
+ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin "TMPDIR=%t/wick-daily" TZ=America/Los_Angeles "WAYSTATION_STORE=@WAYSTATION_STORE@" "WAYSTATION_MAGAZINE_DIRECTORY=%h/.local/share/waystation/wick-neutral" %h/.local/share/mise/installs/node/26.14.0/bin/node editor.mjs

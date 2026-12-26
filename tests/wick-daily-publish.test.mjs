@@ -112,6 +112,8 @@ test("packed publisher with sandboxed Chromium", { skip: browserSkip }, async (t
     const next = issue("Second Edition");
     await f.submit(nextDay, next);
     await writeFile(f.candidate, issue("Replacement Edition"));
+    f.reject(nextDay, /edition date|already exists/i);
+    await assertPublished(f, nextDay, next);
     f.reject(previousDay, /edition date|already exists/i);
     await assertPublished(f, nextDay, next);
     assert.equal(await readFile(join(f.editions, `${previousDay}.html`), "utf8"), f.previous);

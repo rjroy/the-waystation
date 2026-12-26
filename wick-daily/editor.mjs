@@ -323,7 +323,7 @@ async function main() {
   const day = pacificDay();
   let publish;
   return runEditor({ stateDir, library, day, check, journal: console.log,
-    async gatherInputs({ workspace, stage }) {
+    async gatherInputs({ workspace, check, stage }) {
       if (pacificDay() !== day) fail("Pacific date changed before preflight; no daily attempt reserved");
       stage("paths");
       directory(stateDir);
@@ -344,7 +344,7 @@ async function main() {
       ({ publish } = await import("./publish.mjs"));
       if (typeof publish !== "function") fail("Install publish.mjs beside editor.mjs");
       stage("archive");
-      const prior = archive(library, day);
+      const prior = archive(library, day, { check });
       stage("evidence");
       const [{ magazineEvidenceAuthority }, { projectRecords, storePath }, { withStoreLockTimeout }, { projectSlug }] =
         await Promise.all(["magazine-investigation", "work-query", "store-init", "magazine-assignment"]
@@ -365,7 +365,7 @@ async function main() {
           .map(({ slug }) => slug).sort(), 2),
       });
       function verify() {
-        const current = archive(library, day);
+        const current = archive(library, day, { check });
         if (text(policyPath, 64 * 1024) !== policyText ||
             text(assignmentPath, 16 * 1024, 0o022) !== assignment || text(briefPath, 16 * 1024, 0o022) !== brief ||
             current.latest !== prior.latest || current.archiveFiles.length !== prior.archiveFiles.length ||

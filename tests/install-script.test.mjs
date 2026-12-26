@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,10 +14,12 @@ const installer = join(repo, "scripts/install.sh");
 const node = process.execPath;
 const url = "https://waystation.example.ts.net";
 const herdrMods = ["waystation-activity", "waystation-chrome", "waystation-creations", "wick-dashboard"];
+const miseNode = "node/26.14.0/bin/node";
+const misePlaywright = "npm-playwright/1.64.1/node_modules/playwright";
 
 // Every path lives under a private per-run directory. Nothing here touches
 // the real home directory, a real systemd user manager, or the network.
-function fixture(t) {
+function fixture(t, { runtimeInstalled = true, playwrightCoreInstalled = true } = {}) {
   const directory = mkdtempSync(join("/tmp/opencode", "waystation-install-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const home = join(directory, "home");
@@ -39,19 +42,63 @@ function fixture(t) {
     unitDir: join(configHome, "systemd/user"),
     state: join(directory, "state"),
     systemctlLog: join(directory, "systemctl.log"),
+    wickSetupLog: join(directory, "wick-setup.log"),
+    wickRuntimeLog: join(directory, "wick-runtime.log"),
+    codexLogin: join(directory, "codex-chatgpt"),
   };
   for (const path of [paths.configHome, paths.cacheHome, paths.dataHome, paths.runtimeDir, paths.stateHome, paths.bin]) {
     mkdirSync(path, { recursive: true, mode: 0o700 });
   }
-  // A stub systemctl: the install script only needs it to exist. It records
-  // the calls so a test can assert the timer was never scheduled.
+  // Fake the user manager; only the opt-in test socket can satisfy the daemon
+  // probe. No fixture launches a daemon, timer, or editor job.
   writeFileSync(join(paths.bin, "systemctl"), `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "${paths.systemctlLog}"
 case "$*" in
+  *"show"*"wick-daily.service"*|*"wick-daily.service"*"show"*)
+    for property in ActiveState Job; do
+      if [[ "$*" == *"-p"* || "$*" == *"--property"* ]]; then
+        [[ "$*" == *"$property"* ]] || continue
+      fi
+      case "$property" in
+        ActiveState) value="\${TEST_WICK_STATE:-inactive}" ;;
+        Job) value="\${TEST_WICK_JOB:-}" ;;
+      esac
+      if [[ "$*" == *"--value"* ]]; then printf '%s\\n' "$value"
+      else printf '%s=%s\\n' "$property" "$value"; fi
+    done ;;
+  *"is-active"*"wick-daily.service"*) [ "\${TEST_WICK_STATE:-inactive}" = active ] ;;
+  *"list-jobs"*) if [ -n "\${TEST_WICK_JOB:-}" ]; then
+    printf '%s\\n' "$TEST_WICK_JOB wick-daily.service start waiting"
+    fi ;;
+  *"show"*"waystation-service.service"*|*"waystation-service.service"*"show"*)
+    value=not-found
+    [ ! -e "${paths.unitDir}/waystation-service.service" ] || value=loaded
+    if [[ "$*" == *"--value"* ]]; then printf '%s\\n' "$value"
+    else printf 'LoadState=%s\\n' "$value"; fi ;;
+  *"stop"*"waystation-service.service"*|*"waystation-service.service"*"stop"*)
+    if [ "\${TEST_WICK_STOP_RACE:-}" = 1 ]; then
+      if [ ! -e "${paths.unitDir}/waystation-service.service" ]; then
+        printf '%s\\n' 'Unit waystation-service.service not loaded.' >&2
+        exit 5
+      fi
+      # The conflicting Wick job only arrives at stop, after the clear check.
+      if [[ " $* " == *" --job-mode=fail "* ]]; then
+        printf '%s\\n' 'Transaction is destructive (wick-daily.service has a queued start job).' >&2
+        exit 1
+      fi
+    fi
+    rm -f -- "${paths.directory}/service-active" ;;
+  *"start waystation-service.service"*) [ -S "${paths.runtimeDir}/waystation/service.sock" ] || exit 1
+    touch "${paths.directory}/service-active" ;;
+  *"is-active"*"waystation-service.service"*) [ -f "${paths.directory}/service-active" ] ;;
+  *"enable --now wick-daily.timer"*) touch "${paths.directory}/timer-enabled" ;;
+  *"is-enabled"*"wick-daily.timer"*) [ -f "${paths.directory}/timer-enabled" ] ;;
+  *"is-active"*"wick-daily.timer"*) [ "\${TEST_TIMER_INACTIVE:-}" != 1 ] && [ -f "${paths.directory}/timer-enabled" ] ;;
   *"is-active"*) exit 1 ;;
   *) exit 0 ;;
 esac
 `, { mode: 0o700 });
+  fakeWickRuntime(paths, { runtimeInstalled, playwrightCoreInstalled });
   // Only the JSONC parser runs during installation. Archive smoke covers the real payload.
   const app = join(release, "app");
   mkdirSync(join(app, "bin"), { recursive: true, mode: 0o700 });
@@ -77,6 +124,7 @@ esac
   for (const mod of herdrMods) {
     cpSync(join(repo, "herdr/mods", mod), join(release, "herdr/mods", mod), { recursive: true });
   }
+  addWickPayload(paths);
   return paths;
 }
 
@@ -193,7 +241,7 @@ function assertNoServiceChanges(paths) {
     join(paths.home, ".local/lib/waystation-service"),
     join(paths.home, ".local/share/waystation"), join(paths.home, ".local/state/waystation"),
     join(paths.dataHome, "waystation"), join(paths.stateHome, "waystation"),
-    join(paths.herdr, "mods/wick-reader"),
+    join(paths.herdr, "mods/wick-reader"), ...wickDirs(paths),
   );
 }
 
@@ -383,18 +431,11 @@ for (const [label, text] of [
 }
 
 test("--clients-only configures both plugins under the default fixed root and nothing on the service side", (t) => {
-  const paths = fixture(t);
-  addWickPayload(paths);
+  const paths = fixture(t, { runtimeInstalled: false });
   const args = ["--release", paths.release, "--clients-only", "--node", node, "--url", url];
   const dry = run(paths, [...args, "--dry-run"]);
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /dry run/i);
-  assertAbsent(paths.clientRoot, paths.herdr, paths.opencode, paths.opencodeJsonc);
-  assertNoServiceChanges(paths);
-
-  const rejected = run(paths, [...args, "--wick-daily"]);
-  assert.notEqual(rejected.status, 0, rejected.stdout);
-  assert.match(rejected.stderr, /wick-daily/i);
   assertAbsent(paths.clientRoot, paths.herdr, paths.opencode, paths.opencodeJsonc);
   assertNoServiceChanges(paths);
 
@@ -403,6 +444,7 @@ test("--clients-only configures both plugins under the default fixed root and no
   assert.deepEqual(readConfig(paths.opencode).plugins, [plugin(paths.clientRoot)]);
   assertHerdr(paths, paths.clientRoot);
   assertNoServiceChanges(paths);
+  assertAbsent(miseInstalls(paths), paths.wickSetupLog);
 });
 
 test("--clients-only cannot replace an installed service at a custom root or its alias", (t) => {
@@ -450,23 +492,292 @@ test("--clients-only rejects a Herdr profile alias into the recorded service rel
   assertAbsent(paths.clientRoot);
 });
 
-function addWickPayload(paths) {
-  const wick = join(paths.release, "app/wick-daily");
-  mkdirSync(join(wick, "wick-reader"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(wick, "wick-daily.timer"), "[Timer]\nOnCalendar=daily\n", { mode: 0o600 });
-  writeFileSync(join(wick, "wick-reader/mod.json"), "{}\n", { mode: 0o600 });
+function miseInstalls(paths) {
+  return join(paths.home, ".local/share/mise/installs");
 }
 
-test("the installer installs Wick Daily without scheduling it", (t) => {
-  const paths = fixture(t);
-  addWickPayload(paths);
-  const result = installRelease(paths, ["--wick-daily"]);
+function fakeWickRuntime(paths, { runtimeInstalled, playwrightCoreInstalled }) {
+  const seed = join(paths.directory, "mise-fixture");
+  const runtimeNode = join(seed, miseNode);
+  mkdirSync(dirname(runtimeNode), { recursive: true, mode: 0o700 });
+  writeFileSync(runtimeNode, `#!/usr/bin/env bash
+export TEST_WICK_PINNED_NODE=1
+exec "${node}" "$@"
+`, { mode: 0o700 });
+  writeConfig(join(seed, misePlaywright, "cli.js"), 'require("playwright-core");\nconsole.log("Version 1.64.1");\n');
+  writeConfig(join(seed, misePlaywright, "index.mjs"), `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(paths.wickRuntimeLog)}, (process.env.TEST_WICK_PINNED_NODE === "1" ? "pinned" : "other") + "\\n");
+const { chromium } = await import("playwright-core");
+export { chromium };
+`);
+  if (playwrightCoreInstalled) {
+    writeConfig(join(seed, misePlaywright, "../playwright-core/package.json"),
+      JSON.stringify({ name: "playwright-core", version: "1.64.1", main: "index.js" }));
+    writeConfig(join(seed, misePlaywright, "../playwright-core/index.js"),
+      'exports.chromium = { launch() { throw new Error("Browser launch is not allowed in installer tests"); } };\n');
+  }
+  if (runtimeInstalled) cpSync(seed, miseInstalls(paths), { recursive: true });
+  const mise = join(paths.bin, "mise");
+  writeFileSync(mise, `#!/usr/bin/env bash
+printf '%s\\n' "mise $*" >> "${paths.wickSetupLog}"
+case "$*" in
+  "install node@26.14.0") tree=node ;;
+  "exec node@26.14.0 -- mise install npm:playwright@1.64.1")
+    [ -x "${join(miseInstalls(paths), miseNode)}" ] || exit 1
+    tree=npm-playwright ;;
+  *) exit 2 ;;
+esac
+mkdir -p -- "${miseInstalls(paths)}"
+cp -a -- "${seed}/$tree" "${miseInstalls(paths)}/"
+`, { mode: 0o700 });
+  mkdirSync(dirname(paths.cli), { recursive: true, mode: 0o700 });
+  symlinkSync(mise, join(dirname(paths.cli), "mise"));
+}
+
+function addWickPayload(paths) {
+  const wick = join(paths.release, "app/wick-daily");
+  mkdirSync(wick, { mode: 0o700 });
+  for (const entry of ["wick-daily.service", "wick-daily.timer", "wick-reader"]) {
+    cpSync(join(repo, "wick-daily", entry), join(wick, entry), { recursive: true });
+  }
+  // This fake editor cannot launch Codex, even with the real service's PATH.
+  writeFileSync(join(wick, "editor.mjs"), `import { appendFileSync, existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+if (process.argv[2] !== "--check") throw new Error("Only editor --check is allowed in the install fixture");
+appendFileSync(${JSON.stringify(paths.wickSetupLog)}, "editor --check\\n");
+if (process.env.PATH !== "/usr/bin:/bin") throw new Error("Use the Wick service PATH for preflight");
+if ("CODEX_HOME" in process.env) throw new Error("Wick preflight must not inherit caller CODEX_HOME");
+for (const path of ${JSON.stringify([miseNode, `${misePlaywright}/cli.js`, `${misePlaywright}/index.mjs`])}) {
+  if (!existsSync(join(homedir(), ".local/share/mise/installs", path))) throw new Error("Missing fixture runtime: " + path);
+}
+if (!existsSync(join(homedir(), ".local/state/wick-daily/sources.json"))) {
+  console.error("Install the owner-approved sources.json with mode 0600");
+  process.exit(1);
+}
+if (!existsSync(${JSON.stringify(paths.codexLogin)})) {
+  console.error("Run codex login and sign in with ChatGPT");
+  process.exit(1);
+}
+const magazineParent = join(homedir(), ".local/share/waystation");
+if (!statSync(magazineParent, { throwIfNoEntry: false })?.isDirectory()) {
+  throw new Error("Wick --check needs the parent of WAYSTATION_MAGAZINE_DIRECTORY even with a custom store: " + magazineParent);
+}
+`);
+}
+
+function wickDirs(paths) {
+  const state = join(paths.home, ".local/state/wick-daily");
+  const library = join(paths.home, ".local/share/wick");
+  return [state, library, join(state, "workspace"), join(library, "editions")];
+}
+
+function assertWickInstalled(paths) {
+  for (const name of ["wick-daily.service", "wick-daily.timer"]) {
+    assert.ok(readFileSync(join(paths.unitDir, name), "utf8").includes("[Unit]"), `${name} must be installed`);
+  }
+  for (const name of ["main.js", "mod.json"]) {
+    const installed = readFileSync(join(paths.herdr, "mods/wick-reader", name));
+    assert.deepEqual(installed, readFileSync(join(paths.release, "app/wick-daily/wick-reader", name)));
+  }
+  for (const dir of wickDirs(paths)) {
+    const stat = lstatSync(dir);
+    assert.ok(stat.isDirectory(), `${dir} must be a directory`);
+    assert.equal(stat.mode & 0o777, 0o700, `${dir} must be owner-private`);
+  }
+}
+
+function approveWickSources(paths) {
+  const [state] = wickDirs(paths);
+  const policy = join(state, "sources.json");
+  writeConfig(policy, JSON.stringify({
+    project: "orchard", sources: [{ path: "notes.md", startLine: 1, endLine: 2 }],
+  }));
+  return policy;
+}
+
+async function normalWickInstall(t, paths) {
+  const socket = join(paths.runtimeDir, "waystation/service.sock");
+  mkdirSync(dirname(socket), { mode: 0o700 });
+  const server = createServer();
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  return (env = {}) => install(paths, ["--release", paths.release], { env });
+}
+
+test("--no-start stages Wick Daily units, local reader, and private directories without activation", (t) => {
+  const paths = fixture(t, { runtimeInstalled: false });
+  const result = installRelease(paths);
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(lstatSync(join(paths.unitDir, "wick-daily.service")), "wick service must be installed");
-  assert.ok(lstatSync(join(paths.unitDir, "wick-daily.timer")), "wick timer must be installed");
+  assertWickInstalled(paths);
+  assert.doesNotMatch(readFileSync(paths.systemctlLog, "utf8"), /\b(?:enable|start|restart)\b/);
+  assertAbsent(miseInstalls(paths), paths.wickSetupLog);
+});
+
+test("a ready normal install enables, starts and verifies Wick Daily; upgrade preserves the schedule and history", async (t) => {
+  const paths = fixture(t);
+  const policy = approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+  const originalPolicy = readFileSync(policy, "utf8");
+  const installWick = await normalWickInstall(t, paths);
+  // The custom --store is outside HOME and doesn't supply this directory.
+  assertAbsent(join(paths.home, ".local/share/waystation"));
+  const first = installWick({ CODEX_HOME: join(paths.directory, "caller-codex-home") });
+  assert.equal(first.status, 0, first.stderr);
+  assertWickInstalled(paths);
+  const unit = readFileSync(join(paths.unitDir, "wick-daily.service"), "utf8");
+  const execStart = /^ExecStart=.*$/m.exec(unit)?.[0] ?? "";
+  assert.match(execStart, /^ExecStart=\/usr\/bin\/env\s+-i(?:\s|$)/);
+  assert.match(execStart, /(?:\s|")HOME=%h(?:\s|")/);
+  assert.match(execStart, /(?:\s|")PATH=\/usr\/bin:\/bin(?:\s|")/);
+  assert.doesNotMatch(execStart, /\bCODEX_HOME=/);
   const calls = readFileSync(paths.systemctlLog, "utf8");
-  assert.doesNotMatch(calls, /enable/, calls);
-  assert.doesNotMatch(calls, /wick-daily\.timer/, calls);
+  const activation = "--user enable --now wick-daily.timer\n";
+  const at = calls.indexOf(activation);
+  assert.notEqual(at, -1, calls);
+  const after = calls.slice(at + activation.length);
+  assert.match(after, /is-enabled\b[^\n]*\bwick-daily\.timer/);
+  assert.match(after, /is-active\b[^\n]*\bwick-daily\.timer/);
+
+  const [state, library, workspace, editions] = wickDirs(paths);
+  const history = [
+    [join(state, "2000-01-01.attempt"), "old attempt\n"],
+    [join(workspace, "saved-notes.txt"), "old work\n"],
+    [join(editions, "2000-01-01.html"), "<p>Old issue</p>\n"],
+  ];
+  for (const [path, text] of history) writeFileSync(path, text, { mode: 0o600 });
+  symlinkSync("editions/2000-01-01.html", join(library, "latest.html"));
+  const timer = join(paths.release, "app/wick-daily/wick-daily.timer");
+  const updated = readFileSync(timer, "utf8").replace("Daily Wick at", "Wick Daily at");
+  writeFileSync(timer, updated);
+  const second = installWick();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(readFileSync(join(paths.unitDir, "wick-daily.timer"), "utf8").trimEnd(), updated.trimEnd());
+  const upgradeCalls = readFileSync(paths.systemctlLog, "utf8").slice(calls.length);
+  assert.doesNotMatch(upgradeCalls, /\b(?:disable|mask|stop|restart)\b[^\n]*\bwick-daily\.timer/);
+  assert.equal(readlinkSync(join(library, "latest.html")), "editions/2000-01-01.html");
+  assert.equal(readFileSync(policy, "utf8"), originalPolicy);
+  for (const [path, text] of history) assert.equal(readFileSync(path, "utf8"), text);
+  assert.doesNotMatch(readFileSync(paths.wickSetupLog, "utf8"), /^mise /m);
+});
+
+test("upgrade refuses to stop Waystation while Wick Daily is active, activating, or queued", async (t) => {
+  const paths = fixture(t);
+  approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+  const installWick = await normalWickInstall(t, paths);
+  const first = installWick();
+  assert.equal(first.status, 0, first.stderr);
+  const marker = join(paths.root, "release/wick-upgrade-marker");
+  writeFileSync(marker, "installed release\n");
+  for (const env of [
+    { TEST_WICK_STATE: "active" },
+    { TEST_WICK_STATE: "activating" },
+    { TEST_WICK_STATE: "inactive", TEST_WICK_JOB: "42" },
+  ]) {
+    const before = readFileSync(paths.systemctlLog, "utf8");
+    const result = installWick(env);
+    const diagnostic = `${result.stdout}\n${result.stderr}`;
+    assert.ok(result.status > 0, `Expected busy Wick refusal: ${diagnostic}`);
+    assert.match(diagnostic, /wick.daily(?:\.service)?/i);
+    const calls = readFileSync(paths.systemctlLog, "utf8").slice(before.length);
+    assert.doesNotMatch(calls, /\b(?:stop|restart)\b[^\n]*\bwaystation-service\.service/);
+    assert.equal(readFileSync(marker, "utf8"), "installed release\n");
+  }
+});
+
+test("a Wick job queued at stop aborts upgrade of an installed but inactive Waystation", async (t) => {
+  const paths = fixture(t);
+  const env = { TEST_WICK_STOP_RACE: "1" };
+  const fresh = installRelease(paths, [], { env });
+  assert.equal(fresh.status, 0, fresh.stderr);
+  const marker = join(paths.root, "release/no-replacement-marker");
+  writeFileSync(marker, "installed release\n");
+  approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+
+  const installWick = await normalWickInstall(t, paths);
+  const before = readFileSync(paths.systemctlLog, "utf8");
+  const upgrade = installWick(env);
+  const calls = readFileSync(paths.systemctlLog, "utf8").slice(before.length);
+  const stop = calls.split("\n").find((line) => /\bstop\b/.test(line) && line.includes("waystation-service.service"));
+  assert.ok(stop?.split(/\s+/).includes("--job-mode=fail"), calls);
+  assert.match(calls.slice(0, calls.indexOf(stop)), /\bshow\b[^\n]*\bwick-daily\.service\b/);
+  assert.ok(upgrade.status > 0, `Expected conflicting job to abort: ${upgrade.stdout}\n${upgrade.stderr}`);
+  assert.doesNotMatch(calls, /(?:^|\n)[^\n]*\b(?:enable|start|restart)\b[^\n]*\bwaystation-service\.service/);
+  assert.equal(readFileSync(marker, "utf8"), "installed release\n");
+  assertAbsent(join(paths.root, "release.bak"), join(paths.root, "release.failed"));
+});
+
+test("a partial Playwright install fails the pinned runtime load check before Wick activation", async (t) => {
+  const paths = fixture(t, { playwrightCoreInstalled: false });
+  approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+  const installWick = await normalWickInstall(t, paths);
+  const result = installWick();
+  const diagnostic = `${result.stdout}\n${result.stderr}`;
+  assert.ok(result.status > 0, `Expected a Playwright load failure: ${diagnostic}`);
+  assert.match(diagnostic, /playwright/i);
+  const runs = readFileSync(paths.wickRuntimeLog, "utf8").trim().split("\n");
+  assert.ok(runs.length > 0 && runs.every((run) => run === "pinned"), runs.join("\n"));
+  const calls = readFileSync(paths.systemctlLog, "utf8");
+  assert.doesNotMatch(calls, /\b(?:enable|start|restart)\b[^\n]*\bwick-daily\.timer/);
+});
+
+test("a normal install provisions a missing Wick runtime before preflight, unlike dry-run", async (t) => {
+  const paths = fixture(t, { runtimeInstalled: false });
+  approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+  const dry = install(paths, ["--release", paths.release, "--dry-run"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assertAbsent(miseInstalls(paths), paths.wickSetupLog);
+
+  const installWick = await normalWickInstall(t, paths);
+  const result = installWick();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readFileSync(paths.wickSetupLog, "utf8").trim().split("\n"), [
+    "mise install node@26.14.0",
+    "mise exec node@26.14.0 -- mise install npm:playwright@1.64.1",
+    "editor --check",
+  ]);
+  for (const path of [miseNode, `${misePlaywright}/cli.js`, `${misePlaywright}/index.mjs`]) {
+    assert.ok(lstatSync(join(miseInstalls(paths), path)).isFile());
+  }
+  assert.match(readFileSync(paths.systemctlLog, "utf8"), /enable --now wick-daily\.timer/);
+});
+
+for (const [label, missingPolicy, action] of [
+  ["source policy", true, /sources\.json/i],
+  ["ChatGPT sign-in", false, /codex login|ChatGPT sign.in/i],
+]) {
+  test(`a normal install reports missing ${label} instead of activating Wick Daily`, async (t) => {
+    const paths = fixture(t);
+    if (missingPolicy) writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+    else approveWickSources(paths);
+    const installWick = await normalWickInstall(t, paths);
+    const result = installWick();
+    const diagnostic = `${result.stdout}\n${result.stderr}`;
+    assert.ok(result.status > 0, `Expected a prerequisite failure: ${diagnostic}`);
+    assert.match(diagnostic, action);
+    assertWickInstalled(paths);
+    assert.doesNotMatch(readFileSync(paths.systemctlLog, "utf8"), /\b(?:enable|start|restart)\b[^\n]*\bwick-daily\.timer/);
+  });
+}
+
+test("a ready install fails visibly if Wick Daily does not become active", async (t) => {
+  const paths = fixture(t);
+  approveWickSources(paths);
+  writeFileSync(paths.codexLogin, "fake ChatGPT login\n");
+  const installWick = await normalWickInstall(t, paths);
+  const result = installWick({ TEST_TIMER_INACTIVE: "1" });
+  assert.ok(result.status > 0, `Expected timer verification failure: ${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stdout}\n${result.stderr}`, /wick.daily(?:\.timer)?/i);
+  const calls = readFileSync(paths.systemctlLog, "utf8");
+  assert.match(calls, /enable --now wick-daily\.timer/);
+  assert.match(calls, /is-active\b[^\n]*\bwick-daily\.timer/);
 });
 
 test("an upgrade replaces the release in place and removes the previous one", (t) => {

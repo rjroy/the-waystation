@@ -25,6 +25,12 @@ function clientPaths(configHome) {
   };
 }
 
+function wickDirectories(home) {
+  const state = join(home, ".local/state/wick-daily");
+  const library = join(home, ".local/share/wick");
+  return [state, join(state, "workspace"), library, join(library, "editions")];
+}
+
 function assertClients(configHome, release, origin) {
   const { openCodeConfig, herdrHome } = clientPaths(configHome);
   const config = JSON.parse(readFileSync(openCodeConfig, "utf8"));
@@ -224,7 +230,6 @@ esac
     "--unit-dir", unitDir,
     "--ingress", "local",
     "--url", origin,
-    "--wick-daily",
     "--node", node,
     "--no-start",
   ], { ...options, env: { ...env, PATH: `${stubBin}:${env.PATH}` } });
@@ -233,8 +238,22 @@ esac
   // the Wick Daily files without scheduling the timer.
   const unit = join(unitDir, unitName);
   for (const path of [unit, wickService, wickTimer, ...wickReader]) {
-    if (!lstatSync(path, { throwIfNoEntry: false })) throw new Error(`Install did not create ${path}`);
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`Install did not create ${path}`);
   }
+  for (const path of wickDirectories(env.HOME)) {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    assert.ok(stat?.isDirectory() && (stat.mode & 0o777) === 0o700, `Expected a private directory at ${path}`);
+  }
+  const wickPayload = join(app, "wick-daily");
+  assert.equal(readFileSync(wickTimer, "utf8"), readFileSync(join(wickPayload, "wick-daily.timer"), "utf8"));
+  for (const [index, name] of ["main.js", "mod.json"].entries()) {
+    assert.deepEqual(readFileSync(wickReader[index]), readFileSync(join(wickPayload, "wick-reader", name)));
+  }
+  const wickUnitText = readFileSync(wickService, "utf8");
+  assert.ok(wickUnitText.includes(`WorkingDirectory=${join(root, "release/app/wick-daily")}`) &&
+    wickUnitText.includes(`Requisite=${unitName}`), "Expected Wick Daily to use the installed service release");
+  assert.equal(lstatSync(join(env.XDG_DATA_HOME, "mise"), { throwIfNoEntry: false }), undefined,
+    "--no-start must not provision the Wick runtime");
   const cliLink = lstatSync(cli, { throwIfNoEntry: false });
   if (!cliLink?.isSymbolicLink() || realpathSync(cli) !== realpathSync(join(root, "release/app/bin/waystation.mjs"))) {
     throw new Error("Install did not link the CLI to the installed release");
@@ -246,8 +265,8 @@ esac
   }
   assertClients(configHome, join(root, "release"), origin);
   const systemctlLog = readFileSync(logPath, "utf8");
-  if (/enable\b|start\s+wick-daily/.test(systemctlLog)) {
-    throw new Error("Install scheduled the Wick Daily timer");
+  if (/\b(?:enable|start|restart)\b/.test(systemctlLog)) {
+    throw new Error("Install activated a unit despite --no-start");
   }
 
   const desktop = join(workDir, "desktop");
@@ -269,6 +288,9 @@ esac
     join(desktopEnv.XDG_CONFIG_HOME, "systemd/user"),
     join(desktopEnv.XDG_DATA_HOME, "waystation"),
     join(desktopEnv.XDG_STATE_HOME, "waystation"),
+    join(desktopEnv.XDG_DATA_HOME, "mise"),
+    join(clientPaths(desktopEnv.XDG_CONFIG_HOME).herdrHome, "mods/wick-reader"),
+    ...wickDirectories(desktopEnv.HOME),
   ]) {
     assert.equal(lstatSync(path, { throwIfNoEntry: false }), undefined, `--clients-only must not create ${path}`);
   }

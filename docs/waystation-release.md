@@ -2,9 +2,9 @@
 
 The release workflow publishes two GitHub Release assets: `the-waystation-<version>.tar.gz`
 and `the-waystation-<version>.tar.gz.sha256`. The archive is the standalone
-Waystation artifact: installer, daemon and CLI, OpenCode plugin, and Herdr
-layout and mods. It also bundles optional Wick Daily; there is no second
-Wick Daily artifact or installer.
+Waystation artifact: installer, daemon and CLI, OpenCode plugin, Herdr
+layout and mods, and Wick Daily. There is no second Wick Daily artifact or
+installer.
 The workflow does not publish to npm, deploy to any host, or change a live
 service, store, OpenCode installation, Herdr profile, or Wick Daily timer.
 Deployment is a separate operator decision.
@@ -42,12 +42,13 @@ npm needs access to the locked dependencies for setup and the
 artifact build. Use an empty output directory. The smoke gate verifies the
 checksum, stages the artifact, and runs its packaged `app/scripts/install.sh`
 in two scratch profiles. It checks OpenCode and Herdr paths and HTTPS
-routing in both. The service profile checks the CLI link, service unit, and
-optional Wick Daily files without scheduling the timer. The client-only
-profile must make no service-manager calls or create service files, a CLI
-link, or a store. Smoke probes the staged daemon over its private Unix
-socket, not the configured HTTPS origin. It does not start Wick Daily or
-exercise a live user manager. Keep the archive and checksum together.
+routing in both. The service profile explicitly uses `--no-start` to check
+the CLI link, service unit, and Wick Daily staging without activating the
+timer. The client-only profile must make no service-manager calls or create
+service files, a CLI link, or a store. Smoke probes the staged daemon over
+its private Unix socket, not the configured HTTPS origin. It does not start
+Wick Daily or exercise a live user manager. Keep the archive and checksum
+together.
 
 The focused test runner uses disposable stores, private Unix sockets and
 loopback HTTPS fixtures, doubles for host-management commands and GitHub

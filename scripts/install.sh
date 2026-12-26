@@ -18,7 +18,6 @@ UNIT_DIR="${WAYSTATION_UNIT_DIR:-$HOME/.config/systemd/user}"
 CLI="${WAYSTATION_CLI:-$HOME/.local/bin/waystation}"
 INGRESS="${WAYSTATION_INGRESS:-local}"
 URL="${WAYSTATION_URL:-}"
-WICK_DAILY=0
 NODE_BIN="${WAYSTATION_NODE:-$(command -v node || true)}"
 SOURCE=""
 BUILD=0
@@ -45,7 +44,7 @@ Required:
   --url <origin>        HTTPS origin for both clients (or set WAYSTATION_URL)
 
 Options:
-  --clients-only       Install only the OpenCode and Herdr clients; no systemctl
+  --clients-only       Install only OpenCode and Herdr; no systemd or local Wick Daily
   --root <path>        Install root (defaults: ~/.local/lib/waystation-service
                        or ~/.local/lib/waystation-client with --clients-only)
   --opencode <path>    OpenCode config (default: existing opencode.jsonc, then
@@ -62,8 +61,10 @@ Service-only options:
   --cli <path>         CLI symlink path (default ~/.local/bin/waystation)
   --unit-dir <path>    systemd user unit dir (default ~/.config/systemd/user)
   --ingress <mode>     local | tailscale (default local; does not provision HTTPS)
-  --no-start          Stop an existing service but do not start the new one
-  --wick-daily         Also install Wick Daily (.service + .timer), unscheduled
+  --no-start          Stage the service and Wick Daily without preflight or activation
+
+  Normal service installs check Wick Daily and activate its timer automatically.
+  Activation requires an approved source policy and the service user's ChatGPT login.
 
 Exit codes:
   0 success   1 failure   2 bad usage
@@ -83,7 +84,7 @@ while [ $# -gt 0 ]; do
       [[ -n "${2:-}" && "$2" != --* ]] || usage_error "$1 requires a value" ;;
   esac
   case "$1" in
-    --store|--cli|--unit-dir|--ingress|--wick-daily|--no-start) AUTHORITY_OPTION="$1" ;;
+    --store|--cli|--unit-dir|--ingress|--no-start) AUTHORITY_OPTION="$1" ;;
   esac
   case "$1" in
     --release)     SOURCE="${2:-}"; shift 2 ;;
@@ -98,7 +99,6 @@ while [ $# -gt 0 ]; do
     --url)         URL="${2:-}"; shift 2 ;;
     --node)        NODE_BIN="${2:-}"; shift 2 ;;
     --clients-only) CLIENTS_ONLY=1; shift ;;
-    --wick-daily)  WICK_DAILY=1; shift ;;
     --keep-bak)    KEEP_BAK=1; shift ;;
     --no-start)    NO_START=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
@@ -159,6 +159,14 @@ UNIT="$UNIT_DIR/waystation-service.service"
 UNIT_SOURCE="$STATE_DIR/waystation-service.service"
 WICK_UNIT="$UNIT_DIR/wick-daily.service"
 WICK_TIMER="$UNIT_DIR/wick-daily.timer"
+WICK_STATE="$HOME/.local/state/wick-daily"
+WICK_LIBRARY="$HOME/.local/share/wick"
+MAGAZINE_DIR="$HOME/.local/share/waystation/wick-neutral"
+WICK_NODE_VERSION="26.14.0"
+WICK_PLAYWRIGHT_VERSION="1.64.1"
+MISE_INSTALLS="$HOME/.local/share/mise/installs"
+WICK_NODE="$MISE_INSTALLS/node/$WICK_NODE_VERSION/bin/node"
+WICK_PLAYWRIGHT="$MISE_INSTALLS/npm-playwright/$WICK_PLAYWRIGHT_VERSION/node_modules/playwright"
 if [ -z "$OPENCODE_CONFIG" ]; then
   opencode_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
   OPENCODE_CONFIG="$opencode_dir/opencode.json"
@@ -239,6 +247,10 @@ stage_source() {
     for file in app/bin/{waystation-service,waystation}.mjs; do
       [ -f "$WORK/$file" ] || die "release has no $file"
     done
+    for file in editor.mjs wick-daily.service wick-daily.timer wick-reader/{main.js,mod.json}; do
+      [ -f "$WORK/app/wick-daily/$file" ] && [ -s "$WORK/app/wick-daily/$file" ] ||
+        die "release is missing required app/wick-daily/$file"
+    done
     chmod +x "$WORK/app/bin/waystation.mjs"
   fi
 }
@@ -276,10 +288,10 @@ write_if_changed() {
 # Prepare both configurations before stopping the service or replacing files.
 prepare_clients() {
   WAYSTATION_URL="$URL" "$NODE_BIN" - "$WORK" "$RELEASE_DIR" "$OPENCODE_CONFIG" \
-    "$HERDR_LAYOUT" "$NODE_BIN" "${WAYSTATION_ROOT:-$SERVICE_ROOT}" "$RECORDED_RELEASE" <<'NODE'
+    "$HERDR_LAYOUT" "$NODE_BIN" "${WAYSTATION_ROOT:-$SERVICE_ROOT}" "$RECORDED_RELEASE" "$CLIENTS_ONLY" <<'NODE'
 const fs = require("node:fs");
 const { dirname, isAbsolute, join, resolve } = require("node:path");
-const [work, release, configPath, layoutPath, command, serviceRoot, recordedRelease] = process.argv.slice(2);
+const [work, release, configPath, layoutPath, command, serviceRoot, recordedRelease, clientsOnly] = process.argv.slice(2);
 const url = process.env.WAYSTATION_URL;
 const app = join(release, "app");
 const stagedApp = join(work, "app");
@@ -287,7 +299,8 @@ try {
   const manifest = JSON.parse(fs.readFileSync(join(stagedApp, "package.json"), "utf8"));
   if (manifest.name !== "the-waystation" || manifest.exports?.["."] !== "./src/server.mjs" ||
       manifest.exports?.["./tui"] !== "./src/tui.tsx") throw new Error("invalid app/package.json");
-  const sources = (manifest.files ?? []).filter(file => file.startsWith("src/"));
+  const sources = (manifest.files ?? []).filter(file => file.startsWith("src/") ||
+    (clientsOnly === "0" && /^(wick-daily\/|docs\/wick-(editor-assignment|editorial-brief)\.md$)/.test(file)));
   const dependencies = Object.keys(manifest.dependencies ?? {}).map(name => `node_modules/${name}/package.json`);
   for (const file of [...sources, ...dependencies]) {
     if (!fs.statSync(join(stagedApp, file), { throwIfNoEntry: false })?.isFile()) {
@@ -472,41 +485,116 @@ install_config() {
 # ---------------------------------------------------------------- wick -----
 
 install_wick_daily() {
-  [ "$WICK_DAILY" = 1 ] || return 0
-  [ -d "$WORK/app/wick-daily" ] || die "release has no app/wick-daily/"
-
-  write_if_changed "$WICK_UNIT" "$(render_wick_unit)"
-  write_if_changed "$WICK_TIMER" "$(cat "$WORK/app/wick-daily/wick-daily.timer")"
-
-  if [ -d "$WORK/app/wick-daily/wick-reader" ]; then
-    mkdir -p "$HERDR_HOME/mods/wick-reader"
-    cp -a "$WORK/app/wick-daily/wick-reader/." "$HERDR_HOME/mods/wick-reader/"
-    printf '  wrote  %s\n' "$HERDR_HOME/mods/wick-reader"
-  fi
-  printf '  note   Wick Daily installed but NOT scheduled. Run: systemctl --user enable --now wick-daily.timer\n'
+  install_config "$WORK/wick.service" "$WICK_UNIT"
+  install_config "$WORK/app/wick-daily/wick-daily.timer" "$WICK_TIMER"
+  local file
+  for file in main.js mod.json; do
+    install_config "$WORK/app/wick-daily/wick-reader/$file" "$HERDR_HOME/mods/wick-reader/$file"
+  done
 }
 
 render_wick_unit() {
-  cat <<EOF
-[Unit]
-Description=Edit and publish today's Wick
-Requisite=waystation-service.service
-After=waystation-service.service
+  local unit
+  unit="$(cat -- "$WORK/app/wick-daily/wick-daily.service")" ||
+    die "cannot read required app/wick-daily/wick-daily.service"
+  unit="${unit//@WAYSTATION_UNIT@/waystation-service.service}"
+  unit="${unit//@WAYSTATION_STORE@/"$STORE"}"
+  printf '%s\n' "${unit//@WAYSTATION_APP@/"$RELEASE_DIR/app"}"
+}
 
-[Service]
-Type=oneshot
-UMask=0077
-RuntimeDirectory=wick-daily
-RuntimeDirectoryMode=0700
-TimeoutStartSec=70min
-Environment=HOME=%h
-Environment=TMPDIR=%t/wick-daily
-Environment=PATH=/usr/bin:/bin
-Environment=WAYSTATION_STORE=$STORE
-Environment=WAYSTATION_MAGAZINE_DIRECTORY=$HOME/.local/share/waystation/wick-neutral
-WorkingDirectory=$RELEASE_DIR/app/wick-daily
-ExecStart=$NODE_BIN editor.mjs
-EOF
+prepare_wick_dirs() {
+  local dir
+  local magazine_parent="${MAGAZINE_DIR%/*}"
+  if [ ! -e "$magazine_parent" ] && [ ! -L "$magazine_parent" ]; then
+    ( umask 077; mkdir -p -- "$magazine_parent" ) ||
+      die "cannot create Wick Daily's Magazine parent directory: $magazine_parent"
+  fi
+  for dir in "$WICK_STATE" "$WICK_STATE/workspace" "$WICK_LIBRARY" "$WICK_LIBRARY/editions"; do
+    [ "$(realpath -m -- "$dir")" = "$dir" ] ||
+      die "Wick Daily needs a canonical private directory at $dir; move any symlinked data there before retrying"
+    if [ ! -e "$dir" ]; then
+      ( umask 077; mkdir -p -- "$dir" ) || die "cannot create Wick Daily directory $dir"
+    fi
+    [[ -d "$dir" && -O "$dir" && "$(stat -c %a -- "$dir")" = 700 ]] ||
+      die "Wick Daily needs a directory owned by the service user with mode 0700 at $dir; fix it and retry"
+  done
+}
+
+require_wick_idle() {
+  local properties status=0 key value load_state="" active_state="" job=""
+  properties="$(systemctl --user show --all -p LoadState -p ActiveState -p Job wick-daily.service)" || status=$?
+  while IFS='=' read -r key value; do
+    case "$key" in
+      LoadState) load_state="$value" ;;
+      ActiveState) active_state="$value" ;;
+      Job) job="$value" ;;
+    esac
+  done <<< "$properties"
+  case "$job" in
+    ""|0) ;;
+    *) die "wick-daily.service has a queued job. Wait for Wick Daily to finish before rerunning the installer." ;;
+  esac
+  case "$active_state" in
+    ""|inactive|failed) ;;
+    *) die "wick-daily.service is $active_state. Wait for Wick Daily to finish before rerunning the installer." ;;
+  esac
+  # systemctl can report a missing unit as not-found or exit with status 4.
+  if [[ "$status" != 0 && "$load_state" != not-found && ( "$status" != 4 || -n "$load_state" ) ]]; then
+    die "cannot verify wick-daily.service is idle; check the systemd user manager and rerun the installer"
+  fi
+}
+
+run_wick_node() {
+  /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$WORK" TZ=America/Los_Angeles \
+    WAYSTATION_STORE="$STORE" WAYSTATION_MAGAZINE_DIRECTORY="$MAGAZINE_DIR" "$WICK_NODE" "$@"
+}
+
+preflight_wick() {
+  if [[ ! -x "$WICK_NODE" || ! -r "$WICK_PLAYWRIGHT/cli.js" || ! -r "$WICK_PLAYWRIGHT/index.mjs" ]]; then
+    if ! command -v mise >/dev/null 2>&1; then
+      printf 'install: add mise to the service user’s PATH to provision Wick Daily (Node %s, Playwright %s).\n' \
+        "$WICK_NODE_VERSION" "$WICK_PLAYWRIGHT_VERSION" >&2
+      return 1
+    fi
+    if [ ! -x "$WICK_NODE" ]; then
+      MISE_DATA_DIR="$HOME/.local/share/mise" mise install "node@$WICK_NODE_VERSION" || {
+        printf 'install: fix mise and retry installing node@%s for Wick Daily.\n' "$WICK_NODE_VERSION" >&2
+        return 1
+      }
+    fi
+    if [[ ! -r "$WICK_PLAYWRIGHT/cli.js" || ! -r "$WICK_PLAYWRIGHT/index.mjs" ]]; then
+      MISE_DATA_DIR="$HOME/.local/share/mise" mise exec "node@$WICK_NODE_VERSION" -- \
+        mise install "npm:playwright@$WICK_PLAYWRIGHT_VERSION" || {
+        printf 'install: fix mise and retry installing npm:playwright@%s for Wick Daily.\n' "$WICK_PLAYWRIGHT_VERSION" >&2
+        return 1
+      }
+    fi
+  fi
+  if [ ! -x "$WICK_NODE" ]; then
+    printf 'install: mise did not provide the Wick Daily Node executable at %s.\n' "$WICK_NODE" >&2
+    return 1
+  fi
+  printf 'checking Wick Daily prerequisites\n'
+  if ! run_wick_node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const { chromium } = await import(pathToFileURL(process.argv[1]).href);
+    if (typeof chromium?.launch !== "function") throw new Error("Playwright Chromium API is unavailable");
+  ' "$WICK_PLAYWRIGHT/index.mjs"; then
+    printf 'install: Wick Daily cannot load Playwright with pinned Node. Repair the mise runtime (mise exec node@%s -- mise install --force npm:playwright@%s) and rerun.\n' \
+      "$WICK_NODE_VERSION" "$WICK_PLAYWRIGHT_VERSION" >&2
+    return 1
+  fi
+  ( cd -- "$WORK/app/wick-daily" && run_wick_node editor.mjs --check )
+}
+
+activate_wick_timer() {
+  local failed=0
+  printf 'enabling and starting Wick Daily timer\n'
+  systemctl --user enable --now wick-daily.timer || failed=1
+  systemctl --user is-enabled --quiet wick-daily.timer || failed=1
+  systemctl --user is-active --quiet wick-daily.timer || failed=1
+  [ "$failed" = 0 ] ||
+    die "Waystation is running, but activation of wick-daily.timer failed. Check systemctl --user status wick-daily.timer and rerun the installer."
 }
 
 # ----------------------------------------------------------------- unit ----
@@ -523,7 +611,7 @@ RuntimeDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 LimitCORE=0
-ExecStart=/usr/bin/env -i HOME=$HOME PATH=$(dirname "$NODE_BIN"):/usr/bin:/bin WAYSTATION_STORE=$STORE WAYSTATION_SOCKET=%t/waystation/service.sock WAYSTATION_INGRESS=$INGRESS WAYSTATION_OBSERVATION_WRITE=1 WAYSTATION_APPLICATION_WRITE=1 WAYSTATION_WICK=1 WAYSTATION_MAGAZINE_DIRECTORY=$HOME/.local/share/waystation/wick-neutral WAYSTATION_MAGAZINE_SOCKET=%t/waystation/magazine.sock $NODE_BIN $RELEASE_DIR/app/bin/waystation-service.mjs
+ExecStart=/usr/bin/env -i HOME=$HOME PATH=$(dirname "$NODE_BIN"):/usr/bin:/bin WAYSTATION_STORE=$STORE WAYSTATION_SOCKET=%t/waystation/service.sock WAYSTATION_INGRESS=$INGRESS WAYSTATION_OBSERVATION_WRITE=1 WAYSTATION_APPLICATION_WRITE=1 WAYSTATION_WICK=1 WAYSTATION_MAGAZINE_DIRECTORY=$MAGAZINE_DIR WAYSTATION_MAGAZINE_SOCKET=%t/waystation/magazine.sock $NODE_BIN $RELEASE_DIR/app/bin/waystation-service.mjs
 Restart=on-failure
 RestartSec=5
 
@@ -569,6 +657,9 @@ if [ "$BUILD" = 1 ] || [ ! -d "$SOURCE" ]; then need tar; fi
 [ ! -L "$RELEASE_DIR" ] || die "refusing to replace symlinked install destination: $RELEASE_DIR"
 stage_source
 prepare_clients
+if [ "$CLIENTS_ONLY" = 0 ]; then
+  render_wick_unit > "$WORK/wick.service"
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   printf 'dry run. would:\n'
@@ -578,25 +669,43 @@ if [ "$DRY_RUN" = 1 ]; then
     printf '  stop     waystation-service.service\n'
     printf '  write    %s\n' "$UNIT"
     printf '  link     %s -> %s\n' "$CLI" "$RELEASE_DIR/app/bin/waystation.mjs"
-    [ "$WICK_DAILY" = 0 ] || printf '  write    %s\n' "$WICK_UNIT" "$WICK_TIMER"
-    [ "$NO_START" = 1 ] || printf '  start    waystation-service.service\n'
+    printf '  stage    %s\n' "$WICK_UNIT" "$WICK_TIMER" "$HERDR_HOME/mods/wick-reader" "$WICK_STATE" "$WICK_LIBRARY"
+    if [ "$NO_START" = 0 ]; then
+      printf '  check    Wick Daily prerequisites (provision pinned runtime if missing)\n'
+      printf '  start    waystation-service.service, then wick-daily.timer if ready\n'
+    fi
   fi
   exit 0
 fi
 
-mkdir -p -- "$ROOT"
-
 WAS_RUNNING=0
+WICK_READY=0
 if [ "$CLIENTS_ONLY" = 0 ]; then
-  mkdir -p -- "$STATE_DIR" "$(dirname -- "$CLI")" "$UNIT_DIR"
+  prepare_wick_dirs
   systemctl --user is-active --quiet waystation-service.service && WAS_RUNNING=1
-  printf 'stopping service\n'
-  if [ "$WAS_RUNNING" = 1 ]; then
-    systemctl --user stop waystation-service.service
+  if [ "$NO_START" = 0 ]; then
+    if preflight_wick; then
+      WICK_READY=1
+    elif [ "$WAS_RUNNING" = 1 ]; then
+      die "Wick Daily preflight failed; left the running service and timer unchanged. Fix the reported prerequisites and rerun."
+    fi
+  fi
+  mkdir -p -- "$STATE_DIR" "$(dirname -- "$CLI")" "$UNIT_DIR"
+  load_status=0
+  load_state="$(systemctl --user show -p LoadState --value waystation-service.service)" || load_status=$?
+  [[ "$load_status" = 0 || "$load_status" = 4 ]] ||
+    die "cannot determine whether waystation-service.service is installed"
+  require_wick_idle
+  if [[ "$WAS_RUNNING" = 0 && ! -e "$UNIT" && ! -L "$UNIT" &&
+        ( "$load_state" = not-found || ( "$load_status" = 4 && -z "$load_state" ) ) ]]; then
+    printf 'no existing Waystation service to stop\n'
   else
-    systemctl --user stop waystation-service.service 2>/dev/null || true
+    printf 'stopping service\n'
+    systemctl --user --job-mode=fail stop waystation-service.service ||
+      die "could not stop waystation-service.service; the release was not replaced. Check the user manager and rerun."
   fi
 fi
+mkdir -p -- "$ROOT"
 
 # --- swap the release -------------------------------------------------------
 
@@ -645,7 +754,7 @@ systemctl --user daemon-reload
 
 FAILED=0
 if [ "$NO_START" = 1 ]; then
-  printf 'not starting service (--no-start)\n'
+  printf 'not starting the service or changing Wick Daily timer activation (--no-start)\n'
 else
   printf 'starting service\n'
   # Enable so the daemon survives a logout or reboot, then start it now.
@@ -664,6 +773,11 @@ if [ "$FAILED" = 0 ]; then
   finish_release
   printf '%s\n' "$RELEASE_DIR" > "$INSTALLED_RELEASE"
   date -Is > "$STATE_DIR/installed-at"
+  if [ "$NO_START" = 0 ]; then
+    [ "$WICK_READY" = 1 ] ||
+      die "Waystation is running, but Wick Daily preflight failed; timer activation was not changed. Fix the reported prerequisites and rerun the installer."
+    activate_wick_timer
+  fi
   printf '\ninstalled.\n'
   printf '  service  systemctl --user status waystation-service\n'
   printf '  cli      %s\n' "$CLI"
