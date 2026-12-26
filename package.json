@@ -77,7 +77,6 @@
     "wick-daily/README.md",
     "wick-daily/archive.mjs",
     "wick-daily/editor.mjs",
-    "wick-daily/preview",
     "wick-daily/preview.json",
     "wick-daily/publish.mjs",
     "wick-daily/wick-daily.service",

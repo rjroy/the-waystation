@@ -8,10 +8,18 @@ continuity material, not style requirements. Leave the brief unchanged.
 
 ## Start or resume
 
+For scheduled Wick Daily, follow the launcher-provided run scope first. The
+launcher verifies the registry and approved checkout windows and supplies the
+excerpts and standing brief in the assignment. Use those excerpts and prior
+issues; do not use direct Waystation, checkout, or web reads. The ordinary
+Codex session may be able to read other local files; that is not authorization.
+Use the reporting guidance below to assess the supplied evidence, not to
+expand the scheduled run's source scope.
+
 Use the run's issue date, approved Waystation authority and project scope,
 readable checkout roots and edition archive, private dated workspace, and
 explicit tool, time, and spending limits. This assignment is not authorization
-to start a run, spend money, or publish. Confirm in this session that you can
+to start a run, spend money, or publish. In other runs, confirm that you can
 read the brief and archive, use the approved Waystation and checkout reads,
 write to the workspace, and inspect a local file in a browser. Check what web
 research, illustration tools, and skills are actually available and authorized;
@@ -83,17 +91,20 @@ remote assets, or dependencies on other local files. Public source links
 may be optional, user-initiated HTTPS links; no network access or application
 privileges may be required to read the issue.
 
-Open the actual candidate in an isolated local browser with networking
-disabled. Inspect the cover and the rest of the issue at wide and narrow
-widths. Check image rendering, legibility, keyboard navigation, and source
-references. Fix what you find and inspect the revised file again. A markup
-check is not a visual check.
+Open the actual draft in a local browser with offline mode and JavaScript
+disabled. In Wick Daily, use the supplied `file:` URL in the Playwright MCP,
+resize to wide and narrow widths, and inspect inline screenshots at both
+widths. Check the cover, image rendering, legibility, in-page links, and
+source references. Fix what you find and inspect the revised file again.
+A markup check is not a visual check.
 
 ## Hand off
 
 Keep drafts, private evidence notes, artwork, and progress in the workspace
 as you go. Leave published editions and `latest.html` untouched; publication
-is a separate validated step. Report one concise outcome: **ready** (candidate
+is a separate validated step. In Wick Daily, use the exact final status word
+required by the launcher and keep checks or recovery details in private notes.
+Otherwise report one concise outcome: **ready** (candidate
 path and checks passed), **hold** (why the issue isn't worth publishing), or
 **blocked** (the failed step or limit and what is needed). Give the workspace
 location for recovery without including private evidence or credentials.

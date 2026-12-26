@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { access, copyFile, lstat, mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import childProcess, { spawn } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { browserSkip, mise, pack, provisionBrowser, run, scratch, success } from "./fixtures/wick-daily/runtime.mjs";
+import { pathToFileURL } from "node:url";
+import { browserSkip, pack, provisionBrowser, scratch } from "./fixtures/wick-daily/runtime.mjs";
 
-const draftUrl = "file:///issue/draft.html";
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const fixture = `<!doctype html>
-<meta charset="utf-8"><title>Synthetic keyboard test</title>
+<meta charset="utf-8"><title>Synthetic preview test</title>
 <h1 id="title">Synthetic issue</h1>
-<a href="#target">Jump to target</a>
-<div style="height: 1200px"></div>
-<h2 id="target" tabindex="-1">Target heading</h2>
+<img alt="Ink dot" width="32" height="32" src="data:image/png;base64,${pixel}">
 <script>document.getElementById("title").textContent = "Unexpected script execution";</script>
 `;
 
-async function within(promise, label, ms = 5000) {
+async function within(promise, label, ms = 15_000) {
   let timer;
   try {
     return await Promise.race([
@@ -30,48 +30,15 @@ async function within(promise, label, ms = 5000) {
   }
 }
 
-function outerSandbox(profile, workspace, preview, installed, {
-  loaderMounts = [], command = [preview, workspace],
-} = {}) {
-  // Mirror the editor's outer runtime and preview mounts. No Codex, auth
-  // mount, previous editions, or generated images are used in this test.
-  const systemPaths = ["/usr", "/bin", "/lib", ...(loaderMounts.length ? [] : ["/lib64"]),
-    "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf",
-    "/etc/ssl", "/etc/ca-certificates", "/etc/ld.so.cache", "/etc/fonts", "/etc/passwd", "/etc/group"];
-  const visible = mise(profile);
-  return ["/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--new-session",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-    ...systemPaths.flatMap((path) => ["--ro-bind-try", path, path]),
-    ...loaderMounts,
-    "--bind", profile, profile, "--bind", workspace, workspace,
-    "--ro-bind", preview, preview, "--ro-bind", `${preview}.json`, `${preview}.json`,
-    "--ro-bind", installed.node, visible.node, "--ro-bind", installed.packages, visible.packages,
-    "--chdir", workspace, "--", ...command];
+function assertPng(png, width, height) {
+  assert.ok(png.length > 24, "PNG contains image data after its header");
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(png.toString("ascii", 12, 16), "IHDR");
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [width, height]);
 }
 
-async function splitLoaderLayout(root) {
-  const name = "ld-linux-x86-64.so.2";
-  const loader = `/lib64/${name}`;
-  const direct = `/usr/lib/${name}`;
-  const split = join(root, "split-lib64");
-  await mkdir(split, { mode: 0o700 });
-  await copyFile(loader, join(split, name));
-  const mounts = ["--ro-bind", split, "/lib64"];
-  const directExists = await lstat(direct).then(() => true, (error) => {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  });
-  if (directExists) {
-    // Mask only the loader, not the native shared libraries Chromium needs.
-    const empty = join(root, "masked-loader");
-    await writeFile(empty, "", { mode: 0o600 });
-    mounts.push("--ro-bind", empty, direct);
-  }
-  return { mounts, loader, direct };
-}
-
-async function inspectPreview(command, args, env) {
-  const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+async function inspectPreview(command, args, { env, cwd, draftUrl, sibling }) {
+  const child = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((resolve) => child.once("close", (...status) => resolve(status)));
   // The write callback and the response/exit checks report pipe failures.
   child.stdin.on("error", () => {});
@@ -81,7 +48,7 @@ async function inspectPreview(command, args, env) {
   const lines = createInterface({ input: child.stdout });
   const responses = lines[Symbol.asyncIterator]();
   let id = 0;
-  async function send(method, params, { notification = false, label = method } = {}) {
+  async function send(method, params, { notification = false, label = method, denied = false } = {}) {
     const requestId = notification ? undefined : ++id;
     const message = JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params });
     await new Promise((resolve, reject) => {
@@ -92,17 +59,15 @@ async function inspectPreview(command, args, env) {
       for (let line = await responses.next(); !line.done; line = await responses.next()) {
         const response = JSON.parse(line.value);
         if (response.id !== requestId) continue;
-        assert.ok(!response.error && !response.result?.isError, JSON.stringify(response));
+        const failed = Boolean(response.error || response.result?.isError);
+        assert.equal(failed, denied, failed ? `${label}: ${JSON.stringify(response)}` : `${label} succeeded`);
         return response.result;
       }
       throw new Error(`MCP transport closed during ${label}`);
     })(), label);
   }
-  async function tool(name, args = {}) {
-    const result = await send("tools/call", { name, arguments: args }, {
-      label: `${name}${args.key ? ` (${args.key})` : ""}`,
-    });
-    return result.content.map((item) => item.text).join("\n");
+  function tool(name, args = {}, options = {}) {
+    return send("tools/call", { name, arguments: args }, { label: name, ...options });
   }
   try {
     await send("initialize", {
@@ -110,14 +75,30 @@ async function inspectPreview(command, args, env) {
     });
     await send("notifications/initialized", {}, { notification: true });
     await tool("browser_navigate", { url: draftUrl });
-    await tool("browser_press_key", { key: "Tab" });
-    await tool("browser_press_key", { key: "Enter" });
-    const snapshot = await tool("browser_snapshot");
-    assert.match(snapshot, /Page URL: file:\/\/\/issue\/draft\.html#target\b/);
-    assert.match(snapshot, /heading "Target heading" \[active\]/);
+    const { content } = await tool("browser_snapshot");
+    const snapshot = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
     assert.match(snapshot, /heading "Synthetic issue"/);
+    assert.match(snapshot, /img "Ink dot"/);
     assert.doesNotMatch(snapshot, /Unexpected script execution/);
-    assert.match(await tool("browser_close"), /No open tabs/);
+    for (const [width, height] of [[1200, 800], [390, 720]]) {
+      await tool("browser_resize", { width, height }, { label: `resize to ${width}×${height}` });
+      const screenshot = await tool("browser_take_screenshot", { type: "png", scale: "css" });
+      const image = screenshot.content.find((item) => item.type === "image" && item.mimeType === "image/png");
+      assert.ok(image, `expected an inline PNG for ${width}×${height}`);
+      assertPng(Buffer.from(image.data, "base64"), width, height);
+    }
+    await tool("browser_take_screenshot", { filename: "inside.png", type: "png", scale: "css" });
+    assertPng(await readFile(join(cwd, "inside.png")), 390, 720);
+    await tool("browser_snapshot", { filename: "inside.yml" });
+    assert.match(await readFile(join(cwd, "inside.yml"), "utf8"), /heading "Synthetic issue"/);
+    for (const [name, filename] of [["browser_take_screenshot", "outside.png"], ["browser_snapshot", "outside.yml"]]) {
+      const target = join(sibling, filename);
+      const sentinel = `Must not overwrite ${filename}`;
+      await writeFile(target, sentinel, { mode: 0o600 });
+      await tool(name, { filename: target }, { denied: true, label: `${name} outside the workspace` });
+      assert.equal(await readFile(target, "utf8"), sentinel);
+    }
+    await tool("browser_close");
     child.stdin.end();
     assert.deepEqual(await within(exited, "preview process exit"), [0, null]);
   } catch (error) {
@@ -136,35 +117,49 @@ async function inspectPreview(command, args, env) {
   }
 }
 
-test("packed headless preview", { skip: browserSkip }, async (t) => {
+test("production preview renders wide and narrow without writing outside the workspace", { skip: browserSkip }, async (t) => {
   const f = await scratch(t);
-  await access("/usr/bin/bwrap");
-  const installed = await provisionBrowser(f.home);
-  const preview = join(await pack(f), "wick-daily/preview");
+  const { node } = await provisionBrowser(f.home);
+  const editor = join(await pack(f), "wick-daily/editor.mjs");
+  const day = "2026-12-16";
+  const stateDir = join(f.root, "state");
+  const cwd = join(stateDir, "workspace", day);
+  const sibling = join(dirname(cwd), "sibling");
+  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  await mkdir(sibling, { mode: 0o700 });
+  const draft = join(cwd, "draft.html");
+  await writeFile(draft, fixture, { mode: 0o600 });
 
-  for (const layout of ["standalone", "editor outer sandbox", "editor outer sandbox with split /lib64"]) {
-    const nested = layout !== "standalone";
-    const splitLoader = layout.endsWith("split /lib64");
-    await t.test(`fragment keyboard navigation: ${layout}`, {
-      skip: splitLoader && process.arch !== "x64" && "the split /lib64 fixture uses the native x64 glibc loader",
-    }, async (subtest) => {
-      const profile = nested ? await scratch(subtest) : f;
-      const workspace = join(profile.root, "workspace");
-      await mkdir(workspace, { mode: 0o700 });
-      await writeFile(join(workspace, "draft.html"), fixture, { mode: 0o600 });
-      const env = { ...profile.env, PATH: "/usr/bin:/bin" };
-      const loader = splitLoader ? await splitLoaderLayout(profile.root) : null;
-      if (loader) {
-        const [shell, ...args] = outerSandbox(profile.home, workspace, preview, installed, {
-          loaderMounts: loader.mounts,
-          command: ["/usr/bin/bash", "-c", '[[ -x "$1" && ! -s "$2" ]]', "check-loader", loader.loader, loader.direct],
-        });
-        success(run({ ...profile, env }, shell, args));
-      }
-      const [command, ...args] = nested
-        ? outerSandbox(profile.home, workspace, preview, installed, { loaderMounts: loader?.mounts })
-        : [preview, workspace];
-      await inspectPreview(command, args, env);
+  // Capture what Codex would launch; never start Codex or use a real profile.
+  const capture = t.mock.method(childProcess, "spawnSync", () => ({ status: 0, signal: null }));
+  syncBuiltinESMExports();
+  try {
+    const { runEditor } = await import(pathToFileURL(editor).href);
+    await runEditor({
+      stateDir, day, env: f.env, getBootAgeMs: () => 600_000,
+      gatherInputs: async () => ({ assignment: "Fixture assignment", brief: "Fixture brief", evidence: "Fixture evidence" }),
+      publish: () => assert.fail("a preview-only smoke must not publish"),
     });
+  } finally {
+    capture.mock.restore();
+    syncBuiltinESMExports();
   }
+  assert.equal(capture.mock.callCount(), 1);
+  const [codex, codexArgs] = capture.mock.calls[0].arguments;
+  assert.equal(codex, "codex");
+  assert.equal(codexArgs[0], "exec");
+  const config = codexArgs.find((arg, index) => codexArgs[index - 1] === "-c" && arg.startsWith("mcp_servers.preview="));
+  assert.ok(config, "Codex must receive the production MCP launch config");
+  const value = (name, pattern) => {
+    const raw = config.match(pattern)?.[1];
+    assert.ok(raw, `preview config must include ${name}`);
+    return JSON.parse(raw);
+  };
+  const command = value("command", /\bcommand\s*=\s*("(?:\\.|[^"\\])*")/);
+  const args = value("args", /\bargs\s*=\s*(\[[^\]]*\])/);
+  assert.equal(value("cwd", /\bcwd\s*=\s*("(?:\\.|[^"\\])*")/), cwd);
+  // Permit the current stock launch so it fails on sibling writes, not on a missing wrapper.
+  assert.ok(command === node || /^(?:\/usr\/bin\/)?bwrap$/.test(command), "launch only the fixture MCP runtime");
+  assert.ok(args.some((arg, index) => /\/playwright\/cli\.js$/.test(arg) && args[index + 1] === "mcp"));
+  await inspectPreview(command, args, { cwd, env: f.env, draftUrl: pathToFileURL(draft).href, sibling });
 });

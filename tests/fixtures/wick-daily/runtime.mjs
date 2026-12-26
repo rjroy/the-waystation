@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 export const browserSkip = process.env.WICK_DAILY_BROWSER !== "1" &&
-  "set WICK_DAILY_BROWSER=1 with the pinned Linux tools installed";
+  "set WICK_DAILY_BROWSER=1 with the Wick publisher's browser runtime installed";
 
 export async function scratch(t) {
   const root = await mkdtemp("/tmp/opencode/ws-");
@@ -60,7 +60,7 @@ export async function pack(f) {
   return join(unpacked, "package");
 }
 
-export function mise(home) {
+function mise(home) {
   const installs = join(home, ".local/share/mise/installs");
   return {
     node: join(installs, "node/26.14.0/bin/node"),
@@ -71,12 +71,13 @@ export function mise(home) {
 export async function provisionBrowser(home) {
   const installed = mise(homedir());
   const isolated = mise(home);
+  const chromium = "/usr/bin/chromium";
   await access(installed.node, constants.X_OK);
-  await access("/usr/bin/chromium", constants.X_OK);
+  await access(chromium, constants.X_OK);
   // Copy only the tool payload, not a browser profile or any user config.
   // Relative symlinks in mise's npm layout must remain relative.
   await mkdir(dirname(isolated.node), { recursive: true, mode: 0o700 });
   await copyFile(installed.node, isolated.node, constants.COPYFILE_FICLONE);
   await cp(installed.packages, isolated.packages, { recursive: true, verbatimSymlinks: true });
-  return isolated;
+  return { ...isolated, chromium, cli: join(isolated.packages, "playwright/cli.js") };
 }

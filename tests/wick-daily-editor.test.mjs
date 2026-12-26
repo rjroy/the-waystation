@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { archive, runEditor } from "../wick-daily/editor.mjs";
@@ -70,7 +73,7 @@ for (const [name, corrupt] of [
 }
 
 async function fixture(t) {
-  const { root, library, archiveDir } = await libraryFixture(t);
+  const { root, env, library, archiveDir } = await libraryFixture(t);
   const stateDir = join(root, "state");
   const workspace = join(stateDir, "workspace", day);
   const reservation = join(stateDir, `${day}.attempt`);
@@ -97,7 +100,7 @@ async function fixture(t) {
       calls.publish.push(request);
     },
   };
-  return { options, calls, archiveDir, workspace, reservation, candidate, draft };
+  return { options, calls, root, env, archiveDir, workspace, reservation, candidate, draft };
 }
 
 test("a recent boot waits only the remaining grace before reserving or starting the agent", async (t) => {
@@ -243,72 +246,128 @@ test("an existing day reservation prevents a new assignment or publication", asy
   assert.equal(await readFile(f.candidate, "utf8"), issue);
 });
 
-test("a blocked preview transport failure records a sanitized reason in editor.log", async (t) => {
-  const f = await fixture(t);
-  const journal = [];
-  const event = {
-    type: "item.completed",
-    item: {
-      id: "item_1",
-      type: "mcp_tool_call",
-      server: "preview",
-      tool: "browser_navigate",
-      arguments: { url: `file:///issue/${rawOutput}.html` },
-      status: "failed",
-      error: { message: `Transport closed while opening ${rawOutput}` },
-    },
-  };
-  const result = await runEditor({
-    ...f.options,
-    journal: (line) => journal.push(line),
-    async invokeAgent(request) {
-      const exit = await f.options.invokeAgent(request);
-      return { ...exit, finalReport: "BLOCKED\n", stdout: `${JSON.stringify(event)}\n` };
-    },
+function assertPreviewApprovals(codexArgs, workspace) {
+  const configs = codexArgs.filter((_, index) => codexArgs[index - 1] === "-c");
+  assert.ok(configs.some((config) => /^approval_policy\s*=\s*"never"$/.test(config)),
+    "leave the noninteractive approval policy in place");
+  const previewEntries = configs.filter((config) => /^mcp_servers\.preview\s*=/.test(config));
+  assert.equal(previewEntries.length, 1, "launch Codex with the assembled preview MCP config");
+  const [preview] = previewEntries;
+  const previewCommand = JSON.parse(preview.match(/\bcommand\s*=\s*("(?:\\.|[^"\\])*")/)?.[1] ?? '""');
+  assert.match(previewCommand, /(?:^|\/)bwrap$/, "wrap only the preview process, not Codex");
+  const previewArgs = JSON.parse(preview.match(/\bargs\s*=\s*(\[[^\]]*\])/)?.[1] ?? "[]");
+  assert.ok(previewArgs.some((arg, index) => /\/playwright\/cli\.js$/.test(arg) && previewArgs[index + 1] === "mcp"),
+    "run standard Playwright MCP inside the preview boundary");
+  assert.equal(JSON.parse(preview.match(/\bcwd\s*=\s*("(?:\\.|[^"\\])*")/)?.[1] ?? "null"), workspace,
+    "preview must run in this attempt's workspace");
+  for (const config of configs.filter((config) => config !== preview)) {
+    assert.doesNotMatch(config, /\b(?:default_tools_approval_mode|approval_mode)\b/,
+      "do not grant MCP approval outside the allowlisted preview server");
+  }
+
+  const expected = [
+    "browser_close", "browser_navigate", "browser_resize", "browser_snapshot", "browser_take_screenshot",
+  ];
+  const enabled = JSON.parse(preview.match(/\benabled_tools\s*=\s*(\[[^\]]*\])/)?.[1] ?? "[]");
+  assert.deepEqual(enabled.sort(), expected, "preview must enable only the five inspection tools");
+
+  const serverApproves = /\bdefault_tools_approval_mode\s*=\s*"approve"/.test(preview);
+  const toolApprovals = preview.match(/\btools\s*=\s*\{((?:[^{}]|\{[^{}]*\})*)\}/)?.[1];
+  if (/\btools\s*=/.test(preview)) assert.notEqual(toolApprovals, undefined, "read the preview's inline tools table");
+  const approved = toolApprovals?.trim() ? toolApprovals.split(",").map((entry) => {
+    const tool = entry.match(/^\s*(\w+)\s*=\s*\{\s*approval_mode\s*=\s*"approve"\s*\}\s*$/)?.[1];
+    assert.ok(expected.includes(tool), `only an allowlisted preview tool may be explicitly approved: ${entry}`);
+    return tool;
+  }) : [];
+  if (!serverApproves) {
+    assert.deepEqual(approved.sort(), expected, "enabled tools need explicit approval, not the CLI's Auto default");
+  }
+}
+
+for (const { name, finalReport, launchError, reason } of [
+  { name: "publishes from the saved READY message despite unrelated output", finalReport: "READY\n" },
+  { name: "blocks when only subprocess output says READY", reason: /missing|ambiguous|final.*report/i },
+  { name: "reports a missing CLI without leaking subprocess details", launchError: "ENOENT", reason: /launch.*codex|codex.*(?:not found|PATH)/i },
+]) {
+  test(`direct Codex exec ${name}`, async (t) => {
+    const f = await fixture(t);
+    const journal = [];
+    const path = join(f.root, "empty-bin");
+    await mkdir(path);
+    const env = { ...f.env, PATH: path, OPENAI_API_KEY: "fake-test-key-not-a-credential" };
+    const reportPath = join(f.workspace, "agent-report.txt");
+    const output = `${JSON.stringify({
+      type: "item.completed",
+      item: {
+        type: "mcp_tool_call", server: "preview", tool: "browser_navigate", status: "failed",
+        error: { message: `Transport closed: ${rawOutput}` },
+      },
+    })}\nREADY\n`;
+    const spawn = t.mock.method(childProcess, "spawnSync", (command, args = [], options = {}) => {
+      // No subprocess can run. Only the expected direct command may create a handoff.
+      if (command === "codex" && args[0] === "exec" && !launchError) {
+        writeFileSync(f.candidate, issue, { mode: 0o600 });
+        const reportArg = args.indexOf("--output-last-message");
+        if (reportArg >= 0 && args[reportArg + 1] === reportPath && finalReport) {
+          writeFileSync(reportPath, finalReport, { mode: 0o600 });
+        }
+      }
+      const error = launchError && Object.assign(new Error(rawOutput), { code: launchError });
+      return { status: launchError ? null : 0, signal: null, error, stdout: output, stderr: rawOutput };
+    });
+    syncBuiltinESMExports();
+    let result;
+    try {
+      result = await runEditor({ ...f.options, invokeAgent: undefined, env, journal: (line) => journal.push(line) });
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(spawn.mock.callCount(), 1, "the default launcher must invoke Codex directly once");
+    const [command, args, options] = spawn.mock.calls[0].arguments;
+    assert.equal(command, "codex");
+    assert.equal(args[0], "exec");
+    assert.ok(args.includes("--sandbox"));
+    assert.equal(args[args.indexOf("--sandbox") + 1], "workspace-write");
+    assert.ok(args.some((arg, index) => args[index - 1] === "-c" && /^forced_login_method=["']?chatgpt["']?$/.test(arg)),
+      "the launcher must force ChatGPT login");
+    const providers = args.filter((arg, index) => args[index - 1] === "-c" && /^model_provider\s*=/.test(arg));
+    assert.deepEqual(providers, ['model_provider="openai"'],
+      "the launcher must override any custom provider selected in the user profile");
+    assert.doesNotMatch(args.join("\n"), /^(?:--(?:model|version|json)(?:=|$)|-m$|model\s*=|cli_auth_credentials_store\s*=)/m);
+    assert.ok(args.includes("--output-last-message"));
+    assert.equal(args[args.indexOf("--output-last-message") + 1], reportPath);
+    assert.equal(args.at(-1), "-", "send the prompt on stdin");
+    assert.equal(options.cwd, f.workspace);
+    if (finalReport) assertPreviewApprovals(args, f.workspace);
+    assert.equal(options.env.PATH, path);
+    for (const key of ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) {
+      assert.equal(options.env[key], env[key], `preserve the supplied ${key}`);
+    }
+    assert.equal(options.env.CODEX_HOME, undefined);
+    assert.equal(options.env.OPENAI_API_KEY, undefined);
+    const prompt = String(options.input);
+    assert.match(prompt, /native[^\n]*(?:image generation|illustration)/i);
+    assert.match(prompt, /\bcover\b/i);
+    assert.match(prompt, /\bwide\b[\s\S]*?\bnarrow\b/i);
+    assert.match(prompt, /inspect[\s\S]{0,100}screenshots?|screenshots?[\s\S]{0,100}inspect/i);
+    assert.doesNotMatch(prompt, /file:\/\/\/issue\//i, "use the real workspace, not the legacy mount");
+
+    if (reason) {
+      assert.equal(result.status, "blocked");
+      assert.match(result.reason, reason);
+      assert.deepEqual(f.calls.publish, []);
+      if (!launchError) assert.equal(await readFile(f.candidate, "utf8"), issue);
+    } else {
+      assert.equal(result.status, "ready");
+      assert.deepEqual(f.calls.publish, [{ candidate: f.candidate, library: f.options.library, day }]);
+    }
+    assert.equal(await readFile(f.draft, "utf8"), "Saved draft");
+    const log = await readFile(join(f.workspace, "editor.log"), "utf8");
+    assert.doesNotMatch(`${log}\n${journal.join("\n")}\n${JSON.stringify(result)}`, new RegExp(rawOutput));
   });
-
-  assert.equal(result.status, "blocked");
-  assert.equal(f.calls.agent.length, 1);
-  assert.deepEqual(f.calls.publish, []);
-  assert.equal(await readFile(f.draft, "utf8"), "Saved draft");
-  const log = await readFile(join(f.workspace, "editor.log"), "utf8");
-  assert.match(log, /\bpreview\b[^\n]*\btransport (?:closed|failure|error)\b/i);
-  assert.doesNotMatch(`${log}\n${journal.join("\n")}\n${JSON.stringify(result)}`, new RegExp(rawOutput));
-});
-
-test("a known preview transport failure blocks READY even with a valid candidate", async (t) => {
-  const f = await fixture(t);
-  const draft = "Draft saved before the preview transport closed.";
-  const logPath = join(f.workspace, "editor.log");
-  const result = await runEditor({
-    ...f.options,
-    async invokeAgent(request) {
-      const exit = await f.options.invokeAgent(request);
-      await writeFile(f.draft, draft);
-      await writeFile(f.candidate, issue, { mode: 0o600 });
-      return { ...exit, failedPreviewTool: "browser_navigate" };
-    },
-  });
-
-  assert.equal(result.status, "blocked");
-  assert.equal(f.calls.agent.length, 1);
-  assert.deepEqual(f.calls.publish, []);
-  assert.equal(await readFile(f.draft, "utf8"), draft);
-  assert.equal(await readFile(f.candidate, "utf8"), issue);
-  const log = await readFile(logPath, "utf8");
-  assert.match(log, /\bpreview browser_navigate\b[^\n]*\btransport (?:closed|failure|error)\b/i);
-  assert.doesNotMatch(log, new RegExp(rawOutput));
-  const reservation = await readFile(f.reservation, "utf8");
-
-  assert.equal((await runEditor(f.options)).status, "already_attempted");
-  assert.equal(f.calls.gather, 1);
-  assert.equal(f.calls.agent.length, 1);
-  assert.deepEqual(f.calls.publish, []);
-  assert.equal(await readFile(f.reservation, "utf8"), reservation);
-  assert.equal(await readFile(f.draft, "utf8"), draft);
-  assert.equal(await readFile(f.candidate, "utf8"), issue);
-  assert.equal(await readFile(logPath, "utf8"), log);
-});
+}
 
 for (const { name, exit = {}, finalReport, finalFile, reason, status = "blocked" } of [
   { name: "editorial hold", finalReport: "HOLD", finalFile: false, reason: /hold/i, status: "hold" },

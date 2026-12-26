@@ -8,7 +8,7 @@ import { assertReader } from "./fixtures/wick-daily/reader.mjs";
 import { pack, run, scratch, success } from "./fixtures/wick-daily/runtime.mjs";
 
 const payload = [
-  "README.md", "editor.mjs", "preview", "preview.json", "publish.mjs",
+  "README.md", "archive.mjs", "editor.mjs", "preview.json", "publish.mjs",
   "wick-daily.service", "wick-daily.timer", "wick-reader/main.js", "wick-reader/mod.json",
 ];
 const day = "2026-12-16";
@@ -22,6 +22,7 @@ test("the unpacked release app supplies Wick Daily without a separate install", 
   const wick = join(app, "wick-daily");
   const entries = await readdir(wick, { recursive: true });
   for (const file of payload) assert.ok(entries.includes(file), `packed payload is missing ${file}`);
+  assert.ok(!entries.includes("preview"), "the package must not ship the legacy preview wrapper");
   for (const file of payload) {
     const body = await readFile(join(wick, file), "utf8");
     assert.doesNotMatch(body, /\/home\/[\w.-]+\/|\/Users\/[\w.-]+\/|Projects\/development\/the-waystation/, file);
@@ -49,11 +50,6 @@ test("the unpacked release app supplies Wick Daily without a separate install", 
   assert.equal(usage.status, 1, usage.output);
   assert.match(usage.output, /Usage: editor\.mjs \[--check\]/);
 
-  const preview = join(wick, "preview");
-  await access(preview, constants.X_OK);
-  const previewUsage = run(f, preview, [], { cwd: wick });
-  assert.equal(previewUsage.status, 2, previewUsage.output);
-  assert.match(previewUsage.output, /Usage: preview/);
   const config = JSON.parse(await readFile(join(wick, "preview.json"), "utf8"));
   assert.equal(config.browser.contextOptions.javaScriptEnabled, false);
   assert.equal(config.browser.contextOptions.offline, true);

@@ -16,22 +16,30 @@ preferences, and the [editor assignment](../docs/wick-editor-assignment.md)
 describes the job. The scheduled run's narrower limits take precedence. To
 change the brief, review the change in source and stage the updated package.
 
-The launcher supplies only approved source excerpts and read-only past issues.
-Codex shell tools can write in the dated workspace but have no network access
-and cannot browse projects, the Waystation store, or unrelated home files.
-There is no web research, plugin, or subagent access. The required preview
-server enables and approves only six tools, individually: navigate, resize,
-take a screenshot, snapshot the page, press a key, and close. The launcher
-mounts the `preview` wrapper, its config, and pinned Node read-only. The wrapper
-runs sandboxed Chromium in a separate network namespace, with JavaScript
-disabled and the workspace mounted read-only at `file:///issue/`.
-The wrapper needs no X11, Wayland, or KVM display. It applies a process-local
-timer fix to pinned Playwright MCP 1.64.1: plain Enter waits using a Node timer
-because the page-side timer cannot run with draft JavaScript disabled.
-When updating Playwright, review the fix and rerun the headless preview test.
+The launcher supplies approved source excerpts and paths to prior issues.
+It runs `codex exec` unattended with Codex's built-in `workspace-write`
+sandbox and the service user's normal home, configuration, and ChatGPT
+login. This requires trusting an ordinary unattended Codex session: local
+reads can include other files the service user can read. The assignment
+limits reporting to the supplied evidence and prior issues and forbids web
+research, plugins, and subagents. Those limits are not an OS read boundary;
+review the user's Codex configuration and enabled integrations before
+running Wick.
 
-Publication requires a normal Codex exit, a final report of exactly `READY`
-(ignoring surrounding whitespace), and the inspected `issue.html`. `HOLD`,
+The editor uses the standard Playwright MCP over stdio to navigate, resize,
+take screenshots, snapshot the page, and close the browser. It opens the
+actual draft's `file:` URL in headless Chromium with an isolated browser
+profile, offline mode, and JavaScript disabled. Playwright needs unrestricted
+file access to open the draft. Only the preview process runs inside
+bubblewrap, with a separate network namespace and disposable home and temp
+storage. It can still read local files outside the workspace, but the
+workspace is its only writable host directory.
+The editor must inspect the inline screenshots at both widths before handing
+off the issue.
+
+Publication requires a normal Codex exit, a fresh private `agent-report.txt`
+from `--output-last-message` containing exactly `READY` (ignoring surrounding
+whitespace), and the inspected `issue.html`. CLI output is not a handoff. `HOLD`,
 `BLOCKED`, a missing or ambiguous report, or a missing candidate never
 publishes. The launcher rechecks the date, approval, evidence, and continuity.
 `publish.mjs` independently checks the static UTF-8 HTML offline. It requires
@@ -58,9 +66,9 @@ remains: the reserved date is not automatically retried,
 and saved work is preserved for manual recovery. After preflight, the
 launcher rechecks the Pacific date before reserving it.
 
-It uses `gpt-6.2-sol` with the existing ChatGPT subscription only: no API key,
-paid fallback, or automatic retry. The editor must attempt the cover with
-Codex's native image generation tool when available, before making any
+It uses the existing ChatGPT subscription only: no API key, paid fallback,
+or automatic retry of the assignment. Wick does not pin the model. The editor
+must attempt the cover with Codex's native image generation tool before making any
 narrative illustration attempts. Use native generation for narrative art and
 reserve programmatic drawing for charts and diagrams, not replacement art. If
 native generation is unavailable or the cover attempt yields no usable art,
@@ -91,7 +99,7 @@ On the Linux service host, prepare these inputs as the Waystation service
 owner, without `sudo`. Keep them outside the staged release and out of source
 control.
 
-1. Provision the pinned tools. Install mise for the service user and put
+1. Provision the browser runtime. Install mise for the service user and put
    `node@26.14.0` and `npm:playwright@1.64.1` in the standard mise paths:
 
    ```sh
@@ -99,21 +107,21 @@ control.
    mise exec node@26.14.0 -- mise install npm:playwright@1.64.1
    ```
 
-   The launcher and wrapper use `~/.local/share/mise/installs/` regardless
-   of `PATH`. Keep Playwright and `playwright-core` in mise's npm layout
-   under `npm-playwright/1.64.1/node_modules/`. Provide `/usr/bin/codex`
-   (CLI `0.178.0`), `/usr/bin/bwrap`, `/usr/bin/chromium`, Git, and
-   util-linux `flock`. The optional Herdr reader needs `/usr/bin/xdg-open`.
-   The user session must allow unprivileged user and network namespaces and
-   sandboxed Chromium.
+   Wick uses the publisher's Node and Playwright installation under
+   `~/.local/share/mise/installs/`. Keep Playwright and `playwright-core`
+   in mise's npm layout under `npm-playwright/1.64.1/node_modules/`.
+   Provide `/usr/bin/chromium`, `/usr/bin/bwrap` (bubblewrap), Git, util-linux
+   `flock`, and a current Codex CLI on the unit's `PATH` (`/usr/bin:/bin`).
+   The user session must support the standard Codex sandbox, unprivileged
+   bubblewrap namespaces, and Chromium's own sandbox inside the preview.
+   The optional Herdr reader needs `/usr/bin/xdg-open`.
 
-   If the service user has not signed in, run `/usr/bin/codex login` as that
-   user and choose ChatGPT sign-in, not an API key. Wick requires a canonical,
-   owner-only, readable and writable `~/.codex/auth.json`. The launcher mounts
-   just that file into a temporary Codex profile so the trusted CLI can
-   refresh it. Agent shell tools are denied both the login mount and the
-   Codex profile. Do not inspect, print, or copy the credentials. Preflight
-   checks the ChatGPT login inside isolation.
+   Use the service user's normal Codex configuration with a model that
+   supports Codex's native image generation. Wick selects the OpenAI provider.
+   If not signed in, run `codex login` as that user and choose ChatGPT,
+   not an API key. Preflight runs `codex login status` before reserving a
+   date. Wick forces ChatGPT login and drops `OPENAI_API_KEY` and
+   `CODEX_API_KEY` from the Codex environment. Do not copy or print credentials.
 
 2. Create the private state and library paths, or restore them from a private backup:
 
@@ -167,17 +175,18 @@ WICK_DAILY_BROWSER=1 "$node" --test tests/wick-daily*.test.mjs
 ```
 
 The headless preview uses synthetic local HTML without `DISPLAY` or
-`WAYLAND_DISPLAY`. The tests exercise keyboard navigation and verify that
-draft scripts do not run, both standalone and inside the editor's outer
-sandbox. The publisher test verifies that an empty archive can accept its
-first synthetic issue. No fixture calls Codex or publishes to the live library.
+`WAYLAND_DISPLAY`. It verifies that standard Playwright MCP returns wide and
+narrow screenshots, that draft scripts do not run, and that screenshot and
+snapshot tools cannot write to a sibling directory. The publisher test
+verifies that an empty archive can accept its first synthetic issue. No
+fixture calls the real Codex CLI or publishes to the live library.
 
 ## Authorized first run and schedule
 
 Verify the Waystation deployment through the installer first. Check the
 managed units with `systemctl --user cat wick-daily.service wick-daily.timer`.
 Confirm the source policy and the paid-usage settings before authorizing a
-run. The editor's `--check` mode checks inputs and isolated login on a date
+run. The editor's `--check` mode checks inputs and normal ChatGPT login on a date
 later than the archive head, if any. It skips the post-boot grace wait and
 does not reserve a date, test the browser, generate an issue, or publish.
 
