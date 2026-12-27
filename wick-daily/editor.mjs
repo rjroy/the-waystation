@@ -276,8 +276,10 @@ function runCodex({ prompt, workspace, timeoutMs, evidence }, env) {
   // disposable mounts write access. Playwright's file URL flag also permits
   // absolute output paths, so its output directory alone is not a boundary.
   const scratch = "/run/wick-preview";
+  // Linux parent-death signaling follows the spawning thread, which can be
+  // transient in Codex. Rely on stdin EOF and systemd cgroup cleanup instead.
   const args = [
-    "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent",
+    "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--new-session",
     "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm", "--tmpfs", "/run",
     "--perms", "0700", "--dir", scratch,
     "--clearenv", "--setenv", "HOME", scratch, "--setenv", "TMPDIR", scratch,

@@ -279,6 +279,8 @@ function assertPreviewApprovals(codexArgs, workspace) {
   const previewCommand = JSON.parse(preview.match(/\bcommand\s*=\s*("(?:\\.|[^"\\])*")/)?.[1] ?? '""');
   assert.match(previewCommand, /(?:^|\/)bwrap$/, "wrap only the preview process, not Codex");
   const previewArgs = JSON.parse(preview.match(/\bargs\s*=\s*(\[[^\]]*\])/)?.[1] ?? "[]");
+  assert.ok(!previewArgs.includes("--die-with-parent"),
+    "the MCP transport must outlive the Codex worker thread that launched it");
   assert.ok(previewArgs.some((arg, index) => /\/playwright\/cli\.js$/.test(arg) && previewArgs[index + 1] === "mcp"),
     "run standard Playwright MCP inside the preview boundary");
   assert.equal(JSON.parse(preview.match(/\bcwd\s*=\s*("(?:\\.|[^"\\])*")/)?.[1] ?? "null"), workspace,

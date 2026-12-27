@@ -74,19 +74,21 @@ async function inspectPreview(command, args, { env, cwd, draftUrl, sibling }) {
       protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "wick-preview-test", version: "1" },
     });
     await send("notifications/initialized", {}, { notification: true });
-    await tool("browser_navigate", { url: draftUrl });
-    const { content } = await tool("browser_snapshot");
-    const snapshot = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-    assert.match(snapshot, /heading "Synthetic issue"/);
-    assert.match(snapshot, /img "Ink dot"/);
-    assert.doesNotMatch(snapshot, /Unexpected script execution/);
-    for (const [width, height] of [[1200, 800], [390, 720]]) {
+    const { tools } = await send("tools/list", {});
+    assert.ok(tools.some(({ name }) => name === "browser_resize"));
+    for (const [index, [width, height]] of [[1200, 800], [390, 720]].entries()) {
       await tool("browser_resize", { width, height }, { label: `resize to ${width}×${height}` });
+      if (index === 0) await tool("browser_navigate", { url: draftUrl });
       const screenshot = await tool("browser_take_screenshot", { type: "png", scale: "css" });
       const image = screenshot.content.find((item) => item.type === "image" && item.mimeType === "image/png");
       assert.ok(image, `expected an inline PNG for ${width}×${height}`);
       assertPng(Buffer.from(image.data, "base64"), width, height);
     }
+    const { content } = await tool("browser_snapshot");
+    const snapshot = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+    assert.match(snapshot, /heading "Synthetic issue"/);
+    assert.match(snapshot, /img "Ink dot"/);
+    assert.doesNotMatch(snapshot, /Unexpected script execution/);
     await tool("browser_take_screenshot", { filename: "inside.png", type: "png", scale: "css" });
     assertPng(await readFile(join(cwd, "inside.png")), 390, 720);
     await tool("browser_snapshot", { filename: "inside.yml" });
@@ -100,7 +102,7 @@ async function inspectPreview(command, args, { env, cwd, draftUrl, sibling }) {
     }
     await tool("browser_close");
     child.stdin.end();
-    assert.deepEqual(await within(exited, "preview process exit"), [0, null]);
+    assert.deepEqual(await within(exited, "preview process exit after stdin EOF"), [0, null]);
   } catch (error) {
     throw new Error(stderr.trim() ? `${error.message}\npreview stderr:\n${stderr.trim()}` : error.message, { cause: error });
   } finally {
