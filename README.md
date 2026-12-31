@@ -123,7 +123,7 @@ An observation is an existing issue with status `observation`: capture a thought
 
 For Herdr capture, configure the [shared HTTPS adapter](herdr/README.md#configure-the-waystation-service). Observation writes require `WAYSTATION_OBSERVATION_WRITE=1`; issue writes, new Creations history entries, and [shared Wick model changes](#shared-wick-model) separately require `WAYSTATION_APPLICATION_WRITE=1`. These writes are off by default. Trusted programs may assert session context for claims; OpenCode supplies session and scope from host context. Protected knowledge writes, imports, and redispatch also require host authentication; see the [protected knowledge operator guide](docs/waystation-protected-knowledge.md). No live deployment or native Windows acceptance is claimed here.
 
-The Observation CLI requires the HTTPS origin. Set `WAYSTATION_PROJECT` and use the same slug with `--project` for project-specific operations. With `WAYSTATION_URL` set:
+The Observation CLI requires the HTTPS origin. For `list` and `get`, `--project` is enough. If `WAYSTATION_PROJECT` is set, `--project` must match it. `create` and `patch` require that pin. With `WAYSTATION_URL` set:
 
 ```sh
 export WAYSTATION_PROJECT=alpha

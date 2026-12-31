@@ -762,7 +762,9 @@ export async function serviceObservation(operation, input, env = process.env) {
   const config = serviceConfig(env);
   const inventory = operation === "projects" || operation === "overview";
   const project = input.project ?? config.project;
-  if (!inventory && !config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
+  const write = operation === "create" || operation === "patch";
+  if (write && !config.project) throw new Error("Service mode observation requires WAYSTATION_PROJECT");
+  if (!inventory && !project) throw new Error("Observation requires a project");
   if (!["projects", "overview", "list", "get", "create", "patch"].includes(operation)) {
     throw new Error("Invalid observation operation");
   }
@@ -786,7 +788,6 @@ export async function serviceObservation(operation, input, env = process.env) {
     }
     return { projects: result.projects, ...visibleProjectNameFields(result, result.projects) };
   }
-  const write = operation === "create" || operation === "patch";
   if (write && expectedProject !== undefined) {
     // A legacy authority might ignore an extra scope assertion. Verify the
     // alias before sending any write, then keep the assertion on the write

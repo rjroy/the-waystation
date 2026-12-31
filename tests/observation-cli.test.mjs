@@ -277,17 +277,25 @@ test("overview truncates long Unicode titles without altering scoped reads", asy
   assert.equal((await f.json("list", "--project", "alpha")).observations[0].name, name);
 });
 
-test("scoped observation commands still require a matching pin and reject explicit store overrides", async (t) => {
+test("observation reads accept an explicit project, writes require a pin, and all commands respect pins and reject store overrides", async (t) => {
   const f = await fixture(t);
   const row = await f.json("create", "--project", "alpha", "--text", "Safe");
   const before = snapshot(f.store);
-  const scoped = [
+  const reads = [
     ["list", "--project", "alpha"], ["get", "--project", "alpha", "--id", row.id],
+  ];
+  const writes = [
     ["create", "--project", "alpha", "--text", "No remote write"],
     ["patch", "--project", "alpha", "--id", row.id, "--revision", String(row.revision), "--status", "open"],
   ];
-  for (const project of [undefined, "beta"]) {
-    for (const args of scoped) {
+  const scoped = [...reads, ...writes];
+  for (const args of reads) {
+    const result = await f.invoke(args, { WAYSTATION_PROJECT: undefined });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), await f.json(...args));
+  }
+  for (const [project, commands] of [[undefined, writes], ["beta", scoped]]) {
+    for (const args of commands) {
       const result = await f.invoke(args, { WAYSTATION_PROJECT: project });
       refused(result);
       assert.match(result.stderr, /WAYSTATION_PROJECT/);

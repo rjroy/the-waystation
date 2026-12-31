@@ -72,7 +72,8 @@ export async function runObservation(args) {
   try {
     result = await serviceObservation(operation, input, env);
   } catch (error) {
-    if (error?.code === "project_unavailable" && project !== undefined && env.WAYSTATION_PROJECT !== project) {
+    if (error?.code === "project_unavailable" && project !== undefined &&
+        env.WAYSTATION_PROJECT && env.WAYSTATION_PROJECT !== project) {
       throw new Error("The requested observation project does not match WAYSTATION_PROJECT.", { cause: error });
     }
     throw error;

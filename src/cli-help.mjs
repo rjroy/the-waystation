@@ -146,8 +146,8 @@ COMMANDS
             Pass --text, --status, or both.
 
         Use nonblank, single-line text without control characters. Quote
-        text with spaces. List, get, create and patch require --project
-        and a matching service project pin.
+        text with spaces. List, get, create and patch require --project.
+        It must match any service project pin. Create and patch require a pin.
 
         Put <observation-options> before the operation:
           --format summary            Return only summary fields where
